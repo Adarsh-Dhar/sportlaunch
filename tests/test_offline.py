@@ -1,5 +1,6 @@
 """Runs the real ADK runner, tools, gate and engine with a scripted model (no API key)."""
 import asyncio, json
+from datetime import date, timedelta
 
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_response import LlmResponse
@@ -10,7 +11,7 @@ from sportlaunch.adapters import Simulator
 from sportlaunch.engine import Engine
 from sportlaunch.runtime import RT
 from sportlaunch.store import Store
-from sportlaunch.tools import domain
+from sportlaunch.tools import core, domain
 
 
 def results(req, name):
@@ -50,6 +51,8 @@ class Fake(BaseLlm):
 
 def fresh(tmp_path):
     store = Store(str(tmp_path / "t.db"))
+    RT.calls.clear()
+    RT.max_tool_calls = 500          # direct tool calls in tests are not agent loops
     return store, Engine(store, Simulator(store), model=Fake())
 
 
@@ -104,3 +107,238 @@ def test_tournament_to_final(tmp_path):
                 domain.record_score(m["id"], 80, 60)
         ko = domain.generate_bracket(t)["data"]
         assert len(ko) == final_count and ko[0]["team_a"] in names
+
+
+# --- Campaign approvals, threading and quarantine -------------------------
+
+def _contact(store, email, **kw):
+    return store.add("contact", name=kw.pop("name", "Rep"), category=kw.pop("category", "venue"),
+                     email=email, role="representative", opted_out=False, **kw)
+
+
+def _approve(result):
+    assert result["status"] == "needs_approval", result
+    return policy.decide(result["data"]["approval_id"], True)
+
+
+def test_campaign_approval_isolation(tmp_path):
+    store, engine = fresh(tmp_path)
+    store.add("programme", goal="g", budget=10000, mode="demo")
+    a = _contact(store, "a@example.org")
+    b = _contact(store, "b@example.org", name="Other", category="sponsor")
+
+    first = core.send_email(a["id"], "Hello", "body one")
+    assert first["status"] == "needs_approval"
+    assert _approve(first)["status"] == "succeeded"
+
+    # Same recipient + same content reuses the campaign (idempotent, no resend)
+    again = core.send_email(a["id"], "Hello", "body one")
+    assert again["status"] == "succeeded"
+    assert len(store.find("interaction", direction="out")) == 1
+
+    # A different recipient needs its own approval
+    other = core.send_email(b["id"], "Hello", "body one")
+    assert other["status"] == "needs_approval"
+    # A materially different message needs its own approval
+    changed = core.send_email(a["id"], "Hello", "body two")
+    assert changed["status"] == "needs_approval"
+
+
+def test_opt_out_blocks_sending(tmp_path):
+    store, engine = fresh(tmp_path)
+    store.add("programme", goal="g", budget=10000, mode="demo")
+    c = _contact(store, "o@example.org")
+    ok = _approve(core.send_email(c["id"], "Hi", "x"))
+    assert ok["status"] == "succeeded"
+    core.opt_out_contact(c["id"])
+    blocked = _approve(core.send_email(c["id"], "Hi again", "y"))
+    assert blocked["status"] == "blocked"
+    assert "opted out" in blocked["error"]
+    assert len(store.find("interaction", direction="out")) == 1
+
+
+def test_reply_threading_and_quarantine(tmp_path):
+    store, engine = fresh(tmp_path)
+    store.add("programme", goal="g", budget=10000, mode="demo")
+    c = _contact(store, "venue@example.org")
+    task = store.add("task", agent="venue", objective="book", depends_on=[],
+                     status="waiting", notes=[], attempts=0, summary="")
+    store.add("interaction", direction="out", contact=c["id"], task=task["id"],
+              subject="Quote", body="...", gmail_thread_id="thr-1",
+              rfc_message_id="<orig@sportlaunch>", simulated=False)
+
+    # Correct reply via thread id wakes the task
+    store.add("event", source="venue@example.org", text="confirmed", task="", contact="",
+              thread_id="thr-1", in_reply_to="<orig@sportlaunch>", references="",
+              handled=False, simulated=False)
+    engine.route()
+    assert store.get(task["id"])["status"] == "pending"
+    ins = store.find("interaction", direction="in")
+    assert len(ins) == 1 and ins[0]["task"] == task["id"] and ins[0]["contact"] == c["id"]
+
+    # Duplicate delivery is not processed twice
+    store.add("event", source="venue@example.org", text="confirmed again", task=task["id"],
+              contact=c["id"], handled=False, simulated=True)
+    engine.route()
+    assert len(store.find("interaction", direction="in")) == 2   # simulator path adds one
+    store.update(store.find("event", handled=False)[0]["id"], handled=True) if store.find("event", handled=False) else None
+
+    # Unknown sender cannot update the task even with a forged task tag
+    store.add("event", source="stranger@evil.org", text="yes confirmed", task=task["id"],
+              contact="", thread_id="thr-1", handled=False, simulated=False)
+    engine.route()
+    assert store.get(task["id"])["status"] == "pending"         # unchanged by quarantine
+    assert store.find("quarantine") and not store.find("interaction", direction="in", source="stranger@evil.org")
+
+    # Right thread, wrong sender is also quarantined
+    store.add("event", source="other@example.org", text="hi", task="", contact="",
+              thread_id="thr-1", handled=False, simulated=False)
+    engine.route()
+    assert len(store.find("quarantine")) == 2
+
+
+# --- Safety evidence model -------------------------------------------------
+
+def _reply(store, contact_id):
+    return store.find("interaction", direction="in", contact=contact_id)[-1]["id"]
+
+
+def _inbound(store, contact_id, text="ok"):
+    return store.add("interaction", direction="in", source="x", text=text,
+                     contact=contact_id, simulated=True)["id"]
+
+
+def _approve_if_needed(result):
+    if result["status"] == "needs_approval":
+        return policy.decide(result["data"]["approval_id"], True)
+    return result
+
+
+def _make_tournament(store, days_ahead=5):
+    start = (date.today() + timedelta(days=days_ahead)).isoformat()
+    domain.create_teams("t", ["A", "B", "C", "D"])
+    matches = domain.generate_fixtures("t", start, 2)["data"]
+    medic = _contact(store, "medic@example.org", category="medical", name="MedCo")
+    evid = _inbound(store, medic["id"], "quote INR 100")
+    person = _contact(store, "ump@example.org", category="umpire", name="Ump")
+    evid_p = _inbound(store, person["id"], "available")
+    for d in sorted({m["date"] for m in matches}):
+        domain.assign_shift(person["id"], d, "umpire", evid_p)
+    return matches, medic, evid, person
+
+
+def _verify_all(store, t="t"):
+    """Drive every mandatory check to verified with evidence."""
+    matches = store.find("match", tournament=t)
+    medic = store.find("contact", email="medic@example.org")[0]
+    evid = _reply(store, medic["id"])
+    for d in sorted({m["date"] for m in matches}):
+        domain.record_medical_quote("MedCo", d, 100, evid)
+        booking = domain.record_medical_booking("MedCo", d, "first aid team", evid)["data"]
+        domain.record_medical_credentials(booking["id"], "certificates", evid)
+        _approve_if_needed(domain.verify_medical_credentials(booking["id"]))
+    domain.update_safety_check(t, "first_aid_cover", "pending_verification")
+    venue = store.find("contact", email="venue@example.org")
+    evid_v = _inbound(store, venue[0]["id"], "documents attached") if venue else evid
+    docs = domain.record_venue_documents_received(t, [{"name": "insurance", "kind": "insurance"}], evid_v)["data"]["document_ids"]
+    _approve_if_needed(domain.verify_venue_documents(t, docs))
+    domain.record_weather_check(t, "Pune")
+    domain.create_emergency_response_plan(t, {k: "x" for k in
+        ("location", "entrance", "coordinator", "first_aid_contact", "medical_facility",
+         "access", "evacuation", "comms", "escalation", "recording")})
+    domain.record_emergency_contacts(t, [{"name": "L", "role": "event_lead", "phone_or_email": "l@x.org"},
+                                         {"name": "F", "role": "first_aid", "phone_or_email": "f@x.org"}])
+    domain.create_event_risk_assessment(t, [{"hazard": "heat", "likelihood": "m", "severity": "h",
+                                             "controls": "water", "residual_risk": "l", "owner": "lead"}])
+    for c in domain.CHECKS:
+        _approve_if_needed(domain.verify_safety_check(t, c))
+    return booking
+
+
+def test_safety_signoff_requires_verified_evidence(tmp_path):
+    store, engine = fresh(tmp_path)
+    store.add("programme", goal="g", budget=10000, mode="demo")
+    _contact(store, "venue@example.org")
+    _make_tournament(store)
+
+    # Nothing recorded: blocked before a human is even asked
+    assert domain.request_safety_signoff("t")["status"] == "blocked"
+    assert domain.create_run_sheet("t")["status"] == "blocked"
+
+    _verify_all(store)
+    held = domain.request_safety_signoff("t")
+    assert held["status"] == "needs_approval"
+    signoff = policy.decide(held["data"]["approval_id"], True)
+    assert signoff["status"] == "succeeded"
+    assert signoff["data"]["approved_by"] == "human"
+    assert signoff["data"]["fingerprint"]
+    assert domain.create_run_sheet("t")["status"] == "succeeded"
+
+
+def test_safety_quote_is_not_coverage(tmp_path):
+    store, engine = fresh(tmp_path)
+    store.add("programme", goal="g", budget=10000, mode="demo")
+    _contact(store, "venue@example.org")
+    matches, medic, evid, person = _make_tournament(store)
+    d0 = matches[0]["date"]
+    domain.record_medical_quote("MedCo", d0, 100, evid)          # quote only
+    # verify everything else quickly by faking the remaining checks
+    for c in ("risk_assessment", "venue_documents", "weather", "emergency_plan", "emergency_contacts"):
+        domain._set_check("t", c, "verified")
+    domain.update_safety_check("t", "first_aid_cover", "pending_verification")
+    _approve_if_needed(domain.verify_safety_check("t", "first_aid_cover"))
+    blocked = domain.request_safety_signoff("t")
+    assert blocked["status"] == "blocked" and "first_aid" in blocked["error"]
+
+
+def test_safety_unverified_document_blocks_signoff(tmp_path):
+    store, engine = fresh(tmp_path)
+    store.add("programme", goal="g", budget=10000, mode="demo")
+    venue = _contact(store, "venue@example.org")
+    evid = _inbound(store, venue["id"])
+    _make_tournament(store)
+    _verify_all(store)
+    # A new unverified document arrival re-opens the check
+    domain.record_venue_documents_received("t", [{"name": "new insurance"}], evid)
+    assert domain.request_safety_signoff("t")["status"] == "blocked"
+
+
+def test_safety_signoff_invalidated_by_change(tmp_path):
+    store, engine = fresh(tmp_path)
+    store.add("programme", goal="g", budget=10000, mode="demo")
+    _contact(store, "venue@example.org")
+    _make_tournament(store)
+    _verify_all(store)
+    held = domain.request_safety_signoff("t")
+    policy.decide(held["data"]["approval_id"], True)
+    assert domain.create_run_sheet("t")["status"] == "succeeded"
+    # A material change (new venue on file) invalidates the fingerprint
+    store.add("venue", name="Brand New Ground", contact="x", stage="identified")
+    assert domain.create_run_sheet("t")["status"] == "blocked"
+    domain.invalidate_safety_signoff("t", "venue change")
+    assert domain.create_run_sheet("t")["status"] == "blocked"
+
+
+def test_safety_critical_incident_blocks_signoff(tmp_path):
+    store, engine = fresh(tmp_path)
+    store.add("programme", goal="g", budget=10000, mode="demo")
+    _contact(store, "venue@example.org")
+    _make_tournament(store)
+    _verify_all(store)
+    lead = store.find("contact", email="ump@example.org")[0]
+    _approve_if_needed(domain.designate_event_lead(lead["id"]))
+    domain.escalate_safety_incident("t", "critical", "Pitch", "child collapsed")
+    assert store.find("notification")                          # lead was notified
+    blocked = domain.request_safety_signoff("t")
+    assert blocked["status"] == "blocked" and "critical" in blocked["error"]
+    inc = store.find("incident", severity="critical")[0]
+    _approve_if_needed(domain.acknowledge_incident(inc["id"]))
+    domain.record_incident_resolution(inc["id"], "hospital, stable")
+    held = domain.request_safety_signoff("t")
+    assert held["status"] == "needs_approval"
+
+
+def test_worker_cycle(tmp_path):
+    store, engine = fresh(tmp_path)
+    store.add("programme", goal="g", budget=1000, mode="demo")
+    asyncio.run(engine.worker(interval=0, max_cycles=1))   # one poll cycle, no work pending

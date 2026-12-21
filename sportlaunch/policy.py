@@ -1,11 +1,13 @@
 """The policy gate. Every tool goes through here; prompts cannot override it.
 
-R0 read, R1 internal write, R2 outbound (approved once per tool = campaign),
+R0 read, R1 internal write, R2 outbound (approved once per OutreachCampaign:
+exact recipient + template + content version, capped and expiring),
 R3 money/booking/terms (approval of the exact arguments), R4 human decision.
 """
 import functools, hashlib, inspect, json
+from datetime import datetime, timedelta, timezone
 
-from .runtime import AGENT, TASK, RT
+from .runtime import AGENT, CALL, TASK, RT
 from .store import now
 
 REGISTRY = {}
@@ -55,17 +57,51 @@ def execute(name, args):
     return result
 
 
+def campaign(args, name):
+    """The OutreachCampaign an outbound (R2) call belongs to.
+
+    Approval is scoped to the exact recipient(s), the message template and the
+    content version, so one approval can never cover a different recipient or
+    materially different message.
+    """
+    recipient = args.get("email") or args.get("contact_id") or args.get("to") or ""
+    ids = args.get("contact_ids")
+    if isinstance(ids, list):
+        recipient = ",".join(sorted(str(i) for i in ids))
+    template_id = args.get("subject") or name
+    version = _digest(name, args)
+    return {
+        "campaign_id": _digest("campaign", str(recipient), template_id, version),
+        "approved_recipients": [str(recipient)] if recipient else [],
+        "approved_template_id": template_id,
+        "template_version": version,
+        "max_messages": RT.max_campaign_messages,
+        "expires_at": (datetime.now(timezone.utc) + timedelta(days=RT.campaign_days)).isoformat(timespec="seconds"),
+        "approved_by": None,
+    }
+
+
+def _live(campaign_rec):
+    return (campaign_rec or {}).get("decision") == "approved" and \
+        campaign_rec.get("expires_at", "") > now()
+
+
 def _request_approval(name, args, tier):
-    scope = f"campaign:{name}" if tier == 2 else f"exact:{_digest(name, args)}"
+    camp = campaign(args, name) if tier == 2 else None
+    scope = f"campaign:{camp['campaign_id']}" if camp else f"exact:{_digest(name, args)}"
     found = RT.store.find("approval", scope=scope)
-    if tier == 2 and any(a["decision"] == "approved" for a in found):
+    if tier == 2:
+        if any(_live(a) for a in found):
+            return None
+    elif any(a["decision"] == "approved" for a in found):
         return None
     if any(a["decision"] == "rejected" for a in found):
         return envelope("blocked", error="A human rejected this action.")
     pending = [a for a in found if a["decision"] == "pending" and a["args"] == args]
+    extra = {"expires_at": camp["expires_at"], "campaign": camp} if camp else {}
     approval = pending[0] if pending else RT.store.add(
         "approval", scope=scope, tool=name, args=args, tier=tier,
-        agent=AGENT.get(), task=TASK.get(), decision="pending")
+        agent=AGENT.get(), task=TASK.get(), decision="pending", **extra)
     return envelope("needs_approval", data={"approval_id": approval["id"]})
 
 
@@ -75,12 +111,16 @@ def decide(approval_id, approve):
     if not a or a["decision"] != "pending":
         raise ValueError("No pending approval with that id")
     RT.store.update(approval_id, decision="approved" if approve else "rejected", decided=now())
+    if approve and a.get("campaign"):
+        RT.store.update(approval_id, campaign={**a["campaign"], "approved_by": "human"})
     result = None
     if approve:
         token, ttoken = AGENT.set(a["agent"]), TASK.set(a["task"])
+        ctoken = CALL.set((a["tool"], a["args"]))
         try:
             result = execute(a["tool"], a["args"])   # the system runs the exact approved call
         finally:
+            CALL.reset(ctoken)
             AGENT.reset(token)
             TASK.reset(ttoken)
     task = RT.store.get(a["task"]) if a["task"] else None
@@ -100,6 +140,13 @@ def tool(tier, check=None):
         @functools.wraps(fn)
         def guarded(*a, **kw):
             args = dict(inspect.signature(fn).bind(*a, **kw).arguments)
+            token = CALL.set((name, args))
+            try:
+                return _guarded(fn, name, args, tier, check)
+            finally:
+                CALL.reset(token)
+
+        def _guarded(fn, name, args, tier, check):
             task = TASK.get()
             RT.calls[task] = RT.calls.get(task, 0) + 1
             if RT.calls[task] > RT.max_tool_calls:

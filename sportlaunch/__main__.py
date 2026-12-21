@@ -23,6 +23,11 @@ def main():
         a.add_argument(field)
     e = sub.add_parser("event", help="inject a demo event, e.g. a cancellation")
     e.add_argument("text")
+    for name in ("gmail-auth", "gmail-status", "gmail-disconnect"):
+        sub.add_parser(name)
+    w = sub.add_parser("worker", help="background poller: replies, follow-ups, resume")
+    w.add_argument("--interval", type=int, default=60)
+    w.add_argument("--cycles", type=int, default=0, help="0 = forever")
     args = p.parse_args()
 
     store = Store(args.db)
@@ -30,7 +35,7 @@ def main():
     live = args.live or bool(existing and existing[0]["mode"] == "live")
     engine = Engine(store, Live(store) if live else Simulator(store))
 
-    if args.cmd in ("start", "resume") and not (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GOOGLE_GENAI_USE_VERTEXAI")):
+    if args.cmd in ("start", "resume", "worker") and not (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GOOGLE_GENAI_USE_VERTEXAI")):
         p.error("Set GOOGLE_API_KEY first (from Google AI Studio).")
     if args.cmd == "start":
         asyncio.run(engine.start(args.goal, args.budget))
@@ -51,6 +56,18 @@ def main():
                         role="representative", opted_out=False))
     elif args.cmd == "event":
         store.add("event", source="human", text=args.text, task="", handled=False, simulated=True)
+    elif args.cmd == "gmail-auth":
+        from . import gmail
+        print(json.dumps(gmail.complete_gmail_oauth(), indent=2))
+    elif args.cmd == "gmail-status":
+        from . import gmail
+        print(json.dumps(gmail.get_gmail_connection(), indent=2))
+    elif args.cmd == "gmail-disconnect":
+        from . import gmail
+        print(json.dumps(gmail.disconnect_gmail(), indent=2))
+    elif args.cmd == "worker":
+        cycles = args.cycles or None
+        asyncio.run(engine.worker(interval=args.interval, max_cycles=cycles))
     elif args.cmd == "log":
         for x in store.find("audit"):
             print(x["created"], x["agent"], x["tool"], x["result"]["status"])

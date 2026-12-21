@@ -40,9 +40,19 @@ SPECS = {
     "impact": ("Impact and Reporting agent", "Report confirmed outcomes, clearly labelled if simulated.",
         [d.calculate_impact, d.calculate_standings, d.generate_report]),
     "safety": ("Event Safety and Medical Readiness agent",
-        "Prepare risk assessment, first aid, venue documents, weather and emergency plan, then ask for sign-off. Never declare an unsafe venue acceptable or an emergency resolved.",
-        c.OUTREACH + [d.create_safety_record, d.request_medical_quote, d.check_weather_alerts,
-                      d.request_safety_signoff, d.escalate_safety_incident]),
+        "Assemble the event safety package: structured risk assessment, verified first-aid "
+        "coverage (a booking, not a quote), venue documents, fresh weather, emergency plan "
+        "and contacts. Only a human can verify evidence or sign off. Report incidents "
+        "immediately; never declare an emergency resolved yourself.",
+        c.OUTREACH + [d.search_medical_providers, d.request_medical_quote, d.record_medical_quote,
+                      d.record_medical_booking, d.record_medical_credentials, d.verify_medical_credentials,
+                      d.check_medical_coverage, d.create_event_risk_assessment, d.update_safety_check,
+                      d.verify_safety_check, d.record_venue_documents_received, d.verify_venue_documents,
+                      d.record_weather_check, d.create_emergency_response_plan, d.record_emergency_contacts,
+                      d.create_safety_checklist, d.request_safety_signoff, d.invalidate_safety_signoff,
+                      d.escalate_safety_incident, d.notify_event_lead, d.get_incident_status,
+                      d.acknowledge_incident, d.escalate_unacknowledged_incident,
+                      d.record_incident_resolution, d.designate_event_lead]),
 }
 EXTRA = {
     "venue": [] + c.DISCOVERY + [d.check_availability, d.hold_booking, d.create_calendar_event],
@@ -53,7 +63,7 @@ EXTRA = {
     "procurement": [] + [d.create_purchase_order, d.track_delivery, c.web_search],
     "finance": [] + [d.record_commitment, d.reconcile_invoice],
     "operations": [] + [d.record_incident, d.create_calendar_event],
-    "safety": [] + [d.create_event_risk_assessment, d.verify_venue_safety_documents, d.create_emergency_response_plan, d.create_safety_checklist, d.search_medical_providers],
+    "safety": [] + [d.notify_event_lead, d.get_incident_status, d.escalate_unacknowledged_incident],
 }
 EXTRA["community"] = c.DISCOVERY
 

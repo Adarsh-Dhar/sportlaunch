@@ -3,6 +3,7 @@ from contextvars import ContextVar
 
 AGENT: ContextVar[str] = ContextVar("agent", default="human")
 TASK: ContextVar[str] = ContextVar("task", default="")
+CALL: ContextVar[tuple] = ContextVar("call", default=(None, {}))
 
 
 class RT:
@@ -10,4 +11,6 @@ class RT:
     adapter = None
     max_messages = 60       # per programme
     max_tool_calls = 40     # per task run
+    max_campaign_messages = 25   # per approved outreach campaign
+    campaign_days = 7             # campaign approval lifetime
     calls: dict = {}

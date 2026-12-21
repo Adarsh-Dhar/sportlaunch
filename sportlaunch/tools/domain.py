@@ -2,8 +2,9 @@
 from datetime import date, timedelta
 from itertools import combinations
 
-from ..policy import tool, Blocked
+from ..policy import tool, Blocked, _digest
 from ..runtime import TASK, RT
+from ..store import now
 from .core import dispatch
 
 
@@ -336,64 +337,480 @@ def place_order(supplier: str, items: str, amount: float) -> dict:
     return RT.store.add("order", supplier=supplier, items=items, amount=amount, status="ordered")
 
 
-# Event safety
-CHECKS = ["risk_assessment", "first_aid_cover", "venue_documents", "weather", "emergency_plan", "emergency_contacts"]
+# Event safety — evidence-based readiness
+#
+# Every mandatory check is a record with a status:
+#   not_started -> in_progress -> pending_verification -> verified | failed | expired
+# Evidence (quotes, documents, bookings, forecasts) is stored in its own records;
+# a human verifies it through tier-4 tools. A quote is never coverage.
+
+CHECKS = ["risk_assessment", "first_aid_cover", "venue_documents", "weather",
+          "emergency_plan", "emergency_contacts"]
+DERIVED = ["safeguarding_clearance", "staffing"]
+ALL_CHECKS = CHECKS + DERIVED
+STATUSES = ("not_started", "in_progress", "pending_verification", "verified", "failed", "expired")
+SEVERITIES = ("minor", "serious", "critical")
+FRESH_DAYS = 14          # weather forecast is only trusted this close to the event
+
+
+def _check(tournament, check):
+    return RT.store.get(f"safety-{tournament}-{check}")
+
+
+def _set_check(tournament, check, status, **extra):
+    if status not in STATUSES:
+        raise Blocked(f"status must be one of {STATUSES}")
+    rid = f"safety-{tournament}-{check}"
+    old = RT.store.get(rid)
+    data = dict(tournament=tournament, check=check, status=status, details=old.get("details", "") if old else "",
+                evidence=old.get("evidence", "") if old else "", verified_by=old.get("verified_by") if old else None,
+                verified_at=old.get("verified_at") if old else None, expires_at=old.get("expires_at") if old else None)
+    data.update(extra)
+    if status != "verified":
+        data["verified_by"], data["verified_at"] = None, None
+    return RT.store.add("safety", id=rid, **data)
+
+
+def _event_date(tournament):
+    dates = sorted(m["date"] for m in RT.store.find("match", tournament=tournament))
+    return dates[0] if dates else None
 
 
 @tool(1)
-def create_safety_record(tournament: str, check: str, details: str, evidence_id: str) -> dict:
-    """check: one of risk_assessment, first_aid_cover, venue_documents, weather, emergency_plan,
-    emergency_contacts. evidence_id is a received reply id, required for first aid and venue documents."""
+def update_safety_check(tournament: str, check: str, status: str, note: str = "") -> dict:
+    """Move a check to in_progress, pending_verification or failed, with a reason."""
     if check not in CHECKS:
         raise Blocked(f"check must be one of {CHECKS}")
-    if check in ("first_aid_cover", "venue_documents"):
-        _evidence(evidence_id)
-    return RT.store.add("safety", id=f"safety-{tournament}-{check}", tournament=tournament,
-                        check=check, details=details, evidence=evidence_id)
+    if status not in ("in_progress", "pending_verification", "failed", "expired"):
+        raise Blocked("Agents cannot mark a check verified; a human must.")
+    return _set_check(tournament, check, status, details=note)
 
 
-@tool(2)
-def request_medical_quote(contact_id: str, on_date: str) -> dict:
-    """Ask a medical provider to quote for cover."""
-    return dispatch(contact_id, "Medical cover", f"Can you provide first aid cover on {on_date}? Please quote.")
+@tool(4)
+def verify_safety_check(tournament: str, check: str, note: str = "") -> dict:
+    """A human verifies the evidence behind a check. This is the only path to 'verified'."""
+    if check not in CHECKS:
+        raise Blocked(f"check must be one of {CHECKS}")
+    return _set_check(tournament, check, "verified", verified_by="human", verified_at=now(),
+                      details=note or (_check(tournament, check) or {}).get("details", ""))
 
 
 @tool(0)
-def check_weather_alerts(city: str, on_date: str) -> dict:
-    """Weather and heat risks."""
-    return RT.adapter.weather(city, on_date)
+def create_safety_checklist(tournament: str) -> dict:
+    """Status of every mandatory check plus derived safeguarding/staffing checks."""
+    out = {c: (_check(tournament, c) or {}).get("status", "not_started") for c in CHECKS}
+    out.update(_derived_checks(tournament))
+    return out
 
 
-def _checks_complete(tournament):
-    have = {r["check"] for r in RT.store.find("safety", tournament=tournament)}
-    missing = [c for c in CHECKS if c not in have]
-    if missing:
-        raise Blocked(f"Missing checks: {missing}")
+def _derived_checks(tournament):
+    """Checks computed from other agents' records; they cannot be hand-verified."""
+    teams = {t["name"] for t in RT.store.find("team", tournament=tournament)}
+    kids = [p for p in RT.store.find("participant") if p.get("team") in teams]
+    safeguarding = ("not_applicable" if not kids else
+                    "verified" if all(p["approved"] and p["consent"] == "verified" for p in kids) else "failed")
+    matches = RT.store.find("match", tournament=tournament)
+    dates = {m["date"] for m in matches}
+    staffed = {a["date"] for a in RT.store.find("assignment") if a["status"] == "assigned"}
+    staffing = ("not_applicable" if not dates else
+                "verified" if dates <= staffed else ("in_progress" if staffed else "failed"))
+    return {"safeguarding_clearance": safeguarding, "staffing": staffing}
 
 
-@tool(4, check=_checks_complete)
-def request_safety_signoff(tournament: str) -> dict:
-    """A human signs off event safety once every check is recorded."""
-    have = {r["check"] for r in RT.store.find("safety", tournament=tournament)}
-    missing = [c for c in CHECKS if c not in have]
-    if missing:
-        raise Blocked(f"Missing checks: {missing}")
-    return RT.store.add("signoff", tournament=tournament)
+# Structured risk assessment
+@tool(1)
+def create_event_risk_assessment(tournament: str, hazards: list) -> dict:
+    """Record a structured risk assessment. hazards: list of dicts with hazard, likelihood,
+    severity, controls, residual_risk, owner. The LLM drafts; a human verifies."""
+    required = ("hazard", "likelihood", "severity", "controls", "residual_risk", "owner")
+    if not isinstance(hazards, list) or not hazards:
+        raise Blocked("hazards must be a non-empty list.")
+    for h in hazards:
+        missing = [k for k in required if k not in h]
+        if missing:
+            raise Blocked(f"each hazard needs {required}; missing {missing}")
+    record = RT.store.add("risk_assessment", tournament=tournament, hazards=hazards,
+                          review_status="pending_human_review")
+    _set_check(tournament, "risk_assessment", "pending_verification",
+               details=f"{len(hazards)} hazards recorded", evidence=record["id"])
+    return record
+
+
+# Medical cover
+@tool(0)
+def search_medical_providers(city: str) -> list:
+    """Local first aid and ambulance services."""
+    return RT.adapter.search("medical", city)
+
+
+@tool(2)
+def request_medical_quote(contact_id: str, on_date: str, details: str = "") -> dict:
+    """Ask a medical provider to quote for cover."""
+    return dispatch(contact_id, "Medical cover", f"Can you provide first aid cover on {on_date}? Please quote. {details}")
 
 
 @tool(1)
-def escalate_safety_incident(description: str) -> dict:
-    """Alert the human event lead at once. No approval needed."""
-    print(f"\n!!! SAFETY ESCALATION: {description}\n!!! Call emergency services if anyone is at risk.\n")
-    return RT.store.add("incident", description=description, task=TASK.get(), resolved=False)
+def record_medical_quote(provider: str, on_date: str, amount: float, evidence_id: str, details: str = "") -> dict:
+    """Store a quotation. A quote is not coverage."""
+    return RT.store.add("medical_quote", provider=provider, on_date=on_date, amount=amount,
+                        details=details, evidence=_evidence(evidence_id), status="received")
+
+
+@tool(1)
+def record_medical_credentials(booking_id: str, document: str, evidence_id: str, expires_at: str = "") -> dict:
+    """Attach qualification/service documentation to a booking for human review."""
+    _need(booking_id, "medical_booking")
+    return RT.store.add("medical_credential", booking=booking_id, document=document,
+                        evidence=_evidence(evidence_id), expires_at=expires_at, verified=False)
+
+
+@tool(1)
+def record_medical_booking(provider: str, on_date: str, coverage: str, evidence_id: str,
+                           reference: str = "") -> dict:
+    """Record confirmed first-aid coverage. Requires the provider's confirmation reply."""
+    quote = RT.store.find("medical_quote", provider=provider, on_date=on_date)
+    if not quote:
+        raise Blocked("No recorded quote from this provider for that date; request and record one first.")
+    return RT.store.add("medical_booking", provider=provider, on_date=on_date, coverage=coverage,
+                        reference=reference, evidence=_evidence(evidence_id), status="confirmed",
+                        credentials_verified=False)
+
+
+@tool(4)
+def verify_medical_credentials(booking_id: str, note: str = "") -> dict:
+    """A human verifies the provider's qualifications and service documents."""
+    _need(booking_id, "medical_booking")
+    creds = RT.store.find("medical_credential", booking=booking_id)
+    if not creds:
+        raise Blocked("No credentials on file for this booking.")
+    for c in creds:
+        RT.store.update(c["id"], verified=True, verified_by="human", verified_at=now())
+    return RT.store.update(booking_id, credentials_verified=True)
+
+
+@tool(0)
+def check_medical_coverage(tournament: str) -> dict:
+    """Does confirmed cover exist for every match date? Quotes do not count."""
+    dates = sorted({m["date"] for m in RT.store.find("match", tournament=tournament)})
+    bookings = RT.store.find("medical_booking", status="confirmed")
+    covered = {b["on_date"] for b in bookings if b.get("credentials_verified")}
+    return {"match_dates": dates, "covered_dates": sorted(covered),
+            "gaps": [d for d in dates if d not in covered], "covered": all(d in covered for d in dates)}
+
+
+def _first_aid_ok(tournament):
+    """Confirmed, credential-verified cover must exist for every match date."""
+    dates = sorted({m["date"] for m in RT.store.find("match", tournament=tournament)})
+    if not dates:
+        event = _event_date(tournament)
+        dates = [event] if event else []
+    if not dates:
+        return bool(RT.store.find("medical_booking", status="confirmed"))
+    covered = {b["on_date"] for b in RT.store.find("medical_booking", status="confirmed")
+               if b.get("credentials_verified")}
+    return all(d in covered for d in dates)
+
+
+# Venue safety documents
+@tool(1)
+def record_venue_documents_received(tournament: str, documents: list, evidence_id: str) -> dict:
+    """Record that venue safety documents arrived. documents: list of dicts with name,
+    kind (safety|insurance|fire|emergency_contacts|access|inspection), expires_at."""
+    if not isinstance(documents, list) or not documents:
+        raise Blocked("documents must be a non-empty list.")
+    reply = _evidence(evidence_id)
+    ids = []
+    for d in documents:
+        ids.append(RT.store.add("venue_doc", tournament=tournament, name=d.get("name", "document"),
+                                doc_type=d.get("kind", "safety"), expires_at=d.get("expires_at", ""),
+                                evidence=reply, verified=False)["id"])
+    _set_check(tournament, "venue_documents", "pending_verification",
+               details=f"{len(ids)} documents received", evidence=reply)
+    return {"document_ids": ids}
+
+
+@tool(4)
+def verify_venue_documents(tournament: str, document_ids: list, note: str = "") -> dict:
+    """A human verifies the received documents are genuine, current and applicable."""
+    docs = []
+    for did in document_ids:
+        doc = _need(did, "venue_doc")
+        if doc["tournament"] != tournament:
+            raise Blocked(f"{did} belongs to another tournament.")
+        if doc.get("expires_at") and doc["expires_at"] < date.today().isoformat():
+            raise Blocked(f"{did} is expired.")
+        docs.append(RT.store.update(did, verified=True, verified_by="human", verified_at=now()))
+    return {"verified": [d["id"] for d in docs]}
+
+
+# Weather
+@tool(1)
+def record_weather_check(tournament: str, city: str) -> dict:
+    """Fetch and store the forecast for the tournament dates. Re-check close to the event."""
+    dates = sorted({m["date"] for m in RT.store.find("match", tournament=tournament)})
+    on_date = dates[0] if dates else date.today().isoformat()
+    forecast = RT.adapter.weather(city, on_date)
+    event = _event_date(tournament)
+    horizon = (date.fromisoformat(event) - date.today()).days if event else 0
+    rec = RT.store.add("weather_check", tournament=tournament, city=city, on_date=on_date,
+                       retrieved_at=now(), forecast=forecast, simulated=RT.adapter.simulated,
+                       beyond_forecast=horizon > FRESH_DAYS)
+    _set_check(tournament, "weather", "pending_verification",
+               details=f"forecast for {city} on {on_date}" + (" (beyond reliable window; recheck needed)" if horizon > FRESH_DAYS else ""),
+               evidence=rec["id"])
+    return rec
+
+
+def _weather_ok(tournament):
+    event = _event_date(tournament)
+    checks = RT.store.find("weather_check", tournament=tournament)
+    if not checks:
+        return False, "no weather check recorded"
+    latest = max(checks, key=lambda c: c["retrieved_at"])
+    if latest.get("simulated") and RT.adapter.simulated is False:
+        return False, "weather data is simulated"
+    retrieved = date.fromisoformat(latest["retrieved_at"][:10])
+    if event:
+        gap = (date.fromisoformat(event) - retrieved).days
+        if gap > FRESH_DAYS:
+            return False, f"weather check is {gap} days before the event; recheck within {FRESH_DAYS} days"
+    elif (date.today() - retrieved).days > FRESH_DAYS:
+        return False, "weather check is stale"
+    return True, ""
+
+
+# Emergency response plan and contacts
+@tool(1)
+def create_emergency_response_plan(tournament: str, plan: dict) -> dict:
+    """Record the event-specific emergency plan. plan needs: location, entrance, coordinator,
+    first_aid_contact, medical_facility, access, evacuation, comms, escalation, recording."""
+    required = ("location", "entrance", "coordinator", "first_aid_contact", "medical_facility",
+                "access", "evacuation", "comms", "escalation", "recording")
+    missing = [k for k in required if not plan.get(k)]
+    if missing:
+        raise Blocked(f"emergency plan missing: {missing}")
+    rec = RT.store.add("emergency_plan", tournament=tournament, **{k: plan[k] for k in required})
+    _set_check(tournament, "emergency_plan", "pending_verification",
+               details=f"plan for {plan['location']}", evidence=rec["id"])
+    return rec
+
+
+@tool(1)
+def record_emergency_contacts(tournament: str, contacts: list) -> dict:
+    """Record named emergency contacts. contacts: list of {name, role, phone_or_email}.
+    Must include an event_lead and a first_aid contact."""
+    roles = {c.get("role") for c in contacts}
+    if "event_lead" not in roles or "first_aid" not in roles:
+        raise Blocked("Emergency contacts must name an event_lead and a first_aid contact.")
+    rec = RT.store.add("emergency_contacts", tournament=tournament, contacts=contacts)
+    _set_check(tournament, "emergency_contacts", "pending_verification",
+               details=f"{len(contacts)} contacts", evidence=rec["id"])
+    return rec
+
+
+# Incidents and real notification
+@tool(1)
+def escalate_safety_incident(tournament: str, severity: str, location: str, description: str) -> dict:
+    """Report a safety incident. Creates a record and notifies the pre-authorised event lead.
+    The AI supports the response; a human acknowledges and takes over."""
+    if severity not in SEVERITIES:
+        raise Blocked(f"severity must be one of {SEVERITIES}")
+    incident = RT.store.add("incident", tournament=tournament, severity=severity, location=location,
+                            description=description, task=TASK.get(), status="open",
+                            acknowledged_by=None, resolved=False, created=now())
+    _notify_lead(incident)
+    return incident
+
+
+def _notify_lead(incident):
+    """Notify every pre-authorised emergency contact. Returns delivery records."""
+    leads = RT.store.find("contact", emergency_lead=True)
+    sent = []
+    if not leads:
+        RT.store.add("alert", alert_kind="no_event_lead", incident=incident["id"],
+                     text="No event lead designated; a human must be told directly.")
+        print(f"\n!!! SAFETY ESCALATION [{incident['severity'].upper()}] at {incident['location']}: "
+              f"{incident['description']}\n!!! Call emergency services if anyone is at risk.\n")
+        return sent
+    subject = f"SAFETY INCIDENT [{incident['severity'].upper()}] {incident['tournament']}"
+    body = (f"Incident {incident['id']} at {incident['location']}: {incident['description']}\n"
+            f"Reported {incident['created']}. Acknowledge with acknowledge_incident.")
+    for lead in leads:
+        try:
+            RT.adapter.notify(lead["email"], subject, body)
+            sent.append({"contact": lead["id"], "channel": "email", "ok": True})
+        except Exception as exc:
+            RT.store.add("alert", alert_kind="notify_failed", incident=incident["id"], contact=lead["id"],
+                         error=str(exc))
+            sent.append({"contact": lead["id"], "channel": "email", "ok": False, "error": str(exc)})
+    RT.store.update(incident["id"], notifications=sent)
+    return sent
+
+
+@tool(4)
+def designate_event_lead(contact_id: str) -> dict:
+    """A human authorises a contact as an emergency notification destination."""
+    c = _need(contact_id, "contact")
+    return RT.store.update(contact_id, emergency_lead=True, name=c["name"])
+
+
+@tool(1)
+def notify_event_lead(incident_id: str) -> dict:
+    """Re-send the emergency notification for an incident."""
+    incident = _need(incident_id, "incident")
+    return {"notifications": _notify_lead(incident)}
+
+
+@tool(0)
+def get_incident_status(incident_id: str) -> dict:
+    """Current status of an incident."""
+    i = _need(incident_id, "incident")
+    return {k: i.get(k) for k in ("id", "tournament", "severity", "location", "status",
+                                 "acknowledged_by", "resolved", "created", "notifications")}
+
+
+@tool(4)
+def acknowledge_incident(incident_id: str, note: str = "") -> dict:
+    """A human acknowledges the incident and takes over the response."""
+    i = _need(incident_id, "incident")
+    if i.get("resolved"):
+        raise Blocked("Incident already resolved.")
+    return RT.store.update(incident_id, status="acknowledged", acknowledged_by="human",
+                           acknowledged_at=now(), ack_note=note)
+
+
+@tool(1)
+def escalate_unacknowledged_incident(incident_id: str) -> dict:
+    """Re-notify and raise the alarm if a serious/critical incident is still unacknowledged."""
+    i = _need(incident_id, "incident")
+    if i.get("status") == "acknowledged" or i.get("resolved"):
+        return {"incident": incident_id, "action": "none", "reason": "already acknowledged"}
+    sent = _notify_lead(i)
+    action = "renotified"
+    if i.get("severity") in ("serious", "critical"):
+        action = "escalated"
+        RT.store.add("alert", alert_kind="unacknowledged_incident", incident=incident_id,
+                     severity=i.get("severity"), text="Human event lead has not acknowledged.")
+        print(f"\n!!! UNACKNOWLEDGED {(i.get('severity') or 'incident').upper()} INCIDENT {incident_id}: "
+              f"{i['description']}\n")
+    return {"incident": incident_id, "action": action, "notifications": sent}
+
+
+@tool(1)
+def record_incident_resolution(incident_id: str, resolution: str) -> dict:
+    """Record the human-led resolution. Requires prior acknowledgement."""
+    i = _need(incident_id, "incident")
+    if i.get("status") != "acknowledged":
+        raise Blocked("A human must acknowledge the incident before it can be resolved.")
+    return RT.store.update(incident_id, status="resolved", resolved=True,
+                           resolution=resolution, resolved_at=now())
+
+
+# Sign-off — current-version only
+def _assessment_version(tournament):
+    checks = sorted((c["check"], c.get("verified_at"), c.get("status"))
+                    for c in RT.store.find("safety", tournament=tournament))
+    evidence = sorted(e["id"] for e in RT.store.find("venue_doc", tournament=tournament)) + \
+        sorted(b["id"] for b in RT.store.find("medical_booking"))
+    return _digest("assessment", tournament, checks, evidence)
+
+
+def _fingerprint(tournament):
+    """Material conditions the sign-off depends on: dates, venue, bookings."""
+    matches = sorted((m["date"], m["stage"]) for m in RT.store.find("match", tournament=tournament))
+    venues = sorted((v["id"], v["name"], v.get("stage")) for v in RT.store.find("venue"))
+    bookings = sorted((b["venue"], b["date"], b["status"]) for b in RT.store.find("booking"))
+    return _digest("fingerprint", tournament, matches, venues, bookings)
+
+
+def _open_critical_incidents(tournament):
+    return [i for i in RT.store.find("incident", tournament=tournament)
+            if i.get("severity") == "critical" and not i.get("resolved")]
+
+
+CHECK_EVIDENCE = {"risk_assessment": "risk_assessment", "emergency_plan": "emergency_plan",
+                  "emergency_contacts": "emergency_contacts"}
+
+
+def _check_ready(tournament, check):
+    """Return (ok, reason) for one mandatory check."""
+    rec = _check(tournament, check)
+    status = (rec or {}).get("status", "not_started")
+    if status != "verified":
+        return False, f"{check} is {status}"
+    kind = CHECK_EVIDENCE.get(check)
+    if kind and not RT.store.find(kind, tournament=tournament):
+        return False, f"{check} is verified but has no supporting record"
+    if check == "first_aid_cover" and not _first_aid_ok(tournament):
+        return False, "first_aid_cover verified but no confirmed, credential-verified booking covers the match dates"
+    if check == "venue_documents":
+        docs = RT.store.find("venue_doc", tournament=tournament)
+        today = date.today().isoformat()
+        if not docs or not all(d.get("verified") for d in docs):
+            return False, "venue documents missing or unverified"
+        if any(d.get("expires_at") and d["expires_at"] < today for d in docs):
+            return False, "a venue document is expired"
+    if check == "weather":
+        ok, why = _weather_ok(tournament)
+        if not ok:
+            return False, why
+    return True, ""
+
+
+def _safety_ready(tournament, **_):
+    problems = []
+    for c in CHECKS:
+        ok, why = _check_ready(tournament, c)
+        if not ok:
+            problems.append(why)
+    for c, status in _derived_checks(tournament).items():
+        if status == "failed":
+            problems.append(f"{c} failed")
+        elif status == "in_progress":
+            problems.append(f"{c} still in progress")
+    critical = _open_critical_incidents(tournament)
+    if critical:
+        problems.append(f"{len(critical)} unresolved critical incident(s)")
+    if problems:
+        raise Blocked("Safety sign-off blocked: " + "; ".join(problems))
+
+
+@tool(4, check=_safety_ready)
+def request_safety_signoff(tournament: str, event_date: str = "") -> dict:
+    """A human signs off event safety. Requires every check verified with valid evidence,
+    no unresolved critical incidents, and a current weather review."""
+    _safety_ready(tournament)
+    return RT.store.add("signoff", tournament=tournament, event_date=event_date or _event_date(tournament),
+                        assessment_version=_assessment_version(tournament),
+                        fingerprint=_fingerprint(tournament), evidence_reviewed=True,
+                        approved_by="human", approved_at=now())
+
+
+@tool(1)
+def invalidate_safety_signoff(tournament: str, reason: str) -> dict:
+    """Mark the current sign-off stale after a material change (venue, date, conditions)."""
+    for s in RT.store.find("signoff", tournament=tournament):
+        if not s.get("invalidated"):
+            RT.store.update(s["id"], invalidated=True, invalidated_reason=reason, invalidated_at=now())
+    return {"invalidated": True, "reason": reason}
+
+
+def _current_signoff(tournament):
+    for s in reversed(RT.store.find("signoff", tournament=tournament)):
+        if not s.get("invalidated") and s.get("fingerprint") == _fingerprint(tournament):
+            return s
+    return None
 
 
 # Operations and impact
 @tool(1)
 def create_run_sheet(tournament: str) -> list:
-    """Run sheet from the fixtures. Requires a safety sign-off."""
-    if not RT.store.find("signoff", tournament=tournament):
-        raise Blocked("No safety sign-off for this tournament.")
+    """Run sheet from the fixtures. Requires a current (non-invalidated, fingerprint-matched) sign-off."""
+    signoff = _current_signoff(tournament)
+    if not signoff:
+        stale = [s for s in RT.store.find("signoff", tournament=tournament) if not s.get("invalidated")]
+        raise Blocked("Safety sign-off is missing or stale; a fresh human sign-off is required."
+                      if stale else "No safety sign-off for this tournament.")
     return RT.store.find("match", tournament=tournament)
 
 
@@ -568,45 +985,10 @@ def track_delivery(order_id: str) -> dict:
 
 # Operations and safety
 @tool(1)
-def record_incident(description: str) -> dict:
+def record_incident(description: str, tournament: str = "") -> dict:
     """Log a minor incident. Use escalate_safety_incident for anything serious."""
-    return RT.store.add("incident", description=description, task=TASK.get(), resolved=False)
-
-
-def _record(tournament, check, details, evidence_id=""):
-    return RT.store.add("safety", id=f"safety-{tournament}-{check}", tournament=tournament,
-                        check=check, details=details, evidence=evidence_id)
-
-
-@tool(1)
-def create_event_risk_assessment(tournament: str, risks_and_controls: str) -> dict:
-    """Record the risk assessment."""
-    return _record(tournament, "risk_assessment", risks_and_controls)
-
-
-@tool(1)
-def verify_venue_safety_documents(tournament: str, details: str, evidence_id: str) -> dict:
-    """Record documents received from the venue, citing its reply."""
-    return _record(tournament, "venue_documents", details, _evidence(evidence_id))
-
-
-@tool(1)
-def create_emergency_response_plan(tournament: str, plan: str) -> dict:
-    """Record the emergency plan."""
-    return _record(tournament, "emergency_plan", plan)
-
-
-@tool(0)
-def create_safety_checklist(tournament: str) -> dict:
-    """Which safety checks are done or missing."""
-    have = {r["check"] for r in RT.store.find("safety", tournament=tournament)}
-    return {c: c in have for c in CHECKS}
-
-
-@tool(0)
-def search_medical_providers(city: str) -> list:
-    """Local first aid and ambulance services."""
-    return RT.adapter.search("medical", city)
+    return RT.store.add("incident", tournament=tournament, description=description,
+                        task=TASK.get(), status="logged", resolved=False)
 
 
 # Workforce extras

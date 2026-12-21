@@ -1,5 +1,6 @@
 """Every agent calls every one of its tools through the real ADK runner (scripted model)."""
 import asyncio
+from datetime import date, timedelta
 
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_response import LlmResponse
@@ -55,6 +56,7 @@ def test_every_tool_on_every_agent(tmp_path):
     def outreach(agent, category):
         run(agent, "search_organisations", category=category, city="Pune")
         cid = run(agent, "find_contacts", name=f"Demo {agent} {category}", category=category)["id"]
+        run(agent, "find_contact_email", organisation=f"Demo {agent} {category}")
         run(agent, "upsert_contact", name="Rep", category=category, email=f"{agent}@example.org", role="representative")
         run(agent, "send_email", contact_id=cid, subject="Hello", body="Hi")
         run(agent, "read_inbox")
@@ -82,8 +84,9 @@ def test_every_tool_on_every_agent(tmp_path):
     run("sponsorship", "record_interest", sponsor_id=sponsor, evidence_id=reply(funder))
     run("sponsorship", "record_pledge", sponsor_id=sponsor, amount=1000, money_received=True)
 
+    start = (date.today() + timedelta(days=10)).isoformat()
     run("tournament", "create_teams", tournament="t", team_names=list("ABCDEFGH"))
-    matches = run("tournament", "generate_fixtures", tournament="t", start_date="2027-01-10", matches_per_day=4)
+    matches = run("tournament", "generate_fixtures", tournament="t", start_date=start, matches_per_day=4)
     for m in matches[:12]:
         run("tournament", "record_score", match_id=m["id"], runs_a=80, runs_b=60)
     run("tournament", "calculate_standings", tournament="t")
@@ -114,17 +117,64 @@ def test_every_tool_on_every_agent(tmp_path):
     run("finance", "get_budget_balance")
     run("finance", "execute_payment", invoice_id=invoice, amount=18000)
 
-    run("safety", "request_medical_quote", contact_id=medic, on_date="2027-01-10")
-    run("safety", "check_weather_alerts", city="Pune", on_date="2027-01-10")
-    for check in ["risk_assessment", "first_aid_cover", "venue_documents", "weather", "emergency_plan", "emergency_contacts"]:
-        run("safety", "create_safety_record", tournament="t", check=check, details="d", evidence_id=reply(medic))
+    # Safety: full evidence workflow. Quotes are not coverage; humans verify.
+    match_days = sorted({m["date"] for m in matches})
+    run("safety", "search_medical_providers", city="Pune")
+    for day in match_days:
+        run("safety", "request_medical_quote", contact_id=medic, on_date=day)
+        run("safety", "record_medical_quote", provider="Demo First Aid Unit", on_date=day,
+            amount=3000, evidence_id=reply(medic), details="first aid team")
+        booking_med = run("safety", "record_medical_booking", provider="Demo First Aid Unit",
+                          on_date=day, coverage="first aid team", evidence_id=reply(medic),
+                          reference=f"BK-{day}")["id"]
+        run("safety", "record_medical_credentials", booking_id=booking_med, document="first aid certificates",
+            evidence_id=reply(medic), expires_at="2028-01-01")
+        run("safety", "verify_medical_credentials", booking_id=booking_med, note="checked")
+    run("safety", "check_medical_coverage", tournament="t")
+    run("safety", "create_event_risk_assessment", tournament="t", hazards=[
+        {"hazard": "heat", "likelihood": "medium", "severity": "high", "controls": "shade, water",
+         "residual_risk": "low", "owner": "event lead"}])
+    run("safety", "update_safety_check", tournament="t", check="first_aid_cover",
+        status="pending_verification", note="booking confirmed")
+    run("safety", "verify_safety_check", tournament="t", check="risk_assessment", note="reviewed")
+    run("safety", "verify_safety_check", tournament="t", check="first_aid_cover", note="booking verified")
+    docs = run("safety", "record_venue_documents_received", tournament="t", evidence_id=reply(ground),
+               documents=[{"name": "public liability", "kind": "insurance", "expires_at": "2028-01-01"},
+                          {"name": "evacuation plan", "kind": "fire"}])["document_ids"]
+    run("safety", "verify_venue_documents", tournament="t", document_ids=docs, note="genuine")
+    run("safety", "verify_safety_check", tournament="t", check="venue_documents", note="ok")
+    run("safety", "record_weather_check", tournament="t", city="Pune")
+    run("safety", "verify_safety_check", tournament="t", check="weather", note="fresh forecast")
+    run("safety", "create_emergency_response_plan", tournament="t", plan={
+        "location": "Demo Ground River", "entrance": "Gate B", "coordinator": "Event Lead",
+        "first_aid_contact": "Demo First Aid Unit", "medical_facility": "Demo Hospital",
+        "access": "gate B", "evacuation": "north field", "comms": "whatsapp group",
+        "escalation": "call 108", "recording": "incident book"})
+    run("safety", "verify_safety_check", tournament="t", check="emergency_plan", note="ok")
+    run("safety", "record_emergency_contacts", tournament="t", contacts=[
+        {"name": "Lead", "role": "event_lead", "phone_or_email": "lead@example.org"},
+        {"name": "Medic", "role": "first_aid", "phone_or_email": "medic@example.org"}])
+    run("safety", "verify_safety_check", tournament="t", check="emergency_contacts", note="ok")
+    for d in sorted({m["date"] for m in matches}):
+        run("workforce", "assign_shift", contact_id=person, on_date=d, role="umpire",
+            evidence_id=reply(person))
+    run("safety", "create_safety_checklist", tournament="t")
+    run("safety", "designate_event_lead", contact_id=person)
+    incident = run("safety", "escalate_safety_incident", tournament="t", severity="minor",
+                   location="Boundary", description="child slipped")
+    run("safety", "notify_event_lead", incident_id=incident["id"])
+    run("safety", "get_incident_status", incident_id=incident["id"])
+    run("safety", "escalate_unacknowledged_incident", incident_id=incident["id"])
+    run("safety", "acknowledge_incident", incident_id=incident["id"], note="on site")
+    run("safety", "record_incident_resolution", incident_id=incident["id"], resolution="first aid given")
     run("safety", "request_safety_signoff", tournament="t")
-    run("safety", "escalate_safety_incident", description="test")
 
     run("operations", "create_run_sheet", tournament="t")
+    run("safety", "invalidate_safety_signoff", tournament="t", reason="test")
     run("operations", "record_checkin", person="Team A", tournament="t")
     run("operations", "broadcast_update", contact_ids=[school], message="Time change")
-    run("operations", "escalate_safety_incident", description="test 2")
+    run("operations", "escalate_safety_incident", tournament="t", severity="minor",
+        location="Gate", description="test 2")
     run("operations", "search_crm", category="school")
     run("impact", "calculate_impact")
     run("impact", "calculate_standings", tournament="t")
@@ -171,11 +221,6 @@ def test_every_tool_on_every_agent(tmp_path):
     run("finance", "record_commitment", label="x", amount=100)
     run("finance", "reconcile_invoice", invoice_id=invoice, order_id=order)
     run("operations", "record_incident", description="minor")
-    run("safety", "create_event_risk_assessment", tournament="t", risks_and_controls="heat")
-    run("safety", "verify_venue_safety_documents", tournament="t", details="d", evidence_id=reply(medic))
-    run("safety", "create_emergency_response_plan", tournament="t", plan="p")
-    run("safety", "create_safety_checklist", tournament="t")
-    run("safety", "search_medical_providers", city="Pune")
     for agent in ("community", "venue", "sponsorship", "workforce", "procurement", "safety"):
         run(agent, "opt_out_contact", contact_id=store.find("contact", email=f"{agent}@example.org")[0]["id"])
 

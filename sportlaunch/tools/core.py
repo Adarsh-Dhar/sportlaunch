@@ -2,8 +2,8 @@
 from datetime import date
 from math import asin, cos, radians, sin, sqrt
 
-from ..policy import tool, Blocked
-from ..runtime import AGENT, TASK, RT
+from ..policy import tool, Blocked, campaign
+from ..runtime import AGENT, CALL, TASK, RT
 
 SPECIALISTS = ["community", "venue", "sponsorship", "tournament", "workforce", "safeguarding",
                "procurement", "finance", "operations", "impact", "safety"]
@@ -81,7 +81,8 @@ def find_contacts(name: str, category: str) -> dict:
     if not RT.adapter.simulated:
         found = [c for c in RT.store.find("contact", category=category) if c["name"] == name]
         if not found:
-            raise Blocked("No known contact. Ask the human to add one.")
+            raise Blocked("No known contact. Use find_contact_email to look up a public address, "
+                          "save it with upsert_contact, or ask the human to add one.")
         return found[0]
     address = name.lower().replace(" ", ".") + "@example.org"
     old = RT.store.find("contact", email=address)
@@ -98,10 +99,19 @@ def dispatch(contact_id, subject, body):
         raise Blocked("Contact has opted out.")
     if c["role"] == "guardian" and AGENT.get() != "safeguarding":
         raise Blocked("Only the safeguarding agent contacts guardians.")
-    RT.adapter.send(c["email"], subject, body, {"category": c["category"], "name": c["name"],
-                                                "task": TASK.get(), "contact": contact_id})
+    name, args = CALL.get()
+    if name is None:                      # called outside a tool (e.g. tests, worker)
+        name, args = "send_email", {"contact_id": contact_id, "subject": subject, "body": body}
+    camp = campaign(args, name)
+    cid = camp["campaign_id"]
+    sent = RT.store.find("interaction", direction="out", campaign=cid)
+    if len(sent) >= camp["max_messages"]:
+        raise Blocked("Approved campaign message limit reached.")
+    ids = RT.adapter.send(c["email"], subject, body, {"category": c["category"], "name": c["name"],
+                                                    "task": TASK.get(), "contact": contact_id,
+                                                    "campaign": cid}) or {}
     return RT.store.add("interaction", direction="out", contact=contact_id, subject=subject,
-                        body=body, task=TASK.get(), simulated=RT.adapter.simulated)
+                        body=body, task=TASK.get(), campaign=cid, simulated=RT.adapter.simulated, **ids)
 
 
 @tool(2)
@@ -123,13 +133,19 @@ def opt_out_contact(contact_id: str) -> dict:
 
 
 @tool(0)
+def find_contact_email(organisation: str) -> list:
+    """Find public contact email addresses for an organisation via web search."""
+    return RT.adapter.find_contact_emails(organisation)
+
+
+@tool(0)
 def search_crm(category: str) -> list:
     """List saved contacts of a category."""
     return RT.store.find("contact", category=category)
 
 
 COMMON = [get_programme_state, submit_result, request_user_input]
-OUTREACH = [search_organisations, find_contacts, upsert_contact, send_email, read_inbox,
+OUTREACH = [search_organisations, find_contacts, find_contact_email, upsert_contact, send_email, read_inbox,
             search_crm, opt_out_contact]
 
 
@@ -151,16 +167,21 @@ def request_approval(action: str, details: str) -> dict:
 # Discovery
 @tool(0)
 def web_search(query: str) -> list:
-    """Search the web."""
-    if not RT.adapter.simulated:
-        raise Blocked("Live web search is not connected.")
-    return [{"title": f"Simulated result for {query}", "url": "https://example.org"}]
+    """Search the web for organisations, contacts, news or prices."""
+    return RT.adapter.web_search(query)
+
+
+_PLACE_CATEGORIES = (("school", "school"), ("college", "school"), ("ground", "venue"), ("venue", "venue"),
+                     ("stadium", "venue"), ("pitch", "venue"), ("clinic", "medical"), ("hospital", "medical"),
+                     ("ngo", "ngo"), ("sponsor", "sponsor"), ("supplier", "supplier"))
 
 
 @tool(0)
 def search_places(query: str, city: str) -> list:
-    """Find places such as grounds or schools."""
-    return RT.adapter.search("school" if "school" in query.lower() else "venue", city)
+    """Find places such as grounds, schools or clinics."""
+    q = query.lower()
+    category = next((cat for key, cat in _PLACE_CATEGORIES if key in q), "venue")
+    return RT.adapter.search(category, city)
 
 
 @tool(0)
