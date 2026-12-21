@@ -84,7 +84,7 @@ def test_every_tool_on_every_agent(tmp_path):
     run("sponsorship", "record_interest", sponsor_id=sponsor, evidence_id=reply(funder))
     run("sponsorship", "record_pledge", sponsor_id=sponsor, amount=1000, money_received=True)
 
-    start = (date.today() + timedelta(days=10)).isoformat()
+    start = (date.today() + timedelta(days=5)).isoformat()
     run("tournament", "create_teams", tournament="t", team_names=list("ABCDEFGH"))
     matches = run("tournament", "generate_fixtures", tournament="t", start_date=start, matches_per_day=4)
     for m in matches[:12]:
@@ -98,6 +98,7 @@ def test_every_tool_on_every_agent(tmp_path):
 
     run("workforce", "request_availability", contact_id=person, on_date="2027-01-10", role="umpire")
     shift = run("workforce", "assign_shift", contact_id=person, on_date="2027-01-10", role="umpire", evidence_id=reply(person))["id"]
+    run("workforce", "record_staff_credential", contact_id=person, role="umpire", document="umpire cert")
     run("workforce", "verify_staff_qualification", contact_id=person, role="umpire")
     run("workforce", "cancel_assignment", assignment_id=shift, reason="ill")
 
@@ -171,18 +172,22 @@ def test_every_tool_on_every_agent(tmp_path):
         {"name": "Medic", "role": "first_aid", "phone_or_email": store.get(medic)["email"]}])
     run("safety", "verify_safety_check", tournament="t", check="emergency_contacts", note="ok")
     # Staffing: football needs 1 referee + 2 assistant referees per match, all
-    # with human-verified qualifications.
+    # with human-verified qualifications backed by credential records. Each
+    # shift needs an availability reply for that exact date, role and tournament.
+    run("workforce", "record_staff_credential", contact_id=person, role="referee", document="ref cert")
     run("workforce", "verify_staff_qualification", contact_id=person, role="referee")
     officials = [(person, "referee")]
     for i, role in enumerate(("assistant_referee", "assistant_referee")):
         cid = run("workforce", "upsert_contact", name=f"Official {i}", category="umpire",
                   email=f"official{i}@example.org", role="representative")
-        run("workforce", "request_availability", contact_id=cid["id"],
-            on_date=match_days[0], role=role)
+        run("workforce", "record_staff_credential", contact_id=cid["id"], role=role,
+            document=f"assistant cert {i}")
         run("workforce", "verify_staff_qualification", contact_id=cid["id"], role=role)
         officials.append((cid["id"], role))
     for d in match_days:
         for cid, role in officials:
+            run("workforce", "request_availability", contact_id=cid, on_date=d, role=role,
+                tournament="t")
             run("workforce", "assign_shift", contact_id=cid, on_date=d, role=role,
                 tournament="t", evidence_id=reply(cid))
     run("safety", "create_safety_checklist", tournament="t")
@@ -203,6 +208,15 @@ def test_every_tool_on_every_agent(tmp_path):
     run("operations", "escalate_safety_incident", tournament="t", severity="minor",
         location="Gate", description="test 2")
     run("operations", "search_crm", category="school")
+    # Official results: evidence-backed score, then human verification.
+    for i, agent in enumerate(("tournament", "operations")):
+        pm = store.add("match", tournament="t", stage="Extra", team_a="A", team_b="B",
+                       date=f"2020-01-0{i + 1}", slot=90 + i, status="scheduled",
+                       required_roles={"referee": 0})
+        ev = store.add("scorecard", match=pm["id"], text=f"{pm['id']} A 2 - B 1 (scoreboard)")
+        run(agent, "record_score", match_id=pm["id"], score_a=2, score_b=1,
+            source="scoreboard", evidence_id=ev["id"])
+        run(agent, "verify_match_result", match_id=pm["id"])
     run("impact", "calculate_impact")
     run("impact", "calculate_standings", tournament="t")
     run("impact", "generate_report", title="r", text="x")

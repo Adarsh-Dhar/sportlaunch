@@ -247,15 +247,14 @@ def _make_tournament(store, engine, days_ahead=5):
     officials = []
     for i, role in enumerate(("referee", "assistant_referee", "assistant_referee")):
         c = _contact(store, f"off{i}@example.org", category="umpire", name=f"Off{i}")
-        _send_and_reply(store, engine, c["id"], domain.request_availability,
-                        {"contact_id": c["id"], "on_date": start, "role": role})
-        officials.append((c, role))
-    for c, role in officials:                        # football officials need human-verified quals
+        domain.record_staff_credential(c["id"], role, f"cert-{role}-{i}")
         _approve_if_needed(domain.verify_staff_qualification(c["id"], role))
+        officials.append((c, role))
     for d in sorted({m["date"] for m in matches}):
         for c, role in officials:
-            ev = _reply(store, c["id"])
-            domain.assign_shift(c["id"], d, role, ev, tournament="t")
+            _send_and_reply(store, engine, c["id"], domain.request_availability,
+                            {"contact_id": c["id"], "on_date": d, "role": role, "tournament": "t"})
+            domain.assign_shift(c["id"], d, role, _reply(store, c["id"]), tournament="t")
     return matches, medic, officials[0][0]
 
 
@@ -480,12 +479,12 @@ def test_staffing_is_tournament_scoped(tmp_path):
     domain.create_teams("t", ["A", "B", "C", "D"])
     matches = domain.generate_fixtures("t", "2027-02-01", 2)["data"]
     c = _contact(store, "ump@example.org", category="umpire")
-    _send_and_reply(store, engine, c["id"], domain.request_availability,
-                    {"contact_id": c["id"], "on_date": "2027-02-01", "role": "umpire"})
-    ev = _reply(store, c["id"])
     for d in sorted({m["date"] for m in matches}):
-        for _ in range(3):
-            domain.assign_shift(c["id"], d, "umpire", ev, tournament="other-event")
+        _send_and_reply(store, engine, c["id"], domain.request_availability,
+                        {"contact_id": c["id"], "on_date": d, "role": "umpire",
+                         "tournament": "other-event"})
+        domain.assign_shift(c["id"], d, "umpire", _reply(store, c["id"]),
+                            tournament="other-event")
     derived = domain._derived_checks("t")
     assert derived["staffing"] != "verified"      # another event's staff do not count
 

@@ -145,10 +145,13 @@ class Engine:
     def _resume_waiting(self):
         """Move waiting tasks back to pending when an unprocessed correlated reply
         is already stored — covers replies that arrived during the agent's turn,
-        before it went waiting, or while the worker was down."""
+        before it went waiting, or while the worker was down. Only real,
+        task-correlated replies wake a task: automatic messages (bounces,
+        out-of-office, auto-replies) and uncorrelated messages never do."""
+        from .tools.core import _wake_reply
         for t in self.store.find("task", status="waiting"):
             fresh = [i for i in self.store.find("interaction", task=t["id"], direction="in")
-                     if not i.get("consumed")]
+                     if not i.get("consumed") and _wake_reply(i, t["id"])]
             if fresh:
                 for i in fresh:
                     self.store.update(i["id"], consumed=True)

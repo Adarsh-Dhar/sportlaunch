@@ -32,7 +32,7 @@ def _guardian(store, email="guardian@example.org"):
 
 
 def _teams_fixtures(store, tournament="t", start=None):
-    start = start or (date.today() + timedelta(days=10)).isoformat()
+    start = start or (date.today() + timedelta(days=5)).isoformat()
     domain.create_teams(tournament, ["A", "B", "C", "D"])
     return domain.generate_fixtures(tournament, start, 2)["data"]
 
@@ -249,13 +249,13 @@ def _staffed(store, engine):
     officials = []
     for i, role in enumerate(("referee", "assistant_referee", "assistant_referee")):
         c = _contact(store, f"off{i}@example.org", category="umpire", name=f"Off{i}")
-        _send_and_reply(store, engine, c["id"], domain.request_availability,
-                        {"contact_id": c["id"], "on_date": matches[0]["date"], "role": role})
-        officials.append((c, role))
-    for c, role in officials:
+        domain.record_staff_credential(c["id"], role, f"cert-{role}-{i}")
         _approve_if_needed(domain.verify_staff_qualification(c["id"], role))
+        officials.append((c, role))
     for d in sorted({m["date"] for m in matches}):
         for c, role in officials:
+            _send_and_reply(store, engine, c["id"], domain.request_availability,
+                            {"contact_id": c["id"], "on_date": d, "role": role, "tournament": "t"})
             domain.assign_shift(c["id"], d, role, _reply(store, c["id"]), tournament="t")
     return matches, officials
 
@@ -269,7 +269,8 @@ def test_staffing_roles_not_headcount(tmp_path):
     for i in range(3):
         c = _contact(store, f"u{i}@example.org", category="umpire", name=f"U{i}")
         _send_and_reply(store, engine, c["id"], domain.request_availability,
-                        {"contact_id": c["id"], "on_date": matches[0]["date"], "role": "umpire"})
+                        {"contact_id": c["id"], "on_date": matches[0]["date"], "role": "umpire",
+                         "tournament": "t"})
         people.append(c)
     d = matches[0]["date"]
     for c in people:
@@ -301,6 +302,9 @@ def test_staffing_simultaneous_conflict(tmp_path):
     # A second match at the same date+slot forces a real simultaneity conflict.
     twin = store.add("match", tournament="t", stage="Extra", team_a="A", team_b="B",
                      date=d, slot=matches[0]["slot"], required_roles={"referee": 1})
+    # A fresh availability reply bound to this exact date/role/tournament.
+    _send_and_reply(store, engine, ref["id"], domain.request_availability,
+                    {"contact_id": ref["id"], "on_date": d, "role": "referee", "tournament": "t"})
     ev = _reply(store, ref["id"])
     domain.assign_shift(ref["id"], d, "referee", ev, tournament="t", match_id=matches[0]["id"])
     domain.assign_shift(ref["id"], d, "referee", ev, tournament="t", match_id=twin["id"])

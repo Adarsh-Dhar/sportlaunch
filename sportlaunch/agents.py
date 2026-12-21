@@ -62,12 +62,14 @@ SPECS = {
 EXTRA = {
     "venue": [] + c.DISCOVERY + [d.check_availability, d.hold_booking, d.create_calendar_event],
     "sponsorship": [] + [c.web_search, d.score_sponsor_fit, d.check_grant_eligibility, d.generate_proposal, d.track_deliverable],
-    "tournament": [] + [d.recommend_format, d.check_conflicts, d.generate_certificates],
-    "workforce": [] + [d.check_qualification, d.verify_staff_qualification, d.find_replacement, c.web_search],
+    "tournament": [] + [d.recommend_format, d.check_conflicts, d.generate_certificates,
+                        d.verify_match_result],
+    "workforce": [] + [d.check_qualification, d.record_staff_credential, d.verify_staff_qualification,
+                       d.find_replacement, c.web_search],
     "safeguarding": [] + [d.create_form, d.get_responses, d.record_consent, d.check_documents],
     "procurement": [] + [d.create_purchase_order, d.track_delivery, c.web_search],
     "finance": [] + [d.record_commitment, d.reconcile_invoice],
-    "operations": [] + [d.record_incident, d.create_calendar_event],
+    "operations": [] + [d.record_incident, d.create_calendar_event, d.verify_match_result],
     "safety": [] + [d.notify_event_lead, d.get_incident_status, d.escalate_unacknowledged_incident],
 }
 EXTRA["community"] = c.DISCOVERY

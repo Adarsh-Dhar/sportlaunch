@@ -1,11 +1,12 @@
 """Specialist tools. Arithmetic, fixtures, age checks and money live in code, not the model."""
+import re
 import uuid
 from datetime import date, timedelta
 from itertools import combinations
 
 from ..policy import tool, Blocked, _digest
 from ..runtime import TASK, RT
-from ..store import now
+from ..store import DuplicateKey, now
 from .core import dispatch
 
 
@@ -81,19 +82,38 @@ def _money():
 def _commit(amount, label, source_type="", source_id=""):
     """Record a financial commitment exactly once per source obligation.
 
-    Sourced commitments (bookings, orders) dedupe on (source_type, source_id);
-    unsourced manual commitments dedupe on identical label+amount. A retry with
-    the same amount returns the existing record; a different amount for the same
-    obligation is rejected. The check runs before insertion so retries cannot
-    double-commit, and tier>=2 policy idempotency prevents re-execution anyway.
+    Sourced commitments (bookings, orders, other records) MUST carry both
+    source_type and source_id pointing at the record they pay for, and dedupe
+    on that pair. Unlinked manual commitments dedupe on identical label+amount
+    and are rejected when their amount is already committed to a sourced
+    obligation — the same booking cannot be committed under a different label.
+    The check runs before a unique-keyed insert, so retries cannot
+    double-commit even under concurrency, and tier>=2 idempotency prevents
+    re-execution anyway.
     """
     commitments = RT.store.find("commitment")
     if source_id:
+        if not source_type:
+            raise Blocked("source_id requires source_type.")
+        if not RT.store.get(source_id):
+            raise Blocked(f"Unknown source record {source_id}; a commitment must link to "
+                          "the booking, order or other record it pays for.")
         existing = next((c for c in commitments
                          if c.get("source_type") == source_type and c.get("source_id") == source_id), None)
+        key = f"{source_type}:{source_id}"
     else:
+        if source_type:
+            raise Blocked("source_type requires source_id; pass the record the money is for.")
         existing = next((c for c in commitments
                          if c.get("label") == label and c["amount"] == amount), None)
+        key = f"manual:{label}:{amount}"
+        if existing is None:
+            clash = next((c for c in commitments
+                          if c.get("source_id") and c["amount"] == amount), None)
+            if clash:
+                raise Blocked(f"INR {amount} is already committed to {clash.get('label')!r}. "
+                              "Link this commitment with source_type/source_id, or confirm it is "
+                              "a genuinely different obligation.")
     if existing:
         if existing["amount"] != amount:
             raise Blocked(f"A commitment for {label} already exists with amount "
@@ -101,8 +121,19 @@ def _commit(amount, label, source_type="", source_id=""):
         return existing
     if amount <= 0 or amount > _money()["remaining"]:
         raise Blocked(f"Amount {amount} is not within the remaining budget {_money()['remaining']}.")
-    return RT.store.add("commitment", amount=amount, label=label,
-                        source_type=source_type, source_id=source_id)
+    try:
+        return RT.store.add_unique("commitment", key, amount=amount, label=label,
+                                   source_type=source_type, source_id=source_id)
+    except DuplicateKey:
+        pool = RT.store.find("commitment")
+        again = next((c for c in pool if source_id
+                      and c.get("source_type") == source_type and c.get("source_id") == source_id), None)
+        if again is None and not source_id:
+            again = next((c for c in pool
+                          if c.get("label") == label and c["amount"] == amount), None)
+        if again and again["amount"] == amount:
+            return again
+        raise Blocked(f"A commitment for {label} already exists with a different amount.")
 
 
 # Venues
@@ -161,9 +192,13 @@ def confirm_booking(venue_id: str, on_date: str, amount: float, tournament: str 
     out = dispatch(v["contact"], "Booking request",
                    f"Please confirm our booking on {on_date} at INR {amount}.")
     bid = f"booking-{uuid.uuid4().hex[:8]}"
-    _commit(amount, f"venue {v['name']} {on_date}", source_type="booking", source_id=bid)
-    return RT.store.add("booking", id=bid, venue=venue_id, date=on_date, amount=amount,
-                        tournament=tournament, request_interaction=out["id"], status="requested")
+    with RT.store.tx():
+        # Booking and its financial commitment commit atomically: a crash
+        # between the two writes leaves neither behind, so a retry is clean.
+        booking = RT.store.add("booking", id=bid, venue=venue_id, date=on_date, amount=amount,
+                               tournament=tournament, request_interaction=out["id"], status="requested")
+        _commit(amount, f"venue {v['name']} {on_date}", source_type="booking", source_id=bid)
+        return booking
 
 
 @tool(4)
@@ -293,16 +328,54 @@ def _score(m):
     return (m.get("score_a", m.get("runs_a")), m.get("score_b", m.get("runs_b")))
 
 
+def _evidence_text(rec):
+    """All human-readable text fields of a stored evidence record."""
+    parts = []
+    for k in ("subject", "body", "text", "note", "notes", "description", "document",
+              "title", "name", "details", "coverage", "items"):
+        v = rec.get(k)
+        if isinstance(v, str):
+            parts.append(v)
+        elif isinstance(v, list):
+            parts += [str(x) for x in v]
+    return " ".join(parts)
+
+
+def _result_evidence_ok(m, evidence_id, score_a, score_b):
+    """The evidence behind an official result must identify THIS match: its id,
+    both team names, or the exact score line. Text-less artifact records
+    (scans, photos) are accepted as referenced evidence."""
+    rec = RT.store.get(evidence_id)
+    if not rec:
+        raise Blocked(f"Unknown evidence record {evidence_id}.")
+    text = _evidence_text(rec)
+    if not text:
+        return
+    low = text.lower()
+    if m["id"].lower() in low:
+        return
+    teams = [t.lower() for t in (m.get("team_a"), m.get("team_b")) if t]
+    team_hit = teams and all(re.search(r"(?<!\w)" + re.escape(t) + r"(?!\w)", low) for t in teams)
+    score_hit = any(p in text for p in (f"{score_a}-{score_b}", f"{score_a} - {score_b}",
+                                          f"{score_a}:{score_b}", f"{score_a} : {score_b}",
+                                          f"{score_a}/{score_b}"))
+    if not (team_hit or score_hit):
+        raise Blocked("The evidence does not identify this match, its teams or its score.")
+
+
 @tool(1)
 def record_score(match_id: str, score_a: int = None, score_b: int = None,
                  runs_a: int = None, runs_b: int = None,
-                 simulated: bool = False, source: str = "") -> dict:
+                 simulated: bool = False, source: str = "", evidence_id: str = "") -> dict:
     """Record a result. score_a/score_b are sport-neutral; runs_a/runs_b accepted for legacy callers.
 
     An official result is only accepted on or after the scheduled match date and
-    marks the match completed. Pass simulated=True for sample/test scores: they
-    are stored and usable for standings/brackets but labelled simulated and never
-    count as officially completed matches."""
+    MUST cite evidence_id — a stored record (scorecard, report, message) that
+    identifies the match, both teams, the score and the result source. Official
+    scores stay pending until a human runs verify_match_result; until then they
+    feed standings but never count as completed matches. Pass simulated=True for
+    sample/test scores: they are stored and usable for standings/brackets but
+    labelled simulated and never count as officially completed matches."""
     m = _need(match_id, "match")
     a, b = score_a if score_a is not None else runs_a, score_b if score_b is not None else runs_b
     if a is None or b is None:
@@ -313,9 +386,40 @@ def record_score(match_id: str, score_a: int = None, score_b: int = None,
     if date.fromisoformat(m["date"]) > date.today():
         raise Blocked(f"{match_id} is scheduled for {m['date']}; an official result cannot be "
                       "recorded before the match date. Pass simulated=True for sample data.")
-    return RT.store.update(match_id, score_a=a, score_b=b, status="completed",
-                           completed_at=now(), result_source="official",
-                           score_source=source or "agent")
+    if not evidence_id:
+        raise Blocked("Official results require evidence_id: a stored record identifying the "
+                      "match, both teams, the score and the result source. Pass simulated=True "
+                      "for sample data.")
+    _result_evidence_ok(m, evidence_id, a, b)
+    return RT.store.update(match_id, score_a=a, score_b=b, result_source="official",
+                           score_source=source or "agent", score_evidence=evidence_id,
+                           result_pending_verification=True)
+
+
+@tool(4)
+def verify_match_result(match_id: str) -> dict:
+    """A human verifies an official result against its stored evidence. This is the
+    only path to status='completed'; unverified and simulated scores never count
+    as official outcomes."""
+    m = _need(match_id, "match")
+    if m.get("result_source") == "simulated":
+        raise Blocked("Simulated results cannot be verified as official outcomes.")
+    if m.get("result_verified_by"):
+        raise Blocked("This result was already verified.")
+    if m.get("score_a") is None or m.get("score_b") is None:
+        raise Blocked("No score has been recorded for this match.")
+    if m.get("result_source") != "official":
+        raise Blocked("Only results recorded with result_source='official' can be verified.")
+    evidence_id = m.get("score_evidence") or ""
+    _result_evidence_ok(m, evidence_id, m["score_a"], m["score_b"])
+    stamp = now()
+    RT.store.add("result_verification", match=match_id, evidence=evidence_id,
+                 team_a=m.get("team_a"), team_b=m.get("team_b"),
+                 score_a=m["score_a"], score_b=m["score_b"],
+                 source=m.get("score_source") or "", reviewer="human", verified_at=stamp)
+    return RT.store.update(match_id, status="completed", completed_at=stamp,
+                           result_verified_by="human", result_verified_at=stamp,
+                           result_pending_verification=False)
 
 
 # Points systems per sport. Football: 3/1/0. Cricket league: 4/2/0.
@@ -367,22 +471,53 @@ def generate_bracket(tournament: str) -> list:
 
 # Workforce
 @tool(2)
-def request_availability(contact_id: str, on_date: str, role: str) -> dict:
-    """Ask a coach, umpire or volunteer whether they are free."""
-    return dispatch(contact_id, "Availability request", f"Are you available as {role} on {on_date}?")
+def request_availability(contact_id: str, on_date: str, role: str, tournament: str = "") -> dict:
+    """Ask a coach, umpire or volunteer whether they are free for a role on a date.
+    Always pass the tournament: the reply can then only be bound to shifts for
+    that exact date, role, person and tournament."""
+    what = f"as {role} on {on_date}"
+    if tournament:
+        what += f" for tournament '{tournament}'"
+    return dispatch(contact_id, "Availability request", f"Are you available {what}?")
+
+
+def _availability_request_ok(out, contact_id, on_date, role, tournament):
+    """The outbound request a reply answers must ask about THIS date, role,
+    person and tournament — one reply cannot cover a different shift."""
+    if not out or out.get("direction") != "out" or out.get("contact") != contact_id:
+        raise Blocked("The reply does not answer an availability request to this contact.")
+    if "Availability" not in (out.get("subject") or ""):
+        raise Blocked("The reply does not answer an availability request.")
+    body = out.get("body") or ""
+    if on_date not in body:
+        raise Blocked(f"The availability request was not for {on_date}; ask again for this date.")
+    if not re.search(r"(?<!\w)" + re.escape(role) + r"(?!\w)", body):
+        raise Blocked(f"The availability request was not for role {role!r}; ask again for this role.")
+    named = re.findall(r"tournament '([^']+)'", body) or re.findall(r"tournament ([\w-]+)", body)
+    if named:
+        if not tournament or tournament not in named:
+            raise Blocked("The availability request names a different tournament.")
+    elif tournament:
+        raise Blocked("The availability request does not name the tournament; "
+                      "send request_availability with tournament set.")
 
 
 @tool(1)
 def assign_shift(contact_id: str, on_date: str, role: str, evidence_id: str,
                  tournament: str = "", match_id: str = "") -> dict:
-    """Assign someone who replied that they are available. Scope to a tournament/match."""
+    """Assign someone who replied that they are available. The reply must answer
+    the availability request for this exact date, role, person and tournament —
+    a single-date reply cannot cover other dates or roles."""
     if match_id:
         m = _need(match_id, "match")
         tournament = tournament or m.get("tournament", "")
+    _evidence(evidence_id, contact_id)
+    reply = RT.store.get(evidence_id)
+    out = RT.store.get(reply.get("reply_to_interaction_id") or "")
+    _availability_request_ok(out, contact_id, on_date, role, tournament)
     return RT.store.add("assignment", contact=contact_id, date=on_date, role=role,
                         tournament=tournament, match=match_id, status="assigned",
-                        evidence=_evidence(evidence_id, contact_id,
-                                           request_subject="Availability"))
+                        evidence=evidence_id)
 
 
 @tool(1)
@@ -562,8 +697,10 @@ def request_supplier_quote(contact_id: str, items: str) -> dict:
 def place_order(supplier: str, items: str, amount: float) -> dict:
     """Order goods or transport."""
     oid = f"order-{uuid.uuid4().hex[:8]}"
-    _commit(amount, f"order {supplier}", source_type="order", source_id=oid)
-    return RT.store.add("order", id=oid, supplier=supplier, items=items, amount=amount, status="ordered")
+    with RT.store.tx():
+        order = RT.store.add("order", id=oid, supplier=supplier, items=items, amount=amount, status="ordered")
+        _commit(amount, f"order {supplier}", source_type="order", source_id=oid)
+        return order
 
 
 # Event safety — evidence-based readiness
@@ -662,6 +799,9 @@ def _staffing_gaps(tournament, matches, match_ids):
             if not c or a["role"] not in (c.get("qualified_roles") or []):
                 return False
             if c.get("qualification_verified_by") != "human":
+                return False
+            creds = RT.store.find("staff_credential", contact=a.get("contact"), role=a["role"])
+            if not any(x.get("verified") for x in creds):
                 return False
         return True
 
@@ -1494,9 +1634,11 @@ def generate_certificates(tournament: str) -> list:
 # Money and orders
 @tool(3)
 def record_commitment(label: str, amount: float, source_type: str = "", source_id: str = "") -> dict:
-    """Reserve money from the budget. Pass source_type/source_id to link the
-    commitment to the booking or order it pays for; duplicates of the same
-    obligation are deduplicated, inconsistent amounts are rejected."""
+    """Reserve money from the budget. Obligations that pay for a booking, order
+    or other record MUST pass source_type and source_id pointing at it; the pair
+    deduplicates, so the same obligation can never be committed twice even under
+    a different label. Unlinked manual entries are rejected when their amount is
+    already committed to a sourced obligation."""
     _commit(amount, label, source_type=source_type, source_id=source_id)
     return _money()
 
@@ -1536,19 +1678,46 @@ def check_qualification(contact_id: str) -> dict:
     return {"name": c["name"], "qualified_roles": c.get("qualified_roles", []),
             "verified": c.get("qualification_verified_by") == "human",
             "verified_at": c.get("qualification_verified_at"),
+            "evidence": c.get("qualification_evidence"),
+            "credentials": RT.store.find("staff_credential", contact=contact_id),
             "note": "A human must check certificates and background."}
 
 
-@tool(4)
-def verify_staff_qualification(contact_id: str, role: str) -> dict:
-    """A human confirms a staff member holds the qualification required for a role
-    (e.g. referee, umpire). Recorded on the CRM contact; agents cannot self-certify."""
+@tool(1)
+def record_staff_credential(contact_id: str, role: str, document: str) -> dict:
+    """Attach a qualification document (certificate reference, licence number,
+    card scan id) for a staff role. Stored for human review; not proof until
+    verify_staff_qualification approves it."""
     c = _need(contact_id, "contact")
+    if not document:
+        raise Blocked("A credential needs a document reference (certificate id, licence number, scan).")
+    return RT.store.add("staff_credential", contact=contact_id, contact_name=c["name"],
+                        role=role, document=document, verified=False)
+
+
+@tool(4)
+def verify_staff_qualification(contact_id: str, role: str, credential_id: str = "") -> dict:
+    """A human confirms a staff member holds the qualification required for a role
+    (e.g. referee, umpire). Requires a credential record on file for this contact
+    and role; the approval references that evidence. Agents cannot self-certify."""
+    c = _need(contact_id, "contact")
+    cred = RT.store.get(credential_id) if credential_id else None
+    if cred is None:
+        cands = [x for x in RT.store.find("staff_credential", contact=contact_id, role=role)
+                 if not x.get("verified")]
+        cred = cands[-1] if cands else None
+    if not cred or cred.get("contact") != contact_id or cred.get("role") != role:
+        raise Blocked("No qualification credential on file for this contact and role; "
+                      "record_staff_credential first, then verify it.")
+    if cred.get("verified"):
+        raise Blocked("This credential was already verified.")
+    RT.store.update(cred["id"], verified=True, verified_by="human", verified_at=now())
     roles = list(c.get("qualified_roles") or [])
     if role not in roles:
         roles.append(role)
     return RT.store.update(contact_id, qualified_roles=roles,
-                           qualification_verified_by="human", qualification_verified_at=now())
+                           qualification_verified_by="human", qualification_verified_at=now(),
+                           qualification_evidence=cred["id"])
 
 
 @tool(0)

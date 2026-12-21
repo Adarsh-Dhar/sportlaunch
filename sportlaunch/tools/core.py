@@ -1,4 +1,5 @@
 """Planning, discovery, communication and CRM tools."""
+import re
 from datetime import date
 from math import asin, cos, radians, sin, sqrt
 
@@ -59,43 +60,82 @@ def _tournaments():
     return sorted(names)
 
 
+def _task_tournaments(task):
+    """Tournaments a task is responsible for: names appearing as whole words in
+    its objective or notes. Empty means the task does not name one."""
+    text = " ".join([task.get("objective") or ""] + list(task.get("notes") or [])).lower()
+    return [t for t in _tournaments()
+            if re.search(r"(?<!\w)" + re.escape(t.lower()) + r"(?!\w)", text)]
+
+
 def validate_task_completion(task_id):
     """Deterministic check that a 'done' claim is backed by stored records.
 
-    Returns (ok, blockers). Only agents with verifiable completion requirements
-    are checked; everything else may report done freely."""
+    Returns (ok, blockers). Validators are scoped to the tournament(s) the task
+    names (all known tournaments when unnamed); only agents with verifiable
+    completion requirements are checked."""
     from . import domain            # lazy: domain imports this module
     task = RT.store.get(task_id) or {}
     agent = task.get("agent") or AGENT.get()
     s = RT.store
     blockers = []
+    scope = _task_tournaments(task)
+    tournaments = scope or _tournaments()
     if agent == "workforce":
-        for t in _tournaments():
+        if not tournaments:
+            blockers.append("no tournament has matches or participants yet")
+        for t in tournaments:
+            if not s.find("match", tournament=t):
+                blockers.append(f"{t}: no matches are scheduled")
+                continue
             derived = domain._derived_checks(t)
-            if derived["staffing"] in ("failed", "in_progress"):
+            if derived["staffing"] != "verified":
                 gaps = derived.get("staffing_gaps") or [f"staffing is {derived['staffing']}"]
                 blockers += [f"{t}: {g}" for g in gaps]
     elif agent == "operations":
-        for t in _tournaments():
-            if not s.find("run_sheet", tournament=t):
-                blockers.append(f"{t}: no run sheet has been generated and stored")
+        for t in tournaments:
+            current = domain._current_signoff(t)
+            sheets = [sh for sh in s.find("run_sheet", tournament=t)
+                      if current and sh.get("signoff_id") == current["id"]
+                      and sh.get("assessment_version") == current.get("assessment_version")]
+            if not sheets:
+                blockers.append(f"{t}: no run sheet linked to the current safety sign-off")
     elif agent == "venue":
-        bookings = s.find("booking")
-        outstanding = [b["id"] for b in bookings if b.get("status") in ("requested", "hold_requested")]
-        if outstanding:
-            blockers.append("bookings still awaiting confirmation: " + ", ".join(outstanding))
-        if bookings and not s.find("booking", status="confirmed"):
-            blockers.append("no booking has been confirmed")
+        if tournaments:
+            for t in tournaments:
+                dates = {m["date"] for m in s.find("match", tournament=t)}
+                relevant = [b for b in s.find("booking")
+                            if b.get("tournament") == t
+                            or (not b.get("tournament") and b.get("date") in dates)]
+                outstanding = [b["id"] for b in relevant
+                               if b.get("status") in ("requested", "hold_requested")]
+                if outstanding:
+                    blockers.append(f"{t}: bookings still awaiting confirmation: "
+                                    + ", ".join(outstanding))
+                if not relevant:
+                    blockers.append(f"{t}: no booking exists for this tournament")
+                elif not any(b.get("status") == "confirmed" for b in relevant):
+                    blockers.append(f"{t}: no confirmed booking for this tournament")
+        else:
+            bookings = s.find("booking")
+            outstanding = [b["id"] for b in bookings if b.get("status") in ("requested", "hold_requested")]
+            if outstanding:
+                blockers.append("bookings still awaiting confirmation: " + ", ".join(outstanding))
+            if bookings and not s.find("booking", status="confirmed"):
+                blockers.append("no booking has been confirmed")
     elif agent == "sponsorship":
         for sp in s.find("sponsor"):
             if sp.get("stage") in ("agreement_signed", "money_received") and not sp.get("amount"):
                 blockers.append(f"{sp['id']}: claims {sp['stage']} without a recorded amount")
     elif agent == "safeguarding":
+        named = set(scope)
         for p in s.find("participant"):
-            if not p.get("approved"):
+            if named and p.get("tournament") not in named:
+                continue
+            if not domain._participant_cleared(p, p.get("tournament", "")):
                 blockers.append(f"{p['id']}: participant approval gates not complete")
     elif agent == "safety":
-        for t in _tournaments():
+        for t in tournaments:
             try:
                 domain._safety_ready(t)
             except Exception as exc:
@@ -105,10 +145,25 @@ def validate_task_completion(task_id):
     return (not blockers, blockers)
 
 
+def _wake_reply(i, task_id):
+    """A stored inbound that may resume `task_id`: a real reply correlated to an
+    outgoing message OF THIS TASK. Automatic messages (bounces, out-of-office,
+    auto-replies) and uncorrelated messages never wake a task."""
+    if i.get("direction") != "in" or i.get("task") != task_id:
+        return False
+    if i.get("label") == "auto" or i.get("auto"):
+        return False
+    out_id = i.get("reply_to_interaction_id")
+    if not out_id:
+        return False
+    out = RT.store.get(out_id)
+    return bool(out and out.get("direction") == "out" and out.get("task") == task_id)
+
+
 def _unprocessed_replies(task_id):
-    "Inbound replies recorded for this task that the agent has not seen yet."
+    "Inbound wake-eligible replies recorded for this task that the agent has not seen yet."
     return [i for i in RT.store.find("interaction", task=task_id, direction="in")
-            if not i.get("consumed")]
+            if not i.get("consumed") and _wake_reply(i, task_id)]
 
 
 @tool(1)
