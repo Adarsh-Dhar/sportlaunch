@@ -38,9 +38,9 @@ def _teams_fixtures(store, tournament="t"):
     return domain.generate_fixtures(tournament, start, 2)["data"]
 
 
-def _submit(store, agent, status="done", summary="ok"):
+def _submit(store, agent, status="done", summary="ok", objective="x"):
     """Call submit_result as `agent` inside a real task context."""
-    task = store.add("task", agent=agent, objective="x", depends_on=[],
+    task = store.add("task", agent=agent, objective=objective, depends_on=[],
                      status="running", notes=[], attempts=1, summary="")
     token = TASK.set(task["id"])
     try:
@@ -73,9 +73,10 @@ def test_commitment_booking_created_once_and_deduped(tmp_path):
     assert len(commitments) == 1
     assert commitments[0]["source_type"] == "booking" and commitments[0]["source_id"] == bid
 
-    # Re-recording the same obligation by label does not add money.
+    # A manual entry with no obligation record is refused; it cannot silently
+    # create or duplicate money.
     res = _approve_if_needed(domain.record_commitment("venue Ground 2027-01-10", 5000))
-    assert res["status"] == "succeeded"
+    assert res["status"] == "blocked" and "obligation" in res["error"]
     assert len(store.find("commitment")) == 1
     assert domain._money()["committed"] == 5000
 
@@ -114,10 +115,14 @@ def test_commitment_order_dedup_and_manual_repeat(tmp_path):
     assert res["status"] == "blocked"
     assert len(store.find("commitment")) == 1
 
-    # A plain repeated manual commitment is also idempotent.
-    _approve_if_needed(domain.record_commitment("misc", 100))
-    _approve_if_needed(domain.record_commitment("misc", 100))
-    assert len([c for c in store.find("commitment") if c["label"] == "misc"]) == 1
+    # A plain repeated manual commitment is also idempotent — via a declared
+    # obligation record, never an auto-created one.
+    ob = domain.create_obligation("misc", 100)["data"]["id"]
+    _approve_if_needed(domain.record_commitment(
+        "misc", 100, source_type="obligation", source_id=ob))
+    _approve_if_needed(domain.record_commitment(
+        "misc", 100, source_type="obligation", source_id=ob))
+    assert len([c for c in store.find("commitment") if c["source_id"] == ob]) == 1
 
 
 # --- 2. Task completion validation --------------------------------------------
@@ -269,9 +274,9 @@ def test_future_match_cannot_be_officially_completed(tmp_path):
 
 
 def _scorecard(store, m, score_a, score_b, source="scoreboard"):
-    """A stored evidence record identifying the match, teams and score."""
+    """A stored evidence record identifying the match, both teams and the score."""
     return store.add("scorecard", match=m["id"],
-                     text=f"{m['id']} {m['team_a']} {score_a} - {m['team_b']} {score_b} ({source})")["id"]
+                     text=f"{m['id']} {m['team_a']} {score_a} - {score_b} {m['team_b']} ({source})")["id"]
 
 
 def test_past_match_records_official_completion(tmp_path):
@@ -449,7 +454,7 @@ def test_same_obligation_different_label_single_commitment(tmp_path):
     booking = _approve_if_needed(domain.confirm_booking(vid, "2027-01-10", 12000))
     assert booking["status"] == "succeeded"
     assert len(store.find("commitment")) == 1
-    # The same ₹12,000 obligation under a different label must not double-commit.
+    # A manual entry with no obligation record cannot touch the committed money.
     res = _approve_if_needed(domain.record_commitment("ground rental fee", 12000))
     assert res["status"] == "blocked"
     assert len(store.find("commitment")) == 1
@@ -471,8 +476,12 @@ def test_commitment_requires_real_source_record(tmp_path):
     res = _approve_if_needed(domain.record_commitment(
         "x", 100, source_type="booking", source_id="booking-ghost"))
     assert res["status"] == "blocked"
-    # A manual commitment with no conflicting obligation still works.
-    assert _approve_if_needed(domain.record_commitment("misc", 100))["status"] == "succeeded"
+    # A manual commitment with no obligation record is refused outright.
+    assert _approve_if_needed(domain.record_commitment("misc", 100))["status"] == "blocked"
+    # Once a real obligation exists, committing against it works.
+    ob = domain.create_obligation("misc", 100)["data"]["id"]
+    assert _approve_if_needed(domain.record_commitment(
+        "misc", 100, source_type="obligation", source_id=ob))["status"] == "succeeded"
 
 
 def test_booking_commitment_atomic_with_booking(tmp_path):
@@ -609,17 +618,25 @@ def test_manual_commitment_backed_by_obligation_record(tmp_path):
     store, engine = fresh(tmp_path)
     _programme(store)
     domain.create_budget("all", 50000)
-    res = _approve_if_needed(domain.record_commitment("misc", 100))
+    # The obligation is declared independently BEFORE any money is committed.
+    ob = domain.create_obligation("misc", 100)["data"]
+    res = _approve_if_needed(domain.record_commitment(
+        "misc", 100, source_type="obligation", source_id=ob["id"]))
     assert res["status"] == "succeeded"
     c = store.find("commitment")[0]
     assert c["label"] == "misc" and c["amount"] == 100
-    # Every commitment references a real obligation record.
-    ob = store.get(c["obligation"])
-    assert ob and ob["label"] == "misc" and ob["amount"] == 100
-    assert len(store.find("obligation")) == 1
-    # Repeating the same manual entry dedupes; it does not pile up obligations.
-    _approve_if_needed(domain.record_commitment("misc", 100))
+    assert c["source_type"] == "obligation" and c["source_id"] == ob["id"]
+    assert store.get(c["source_id"]) == ob
+    # Repeating the same obligation dedupes; it does not pile up commitments.
+    _approve_if_needed(domain.record_commitment(
+        "misc", 100, source_type="obligation", source_id=ob["id"]))
     assert len(store.find("commitment")) == 1 and len(store.find("obligation")) == 1
+    # A genuinely different obligation is a separate commitment.
+    ob2 = domain.create_obligation("other misc", 100)["data"]
+    assert ob2["id"] != ob["id"]
+    _approve_if_needed(domain.record_commitment(
+        "other misc", 100, source_type="obligation", source_id=ob2["id"]))
+    assert len(store.find("commitment")) == 2
 
 
 def test_commitment_rejects_wrong_source_type(tmp_path):
@@ -716,3 +733,174 @@ def test_assign_shift_validates_match_link(tmp_path):
     # The correct binding works.
     assert domain.assign_shift(c["id"], d1, "referee", ev, tournament="t",
                                match_id=m1["id"])["status"] == "succeeded"
+
+
+# --- 11. Audit fixes: exact-match evidence, verified impact, obligation-linked
+#     commitments and per-agent completion validation -------------------------
+
+def _past_matches(store, tournament="t"):
+    start = (date.today() - timedelta(days=10)).isoformat()
+    domain.create_teams(tournament, ["A", "B", "C", "D"])
+    return domain.generate_fixtures(tournament, start, 2)["data"]
+
+
+def test_result_evidence_requires_both_teams_and_score(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    m = _past_matches(store)[0]
+    # A bare score like '2-1' could belong to any fixture: rejected.
+    only_score = store.add("scorecard", text="final score 2-1")["id"]
+    res = domain.record_score(m["id"], score_a=2, score_b=1, evidence_id=only_score)
+    assert res["status"] == "blocked" and "both teams" in res["error"]
+    # Both teams but no score: rejected.
+    only_teams = store.add("scorecard", text=f"{m['team_a']} vs {m['team_b']} — great game")["id"]
+    res = domain.record_score(m["id"], score_a=2, score_b=1, evidence_id=only_teams)
+    assert res["status"] == "blocked"
+    # The match id alone: rejected.
+    only_id = store.add("scorecard", text=f"result for {m['id']}")["id"]
+    res = domain.record_score(m["id"], score_a=2, score_b=1, evidence_id=only_id)
+    assert res["status"] == "blocked"
+    # Evidence for a DIFFERENT match's teams and score: rejected.
+    other = store.add("scorecard", text="X 4 - 0 Y (scoreboard)")["id"]
+    res = domain.record_score(m["id"], score_a=2, score_b=1, evidence_id=other)
+    assert res["status"] == "blocked"
+    # Both teams AND the exact score together: accepted.
+    ev = _scorecard(store, m, 2, 1)
+    assert domain.record_score(m["id"], score_a=2, score_b=1, evidence_id=ev)["status"] == "succeeded"
+
+
+def test_impact_counts_only_human_verified_results(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    m1, m2 = _past_matches(store)[:2]
+    # m1: full official flow ending in human verification.
+    ev1 = _scorecard(store, m1, 2, 1)
+    domain.record_score(m1["id"], score_a=2, score_b=1, evidence_id=ev1)
+    _approve_if_needed(domain.verify_match_result(m1["id"]))
+    # m2: marked completed without a stored verification record — must not count.
+    ev2 = _scorecard(store, m2, 1, 0)
+    domain.record_score(m2["id"], score_a=1, score_b=0, evidence_id=ev2)
+    store.update(m2["id"], status="completed", completed_at="2020-01-01T00:00:00+00:00",
+                 result_source="official", result_pending_verification=False)
+    assert domain.calculate_impact()["data"]["matches_completed"] == 1
+    # A stored result_verification record is what makes it count.
+    store.add("result_verification", match=m2["id"], evidence=ev2, reviewer="human",
+              verified_at="2020-01-01T00:00:00+00:00")
+    assert domain.calculate_impact()["data"]["matches_completed"] == 2
+
+
+def test_commitment_requires_preexisting_obligation(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    domain.create_budget("all", 50000)
+    # No source at all: refused, and nothing is written.
+    res = _approve_if_needed(domain.record_commitment("misc", 100))
+    assert res["status"] == "blocked" and "obligation" in res["error"]
+    assert not store.find("commitment") and not store.find("obligation")
+    # The obligation is declared independently, then committed against its id.
+    ob = domain.create_obligation("misc", 100)["data"]
+    res = _approve_if_needed(domain.record_commitment(
+        "misc", 100, source_type="obligation", source_id=ob["id"]))
+    assert res["status"] == "succeeded"
+    c = store.find("commitment")[0]
+    assert c["source_type"] == "obligation" and c["source_id"] == ob["id"]
+    # The same obligation can never be committed twice, even relabelled.
+    res = _approve_if_needed(domain.record_commitment(
+        "renamed", 100, source_type="obligation", source_id=ob["id"]))
+    assert res["status"] == "succeeded" and len(store.find("commitment")) == 1
+    # A different amount against the same obligation is refused.
+    res = _approve_if_needed(domain.record_commitment(
+        "misc", 150, source_type="obligation", source_id=ob["id"]))
+    assert res["status"] == "blocked"
+    # create_obligation is idempotent for an identical declaration.
+    assert domain.create_obligation("misc", 100)["data"]["id"] == ob["id"]
+
+
+def test_community_done_requires_organisations_and_outreach(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    _, task = _submit(store, "community")
+    assert task["status"] == "blocked"
+    core.upsert_organisation("School", "school", "Pune")
+    _, task = _submit(store, "community")
+    assert task["status"] == "blocked"            # organisations alone are not outreach
+    c = _contact(store, "s@example.org")
+    _approve_if_needed(core.send_email(c["id"], "hi", "there"))
+    _, task = _submit(store, "community")
+    assert task["status"] == "done"
+
+
+def test_tournament_done_requires_teams_fixtures_clean_schedule(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    _, task = _submit(store, "tournament")
+    assert task["status"] == "blocked"
+    domain.create_teams("t", ["A", "B", "C", "D"])
+    _, task = _submit(store, "tournament", objective="fixtures for t")
+    assert task["status"] == "blocked"            # teams but no fixtures yet
+    domain.generate_fixtures("t", "2027-01-10", 2)
+    _, task = _submit(store, "tournament", objective="fixtures for t")
+    assert task["status"] == "done"
+    # A schedule that makes one team play three times in a day cannot be done.
+    for extra in store.find("match", tournament="t")[:3]:
+        store.update(extra["id"], date="2027-01-10", team_a="A", team_b="B")
+    _, task = _submit(store, "tournament", objective="fixtures for t")
+    assert task["status"] == "blocked" and "conflict" in task["summary"]
+
+
+def test_finance_done_requires_budget_and_reconciliation(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    _, task = _submit(store, "finance")
+    assert task["status"] == "blocked"            # no budget records
+    domain.create_budget("all", 50000)
+    _, task = _submit(store, "finance")
+    assert task["status"] == "done"
+    # An invoice that fails reconciliation blocks completion.
+    inv = domain.record_invoice("S", 100)["data"]["id"]
+    store.update(inv, matches=False)
+    _, task = _submit(store, "finance")
+    assert task["status"] == "blocked" and "reconciled" in task["summary"]
+    store.update(inv, matches=True)
+    _, task = _submit(store, "finance")
+    assert task["status"] == "done"
+    # Commitments beyond the budget also block: commit first, then shrink the line.
+    ob = domain.create_obligation("big", 40000)["data"]["id"]
+    _approve_if_needed(domain.record_commitment(
+        "big", 40000, source_type="obligation", source_id=ob))
+    _, task = _submit(store, "finance")
+    assert task["status"] == "done"
+    domain.create_budget("all", 10000)
+    _, task = _submit(store, "finance")
+    assert task["status"] == "blocked"
+
+
+def test_procurement_done_scoped_to_task(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    domain.create_budget("all", 50000)
+    _, task = _submit(store, "procurement", objective="research suppliers")
+    assert task["status"] == "blocked"            # nothing on file at all
+    core.upsert_organisation("Supplier Co", "supplier", "Pune")
+    _, task = _submit(store, "procurement", objective="research suppliers")
+    assert task["status"] == "done"               # research does not need orders
+    # A task that calls for a purchase needs an actual order record.
+    _, task = _submit(store, "procurement", objective="order kit for the tournament")
+    assert task["status"] == "blocked"
+    order = _approve_if_needed(domain.place_order("S", "kit", 100))
+    assert order["status"] == "succeeded"
+    _, task = _submit(store, "procurement", objective="order kit for the tournament")
+    assert task["status"] == "done"
+
+
+def test_impact_done_requires_report_with_metrics(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    _, task = _submit(store, "impact")
+    assert task["status"] == "blocked"
+    domain.generate_report("impact", "participation grew strongly")
+    _, task = _submit(store, "impact")
+    assert task["status"] == "blocked"            # no calculated figures
+    domain.generate_report("impact", "8 teams, 15 matches completed, INR 0 received")
+    _, task = _submit(store, "impact")
+    assert task["status"] == "done"

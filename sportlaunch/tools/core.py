@@ -53,10 +53,11 @@ def request_user_input(question: str) -> dict:
 
 
 def _tournaments():
-    """Every tournament referenced by matches or participants."""
+    """Every tournament referenced by teams, matches or participants."""
     s = RT.store
     names = {m.get("tournament") for m in s.find("match") if m.get("tournament")}
     names |= {p.get("tournament") for p in s.find("participant") if p.get("tournament")}
+    names |= {t.get("tournament") for t in s.find("team") if t.get("tournament")}
     return sorted(names)
 
 
@@ -137,6 +138,59 @@ def validate_task_completion(task_id):
         for sp in s.find("sponsor"):
             if sp.get("stage") in ("agreement_signed", "money_received") and not sp.get("amount"):
                 blockers.append(f"{sp['id']}: claims {sp['stage']} without a recorded amount")
+    elif agent == "community":
+        if not s.find("organisation"):
+            blockers.append("no organisation records exist to verify outreach against")
+        outreach = s.find("interaction", direction="out") + s.find("note")
+        if not outreach:
+            blockers.append("no outreach activity recorded (no messages sent or interactions logged)")
+    elif agent == "tournament":
+        if not tournaments:
+            blockers.append("no tournament has teams or fixtures yet")
+        for t in tournaments:
+            if not s.find("team", tournament=t):
+                blockers.append(f"{t}: no teams registered")
+            if not s.find("match", tournament=t):
+                blockers.append(f"{t}: no fixtures generated")
+                continue
+            per_day = {}
+            for m in s.find("match", tournament=t):
+                for team in (m.get("team_a"), m.get("team_b")):
+                    per_day.setdefault((team, m.get("date")), 0)
+                    per_day[(team, m.get("date"))] += 1
+            clashes = sorted(f"{team} on {d}" for (team, d), n in per_day.items() if n > 2)
+            if clashes:
+                blockers.append(f"{t}: schedule conflicts (a team plays more than twice "
+                                f"in a day): " + ", ".join(clashes[:3]))
+    elif agent == "finance":
+        if not s.find("budget"):
+            blockers.append("no budget records exist")
+        if domain._money()["remaining"] < 0:
+            blockers.append("committed funds exceed the recorded budget")
+        mismatched = [i["id"] for i in s.find("invoice") if i.get("matches") is False]
+        if mismatched:
+            blockers.append("invoices not reconciled to matching orders: " + ", ".join(mismatched))
+    elif agent == "procurement":
+        text = " ".join([task.get("objective") or ""] + list(task.get("notes") or [])).lower()
+        orders = s.find("order") + s.find("po")
+        quotes = [i for i in s.find("interaction", direction="out")
+                  if "quote" in (i.get("subject") or "").lower()]
+        suppliers = s.find("organisation", category="supplier")
+        needs_purchase = any(w in text for w in ("order", "purchase", "buy", "procure", "deliver"))
+        if needs_purchase and not orders:
+            blockers.append("the task calls for a purchase but no order or purchase-order "
+                            "record exists")
+        elif not orders and not quotes and not suppliers:
+            blockers.append("no procurement records (orders, purchase orders, supplier "
+                            "quote requests or supplier organisations)")
+    elif agent == "impact":
+        reports = [r for r in s.find("report") if (r.get("text") or "").strip()]
+        if not reports:
+            blockers.append("no impact report stored; calculate the metrics and save a "
+                            "report first")
+        elif not any(any(ch.isdigit() for ch in r.get("text") or "") for r in reports):
+            blockers.append("stored reports contain no calculated figures; regenerate the "
+                            "report with the computed metrics")
     elif agent == "safeguarding":
         named = set(scope)
         people = [p for p in s.find("participant")

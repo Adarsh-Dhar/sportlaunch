@@ -87,45 +87,34 @@ COMMITMENT_SOURCES = {"booking", "order", "invoice", "obligation", "medical_book
 def _commit(amount, label, source_type="", source_id=""):
     """Record a financial commitment exactly once per source obligation.
 
-    EVERY commitment must reference a real obligation record. Sourced
-    commitments (bookings, orders, invoices, obligations) MUST carry both
-    source_type and source_id, source_type must equal the record's actual
-    kind, and the pair dedupes — the same obligation can never be committed
-    twice even under a different label or amount. Unlinked manual entries are
-    backed by a dedicated 'obligation' record created in the same transaction,
-    and are rejected when their amount is already committed to a sourced
-    obligation. The check runs before a unique-keyed insert, so retries cannot
-    double-commit even under concurrency, and tier>=2 idempotency prevents
-    re-execution anyway.
+    EVERY commitment must reference a real obligation record via source_type
+    and source_id: the pair dedupes, so the same obligation can never be
+    committed twice even under a different label or amount. source_type must
+    equal the linked record's actual kind. Money that is not tied to a booking,
+    order or invoice must first be declared with create_obligation and then
+    committed against that obligation's id (source_type='obligation') — the
+    system never invents an obligation on the caller's behalf. The check runs
+    before a unique-keyed insert, so retries cannot double-commit even under
+    concurrency, and tier>=2 idempotency prevents re-execution anyway.
     """
     commitments = RT.store.find("commitment")
-    if source_id:
-        if not source_type:
-            raise Blocked("source_id requires source_type.")
-        kind = RT.store.kind_of(source_id)
-        if kind is None:
-            raise Blocked(f"Unknown source record {source_id}; a commitment must link to "
-                          "the booking, order or other record it pays for.")
-        if kind != source_type or source_type not in COMMITMENT_SOURCES:
-            raise Blocked(f"{source_id} is a {kind!r} record, not a payable {source_type!r} "
-                          f"obligation; source_type must match the record type "
-                          f"({', '.join(sorted(COMMITMENT_SOURCES))}).")
-        existing = next((c for c in commitments
-                         if c.get("source_type") == source_type and c.get("source_id") == source_id), None)
-        key = f"{source_type}:{source_id}"
-    else:
-        if source_type:
-            raise Blocked("source_type requires source_id; pass the record the money is for.")
-        existing = next((c for c in commitments
-                         if c.get("label") == label and c["amount"] == amount), None)
-        key = f"manual:{label}:{amount}"
-        if existing is None:
-            clash = next((c for c in commitments
-                          if c.get("source_id") and c["amount"] == amount), None)
-            if clash:
-                raise Blocked(f"INR {amount} is already committed to {clash.get('label')!r}. "
-                              "Link this commitment with source_type/source_id, or confirm it is "
-                              "a genuinely different obligation.")
+    if source_id and not source_type:
+        raise Blocked("source_id requires source_type.")
+    if not source_id:
+        raise Blocked("A commitment must reference the obligation it pays for. Call "
+                      "create_obligation first, then pass source_type='obligation' and "
+                      "source_id=<obligation id> — or link the booking, order or invoice.")
+    kind = RT.store.kind_of(source_id)
+    if kind is None:
+        raise Blocked(f"Unknown source record {source_id}; a commitment must link to "
+                      "the booking, order, obligation or other record it pays for.")
+    if kind != source_type or source_type not in COMMITMENT_SOURCES:
+        raise Blocked(f"{source_id} is a {kind!r} record, not a payable {source_type!r} "
+                      f"obligation; source_type must match the record type "
+                      f"({', '.join(sorted(COMMITMENT_SOURCES))}).")
+    existing = next((c for c in commitments
+                     if c.get("source_type") == source_type and c.get("source_id") == source_id), None)
+    key = f"{source_type}:{source_id}"
     if existing:
         if existing["amount"] != amount:
             raise Blocked(f"A commitment for {label} already exists with amount "
@@ -134,22 +123,11 @@ def _commit(amount, label, source_type="", source_id=""):
     if amount <= 0 or amount > _money()["remaining"]:
         raise Blocked(f"Amount {amount} is not within the remaining budget {_money()['remaining']}.")
     try:
-        if not source_id:
-            # A manual entry still needs a real obligation record behind it;
-            # both writes commit atomically so neither can exist alone.
-            with RT.store.tx():
-                obligation = RT.store.add("obligation", label=label, amount=amount, origin="manual")
-                return RT.store.add_unique("commitment", key, amount=amount, label=label,
-                                           source_type="", source_id="", obligation=obligation["id"])
         return RT.store.add_unique("commitment", key, amount=amount, label=label,
                                    source_type=source_type, source_id=source_id)
     except DuplicateKey:
-        pool = RT.store.find("commitment")
-        again = next((c for c in pool if source_id
-                      and c.get("source_type") == source_type and c.get("source_id") == source_id), None)
-        if again is None and not source_id:
-            again = next((c for c in pool
-                          if c.get("label") == label and c["amount"] == amount), None)
+        again = next((c for c in RT.store.find("commitment")
+                      if c.get("source_type") == source_type and c.get("source_id") == source_id), None)
         if again and again["amount"] == amount:
             return again
         raise Blocked(f"A commitment for {label} already exists with a different amount.")
@@ -361,9 +339,13 @@ def _evidence_text(rec):
 
 
 def _result_evidence_ok(m, evidence_id, score_a, score_b):
-    """The evidence behind an official result must be a real record with
-    readable content that identifies THIS match: its id, both team names, or
-    the exact score line. An empty evidence record is never accepted."""
+    """The evidence behind an official result must be a real stored record with
+    readable content that identifies THIS exact match: both team names AND the
+    exact score must appear in it. The stored record's id is the traceable
+    source reference carried onto the match and the human verification record.
+    Evidence that only carries the match id, only the team names, or only a
+    bare score like '2-1' is rejected — any of those could belong to a
+    different fixture."""
     rec = RT.store.get(evidence_id)
     if not rec:
         raise Blocked(f"Unknown evidence record {evidence_id}.")
@@ -372,15 +354,14 @@ def _result_evidence_ok(m, evidence_id, score_a, score_b):
         raise Blocked("The evidence record has no readable content; attach the actual "
                       "scorecard, report or message behind the result.")
     low = text.lower()
-    if m["id"].lower() in low:
-        return
     teams = [t.lower() for t in (m.get("team_a"), m.get("team_b")) if t]
-    team_hit = teams and all(re.search(r"(?<!\w)" + re.escape(t) + r"(?!\w)", low) for t in teams)
-    score_hit = any(p in text for p in (f"{score_a}-{score_b}", f"{score_a} - {score_b}",
-                                          f"{score_a}:{score_b}", f"{score_a} : {score_b}",
-                                          f"{score_a}/{score_b}"))
-    if not (team_hit or score_hit):
-        raise Blocked("The evidence does not identify this match, its teams or its score.")
+    team_hit = len(teams) == 2 and all(
+        re.search(r"(?<!\w)" + re.escape(t) + r"(?!\w)", low) for t in teams)
+    score_hit = re.search(
+        rf"(?<!\d){score_a}\s*[-:/]\s*{score_b}(?!\d)", text) is not None
+    if not (team_hit and score_hit):
+        raise Blocked("The evidence must identify this exact match: it has to name "
+                      "both teams and the exact score.")
 
 
 @tool(1)
@@ -1557,7 +1538,9 @@ def calculate_impact() -> dict:
     return {"simulated": RT.adapter.simulated,
             "matches_completed": sum(1 for m in s.find("match")
                                      if m.get("status") == "completed"
-                                     and m.get("result_source") != "simulated"),
+                                     and m.get("result_source") != "simulated"
+                                     and not m.get("result_pending_verification")
+                                     and s.find("result_verification", match=m["id"])),
             "approved_participants": len(s.find("participant", approved=True)),
             "confirmed_bookings": len(s.find("booking", status="confirmed")),
             "money_received": sum(x.get("amount", 0) for x in s.find("sponsor", stage="money_received")),
@@ -1674,16 +1657,29 @@ def generate_certificates(tournament: str) -> list:
 
 
 # Money and orders
+@tool(1)
+def create_obligation(label: str, amount: float) -> dict:
+    """Declare a financial obligation independently of any booking, order or
+    invoice, so a later record_commitment can reference it by id. This is the
+    only way to commit money that is not already tied to another record — the
+    commitment is never created without a pre-existing obligation behind it.
+    Repeating the same label and amount returns the existing obligation."""
+    if amount <= 0:
+        raise Blocked("Obligation amount must be positive.")
+    old = RT.store.find("obligation", label=label, amount=amount)
+    return old[0] if old else RT.store.add("obligation", label=label, amount=amount,
+                                           origin="declared")
+
+
 @tool(3)
 def record_commitment(label: str, amount: float, source_type: str = "", source_id: str = "") -> dict:
-    """Reserve money from the budget. Every commitment must reference a real
-    obligation record: obligations that pay for a booking, order, invoice or
-    other record MUST pass source_type and source_id pointing at it (source_type
-    must equal the record's kind), and the pair deduplicates, so the same
-    obligation can never be committed twice even under a different label.
-    Unlinked manual entries are backed by a dedicated obligation record created
-    atomically, and are rejected when their amount is already committed to a
-    sourced obligation."""
+    """Reserve money from the budget against a real obligation record. Pass
+    source_type and source_id pointing at the booking, order, invoice, medical
+    booking or obligation being paid for (source_type must equal the record's
+    kind); the pair deduplicates, so the same obligation can never be committed
+    twice even under a different label or amount. For expenses not tied to
+    another record, call create_obligation first and commit with
+    source_type='obligation' and its id."""
     _commit(amount, label, source_type=source_type, source_id=source_id)
     return _money()
 

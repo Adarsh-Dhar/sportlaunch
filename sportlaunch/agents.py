@@ -68,7 +68,7 @@ EXTRA = {
                        d.find_replacement, c.web_search],
     "safeguarding": [] + [d.create_form, d.get_responses, d.record_consent, d.check_documents],
     "procurement": [] + [d.create_purchase_order, d.track_delivery, c.web_search],
-    "finance": [] + [d.record_commitment, d.reconcile_invoice],
+    "finance": [] + [d.create_obligation, d.record_commitment, d.reconcile_invoice],
     "operations": [] + [d.record_incident, d.create_calendar_event, d.verify_match_result],
     "safety": [] + [d.notify_event_lead, d.get_incident_status, d.escalate_unacknowledged_incident],
 }

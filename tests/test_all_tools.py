@@ -213,7 +213,7 @@ def test_every_tool_on_every_agent(tmp_path):
         pm = store.add("match", tournament="t", stage="Extra", team_a="A", team_b="B",
                        date=f"2020-01-0{i + 1}", slot=90 + i, status="scheduled",
                        required_roles={"referee": 0})
-        ev = store.add("scorecard", match=pm["id"], text=f"{pm['id']} A 2 - B 1 (scoreboard)")
+        ev = store.add("scorecard", match=pm["id"], text=f"{pm['id']} A 2 - 1 B (scoreboard)")
         run(agent, "record_score", match_id=pm["id"], score_a=2, score_b=1,
             source="scoreboard", evidence_id=ev["id"])
         run(agent, "verify_match_result", match_id=pm["id"])
@@ -259,7 +259,9 @@ def test_every_tool_on_every_agent(tmp_path):
     order = store.find("order")[0]["id"]
     run("procurement", "create_purchase_order", supplier="S", items="kit", amount=100)
     run("procurement", "track_delivery", order_id=order)
-    run("finance", "record_commitment", label="x", amount=100)
+    obligation = run("finance", "create_obligation", label="x", amount=100)["id"]
+    run("finance", "record_commitment", label="x", amount=100,
+        source_type="obligation", source_id=obligation)
     run("finance", "reconcile_invoice", invoice_id=invoice, order_id=order)
     run("operations", "record_incident", description="minor")
     for agent in ("community", "venue", "sponsorship", "workforce", "procurement", "safety"):
