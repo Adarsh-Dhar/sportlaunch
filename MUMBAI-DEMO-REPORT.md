@@ -227,3 +227,45 @@ covered by new regression tests in `tests/test_final_fixes.py`:
 `pytest`: **80 passed** (full suite run locally in `.venv`; the earlier
 collection failure was an environment issue — `google-adk` is pinned in
 `requirements.txt` and installed in the project venv).
+
+## Third-pass verification — 2026-12-22
+
+Independent re-check of the second-pass fixes on the committed source
+(`794515c`):
+
+- **`pytest -q` in `.venv`: 80 passed, 0 failed** (17s). All four second-pass
+  fixes have dedicated regression tests in `tests/test_final_fixes.py`:
+  `test_commitment_requires_real_source_record`,
+  `test_manual_commitment_backed_by_obligation_record`,
+  `test_commitment_rejects_wrong_source_type`,
+  `test_done_blocked_when_no_records_exist`,
+  `test_verified_result_cannot_be_overwritten`,
+  `test_empty_evidence_record_rejected`,
+  `test_assign_shift_validates_match_link`,
+  `test_assign_shift_rejects_wrong_date_role_tournament`.
+- **Fresh end-to-end demo attempted on `mumbai-final3.db`** (demo mode,
+  `gemini-3.1-flash-lite`, human-operator driver `demo_driver.py`). The run
+  progressed through community, venue, sponsorship, finance, tournament,
+  procurement and impact (**done**) with workforce/safety/operations/
+  safeguarding still in flight when it was suspended. Observed live on the
+  hardened code:
+  - **Commitment integrity** — exactly two commitments, both source-linked:
+    `venue Demo Ground River 2027-03-20 ₹12,000 → booking-e11f47d1` and
+    `order demo.sports.supplies ₹18,000 → order-172c8013`. No unlinked or
+    duplicate commitments anywhere in the ledger.
+  - **Reply correlation** — 24 outbound / 24 inbound interactions, 0
+    quarantined; availability and quote replies resumed their tasks
+    automatically.
+  - **Completion gating** — the workforce `done` claim was refused and the
+    task re-opened with staffing-gap blockers instead of faking completion.
+- **Suspension reason (environment, not code):** the Google AI Studio
+  free-tier daily quota (500 req/day/model) was exhausted on every available
+  model (`gemini-3.1-flash-lite`, `gemini-3.5-flash-lite` via the
+  `gemini-2.5-flash` alias, `gemini-2.5-flash-lite`; `gemini-2.0-flash` is
+  retired). Quota resets in ~9h. The database is durable: resume with
+  `SPORTLAUNCH_MODEL=gemini-3.1-flash-lite .venv/bin/python demo_driver.py mumbai-final3.db`.
+
+Remaining demo work is therefore environmental, not software: finish the
+in-flight tasks after quota reset and confirm the safety sign-off path
+end-to-end (weather recheck inside the 14-day window is still required by
+design).
