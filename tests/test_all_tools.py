@@ -123,10 +123,10 @@ def test_every_tool_on_every_agent(tmp_path):
     for day in match_days:
         run("safety", "request_medical_quote", contact_id=medic, on_date=day)
         run("safety", "record_medical_quote", provider="Demo First Aid Unit", on_date=day,
-            amount=3000, evidence_id=reply(medic), details="first aid team")
+            amount=3000, evidence_id=reply(medic), details="first aid team", tournament="t")
         booking_med = run("safety", "record_medical_booking", provider="Demo First Aid Unit",
                           on_date=day, coverage="first aid team", evidence_id=reply(medic),
-                          reference=f"BK-{day}")["id"]
+                          reference=f"BK-{day}", tournament="t")["id"]
         run("safety", "record_medical_credentials", booking_id=booking_med, document="first aid certificates",
             evidence_id=reply(medic), expires_at="2028-01-01")
         run("safety", "verify_medical_credentials", booking_id=booking_med, note="checked")
@@ -152,12 +152,21 @@ def test_every_tool_on_every_agent(tmp_path):
         "escalation": "call 108", "recording": "incident book"})
     run("safety", "verify_safety_check", tournament="t", check="emergency_plan", note="ok")
     run("safety", "record_emergency_contacts", tournament="t", contacts=[
-        {"name": "Lead", "role": "event_lead", "phone_or_email": "lead@example.org"},
+        {"name": "Lead", "role": "event_lead", "phone_or_email": "lead@example.org",
+         "contact_id": person},
         {"name": "Medic", "role": "first_aid", "phone_or_email": "medic@example.org"}])
     run("safety", "verify_safety_check", tournament="t", check="emergency_contacts", note="ok")
+    # Staffing: every match needs `officials_needed` distinct assigned people.
+    officials = [person]
+    for i in range(2):
+        cid = run("workforce", "upsert_contact", name=f"Official {i}", category="umpire",
+                  email=f"official{i}@example.org", role="representative")
+        run("workforce", "send_email", contact_id=cid["id"], subject="Availability?", body="Free on match days?")
+        officials.append(cid["id"])
     for d in sorted({m["date"] for m in matches}):
-        run("workforce", "assign_shift", contact_id=person, on_date=d, role="umpire",
-            evidence_id=reply(person))
+        for cid in officials:
+            run("workforce", "assign_shift", contact_id=cid, on_date=d, role="umpire",
+                tournament="t", evidence_id=reply(cid))
     run("safety", "create_safety_checklist", tournament="t")
     run("safety", "designate_event_lead", contact_id=person)
     incident = run("safety", "escalate_safety_incident", tournament="t", severity="minor",

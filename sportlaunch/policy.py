@@ -64,10 +64,18 @@ def campaign(args, name):
     content version, so one approval can never cover a different recipient or
     materially different message.
     """
-    recipient = args.get("email") or args.get("contact_id") or args.get("to") or ""
+    recipient = args.get("email") or args.get("to") or ""
     ids = args.get("contact_ids")
     if isinstance(ids, list):
-        recipient = ",".join(sorted(str(i) for i in ids))
+        # Bind the campaign to the actual destination addresses, not internal ids.
+        resolved = []
+        for i in ids:
+            c = RT.store.get(str(i))
+            resolved.append((c or {}).get("email") or str(i))
+        recipient = ",".join(sorted(resolved))
+    elif not recipient and args.get("contact_id"):
+        c = RT.store.get(args["contact_id"])
+        recipient = (c or {}).get("email") or str(args["contact_id"])
     template_id = args.get("subject") or name
     version = _digest(name, args)
     return {
@@ -110,6 +118,9 @@ def decide(approval_id, approve):
     a = RT.store.get(approval_id)
     if not a or a["decision"] != "pending":
         raise ValueError("No pending approval with that id")
+    if a.get("expires_at") and a["expires_at"] <= now():
+        RT.store.update(approval_id, decision="rejected", decided=now())
+        raise ValueError("Approval expired; request a fresh one.")
     RT.store.update(approval_id, decision="approved" if approve else "rejected", decided=now())
     if approve and a.get("campaign"):
         RT.store.update(approval_id, campaign={**a["campaign"], "approved_by": "human"})

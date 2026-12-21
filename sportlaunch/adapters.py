@@ -1,6 +1,6 @@
 """Demo and live adapters. Agents and tools are identical; only this layer changes."""
 import base64, json, os, re, ssl, urllib.parse, urllib.request, uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import parseaddr
 
@@ -36,7 +36,7 @@ class Simulator:
         names = {"school": ["Demo Public School", "Demo Municipal School"], "ngo": ["Demo Child Trust", "Demo Youth NGO"],
                  "venue": ["Demo Ground North", "Demo Ground River"], "sponsor": ["Example Steel CSR", "Example Sports Foundation"],
                  "coach": ["Demo Coach A", "Demo Coach B"], "umpire": ["Demo Umpire A", "Demo Umpire B"],
-                 "medical": ["Demo First Aid Unit", "Demo Ambulance Service"], "supplier": ["Demo Cricket Supplies", "Demo Kit House"],
+                 "medical": ["Demo First Aid Unit", "Demo Ambulance Service"], "supplier": ["Demo Sports Supplies", "Demo Kit House"],
                  "volunteer": ["Demo Volunteer Group"]}
         if category not in names:
             raise Blocked(f"category must be one of {sorted(names)}")
@@ -54,7 +54,7 @@ class Simulator:
             text = ("We must decline this year." if "Steel" in name
                     else "We are interested in supporting. Please share next steps.")
         elif kind == "supplier":
-            text = "Quote: INR 18000 for the listed cricket kit."
+            text = f"Quote: INR 18000 for the listed {context.get('sport', 'sports')} kit."
         elif kind == "medical":
             text = "Quote: INR 3000 per match day for a first aid team."
         else:
@@ -215,13 +215,17 @@ class Live:
             raise Blocked(f"Could not locate {city} for weather.")
         g = place["results"][0]
         lat, lon = g["latitude"], g["longitude"]
-        today = datetime.now(timezone.utc).date().isoformat()
-        archive = date < today
+        today = datetime.now(timezone.utc).date()
+        archive = date < today.isoformat()
+        horizon = (today + timedelta(days=15)).isoformat()  # forecast_days=16 incl. today
+        if not archive and date > horizon:
+            return {"city": city, "date": date, "alerts": ["beyond_forecast_window"],
+                    "note": "Date is outside the reliable forecast window; a recheck close to the event is required.",
+                    "simulated": False, "source": "open-meteo", "beyond_forecast": True,
+                    "retrieved_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         base = "https://archive-api.open-meteo.com/v1/archive" if archive else "https://api.open-meteo.com/v1/forecast"
         params = {"latitude": lat, "longitude": lon, "daily": "temperature_2m_max,precipitation_probability_max",
                   "timezone": "auto", "start_date": date, "end_date": date}
-        if not archive:
-            params["forecast_days"] = 16
         fc = _http_json(base + "?" + urllib.parse.urlencode(params))
         daily = fc.get("daily", {})
         times = daily.get("time", [])
@@ -247,7 +251,9 @@ class Live:
     def send(self, to, subject, body, context):
         """Send via users.messages.send. Returns Gmail/thread/RFC ids for correlation."""
         to_l = to.lower()
-        if self.allowed and to_l not in self.allowed:
+        if not self.allowed:
+            raise Blocked("Live mode requires ALLOWED_RECIPIENTS to be set explicitly.")
+        if to_l not in self.allowed:
             raise Blocked(f"{to} is not in ALLOWED_RECIPIENTS")
         return self._send(to, subject, body, context)
 

@@ -1,7 +1,10 @@
 # SportLaunch agents
 
 A Programme Director and eleven specialists on Google ADK, with a durable task engine,
-a policy gate in code, and demo / live adapters. No frontend.
+a policy gate in code, and demo / live adapters. A minimal web UI exists in
+`sportlaunch/ui.py` (FastAPI + Uvicorn); run it with
+`uvicorn sportlaunch.ui:app --port 8000` for approvals/status. The CLI below is the
+primary interface.
 
 ## Run
     python3 -m venv .venv && source .venv/bin/activate
@@ -51,7 +54,9 @@ Scopes are limited to `gmail.send` + `gmail.readonly`.
 
 R2 (outbound) approval is per **campaign**: exact recipient(s) + template + content
 version, capped at `RT.max_campaign_messages` and expiring after `RT.campaign_days`.
-A new recipient or materially different message needs a fresh human approval.
+The approval binds the actual recipient email, message content/version and campaign
+limits; expired approvals are rejected at decision time. In live mode an explicit
+recipient allowlist (`ALLOWED_RECIPIENTS`) is required.
 Opt-outs and the adult-contact rule are enforced in `dispatch()` before anything sends.
 
 ## Event safety & medical readiness
@@ -65,22 +70,34 @@ and staffing are computed from the safeguarding/workforce records.
 
 - **Risk assessment**: `create_event_risk_assessment` stores structured hazards
   (likelihood, severity, controls, residual risk, owner) for human review.
-- **Medical cover**: quote -> credentials -> human verification -> confirmed booking.
-  `check_medical_coverage` compares bookings against every match date; a quote alone
-  never satisfies `first_aid_cover`.
-- **Venue documents**: `record_venue_documents_received` then human
-  `verify_venue_documents`; expiry dates are enforced.
+- **Medical cover**: quote -> credentials -> human verification -> confirmed booking,
+  all scoped to a specific tournament. `check_medical_coverage` requires a confirmed
+  booking with verified credentials covering every match date *of that tournament*;
+  a quote alone never satisfies `first_aid_cover`.
+- **Staffing**: derived from workforce assignments scoped to the tournament. Every
+  required role (umpire/referee and first-aider) must have an active assignment on
+  every match date.
 - **Weather**: `record_weather_check` stores the Open-Meteo forecast (live) or a
-  labelled simulation. Sign-off requires a check retrieved within 14 days of the event;
-  dates beyond the forecast window must be rechecked.
+  labelled simulation *for each event date*. Sign-off requires a check retrieved
+  within 14 days of the relevant event date; dates outside the forecast window must
+  be rechecked and `create_run_sheet` re-verifies readiness at generation time.
+- **Emergency contacts**: contacts and the event lead are designated per tournament.
+  Incident escalation notifies only that tournament's authorised contacts, and
+  sign-off is blocked unless a valid emergency lead is designated for the event.
+- **Evidence**: confirmations must cite an inbound reply from the expected contact
+  (`evidence=`). `mark_booking_confirmed`, `verify_venue_documents` and
+  `record_medical_booking` reject unrelated or wrong-sender replies, and each piece
+  of evidence is bound to the expected action/date/terms before a human verifies it.
 - **Incidents**: `escalate_safety_incident` records severity/location and notifies
-  pre-authorised `emergency_lead` contacts via `adapter.notify` (email + optional
-  `EMERGENCY_SMS_WEBHOOK`). A human must `acknowledge_incident` and
+  the tournament's designated `emergency_lead` contacts via `adapter.notify`
+  (email + optional `EMERGENCY_SMS_WEBHOOK`). A human must `acknowledge_incident` and
   `record_incident_resolution`; unresolved critical incidents block sign-off.
 - **Sign-off**: `request_safety_signoff` (human-only) captures the approver, event
-  date, assessment version and a fingerprint of venues/dates/bookings. Any material
-  change — or `invalidate_safety_signoff` — makes `create_run_sheet` refuse until a
-  fresh sign-off.
+  date and a fingerprint of the *full* safety assessment — risk assessments,
+  incidents, medical bookings/credentials, venue documents, weather checks, plans,
+  contacts, safeguarding and staffing. Any material change — or
+  `invalidate_safety_signoff` — makes `create_run_sheet` refuse until a fresh
+  sign-off.
 
 Live weather uses Open-Meteo (no key); live medical/venue discovery uses
 OpenStreetMap Overpass. Other live discovery remains blocked — add contacts with
@@ -99,12 +116,17 @@ ADK runs each agent's model and tool loop. Ordering between agents is handled by
 `engine.py`, not by ADK graph workflows.
 
 ## Limits
-Demo mode covers every tool with simulated results (labelled `simulated: true`).
+Live mode covers every tool with simulated results (labelled `simulated: true`).
 In live mode, email (campaign-approved, to `ALLOWED_RECIPIENTS` when set), weather,
-medical/venue discovery, distance calculation and emergency notification are real;
-search (other categories), place details, forms and payments are blocked.
-No WhatsApp or phone calls; SMS only via `EMERGENCY_SMS_WEBHOOK`.
+medical/venue discovery, distance calculation and emergency notification are real.
+Sport handling is generic: equipment lists, supplier requests, simulated replies
+and score recording adapt to the programme's sport.
+
+**Not available (labelled as such, not working integrations):** live payments,
+registration forms, WhatsApp/phone calls, and broad real-world discovery beyond
+medical/venue/weather. SMS only via `EMERGENCY_SMS_WEBHOOK`.
 A sender address match is not strong verification — replies must correlate to an
-outgoing thread and the expected contact.
+outgoing thread and the expected contact; evidence is additionally checked against
+the expected contact, action, date and terms.
 Use synthetic child data only.
 # sportlaunch

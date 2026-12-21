@@ -107,9 +107,10 @@ def dispatch(contact_id, subject, body):
     sent = RT.store.find("interaction", direction="out", campaign=cid)
     if len(sent) >= camp["max_messages"]:
         raise Blocked("Approved campaign message limit reached.")
+    sport = "cricket" if "cricket" in (RT.store.find("programme") or [{}])[0].get("goal", "").lower() else "football"
     ids = RT.adapter.send(c["email"], subject, body, {"category": c["category"], "name": c["name"],
                                                     "task": TASK.get(), "contact": contact_id,
-                                                    "campaign": cid}) or {}
+                                                    "campaign": cid, "sport": sport}) or {}
     return RT.store.add("interaction", direction="out", contact=contact_id, subject=subject,
                         body=body, task=TASK.get(), campaign=cid, simulated=RT.adapter.simulated, **ids)
 
