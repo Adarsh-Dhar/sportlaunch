@@ -16,7 +16,7 @@ def get_programme_state() -> dict:
     """Goal, tasks, bookings, funding, teams and open approvals."""
     s = RT.store
     keys = ("programme", "task", "question", "organisation", "venue", "booking", "sponsor", "team", "match",
-            "budget", "order", "invoice", "assignment", "participant", "safety", "signoff", "incident")
+            "budget", "order", "invoice", "obligation", "assignment", "participant", "safety", "signoff", "incident")
     state = {k: s.find(k)[-40:] for k in keys}
     state["participant"] = [{k: p.get(k) for k in ("id", "team", "tournament", "consent", "approved")}
                             for p in state["participant"]]
@@ -93,6 +93,8 @@ def validate_task_completion(task_id):
                 gaps = derived.get("staffing_gaps") or [f"staffing is {derived['staffing']}"]
                 blockers += [f"{t}: {g}" for g in gaps]
     elif agent == "operations":
+        if not tournaments:
+            blockers.append("no tournament has matches or participants yet")
         for t in tournaments:
             current = domain._current_signoff(t)
             sheets = [sh for sh in s.find("run_sheet", tournament=t)
@@ -118,6 +120,14 @@ def validate_task_completion(task_id):
                     blockers.append(f"{t}: no confirmed booking for this tournament")
         else:
             bookings = s.find("booking")
+            # With no tournament scope, done still needs real evidence of work:
+            # a booking, or a venue that has progressed past mere identification
+            # (quote requested/received). An empty pipeline cannot be "done".
+            progressed = [v for v in s.find("venue")
+                          if v.get("stage") not in (None, "", "identified")
+                          or v.get("quote") is not None or v.get("quote_request_id")]
+            if not bookings and not progressed:
+                blockers.append("no bookings, tournaments or venue progress records exist to verify")
             outstanding = [b["id"] for b in bookings if b.get("status") in ("requested", "hold_requested")]
             if outstanding:
                 blockers.append("bookings still awaiting confirmation: " + ", ".join(outstanding))
@@ -129,12 +139,16 @@ def validate_task_completion(task_id):
                 blockers.append(f"{sp['id']}: claims {sp['stage']} without a recorded amount")
     elif agent == "safeguarding":
         named = set(scope)
-        for p in s.find("participant"):
-            if named and p.get("tournament") not in named:
-                continue
+        people = [p for p in s.find("participant")
+                  if not named or p.get("tournament") in named]
+        if not people:
+            blockers.append("no registered participants to clear")
+        for p in people:
             if not domain._participant_cleared(p, p.get("tournament", "")):
                 blockers.append(f"{p['id']}: participant approval gates not complete")
     elif agent == "safety":
+        if not tournaments:
+            blockers.append("no tournament has matches or participants yet")
         for t in tournaments:
             try:
                 domain._safety_ready(t)

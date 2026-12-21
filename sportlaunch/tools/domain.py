@@ -79,15 +79,22 @@ def _money():
     return {"budget": total, "committed": spent, "remaining": total - spent}
 
 
+# Record kinds a commitment may legitimately pay for. source_type must equal the
+# linked record's actual kind, so a commitment can never point at the wrong type.
+COMMITMENT_SOURCES = {"booking", "order", "invoice", "obligation", "medical_booking"}
+
+
 def _commit(amount, label, source_type="", source_id=""):
     """Record a financial commitment exactly once per source obligation.
 
-    Sourced commitments (bookings, orders, other records) MUST carry both
-    source_type and source_id pointing at the record they pay for, and dedupe
-    on that pair. Unlinked manual commitments dedupe on identical label+amount
+    EVERY commitment must reference a real obligation record. Sourced
+    commitments (bookings, orders, invoices, obligations) MUST carry both
+    source_type and source_id, source_type must equal the record's actual
+    kind, and the pair dedupes — the same obligation can never be committed
+    twice even under a different label or amount. Unlinked manual entries are
+    backed by a dedicated 'obligation' record created in the same transaction,
     and are rejected when their amount is already committed to a sourced
-    obligation — the same booking cannot be committed under a different label.
-    The check runs before a unique-keyed insert, so retries cannot
+    obligation. The check runs before a unique-keyed insert, so retries cannot
     double-commit even under concurrency, and tier>=2 idempotency prevents
     re-execution anyway.
     """
@@ -95,9 +102,14 @@ def _commit(amount, label, source_type="", source_id=""):
     if source_id:
         if not source_type:
             raise Blocked("source_id requires source_type.")
-        if not RT.store.get(source_id):
+        kind = RT.store.kind_of(source_id)
+        if kind is None:
             raise Blocked(f"Unknown source record {source_id}; a commitment must link to "
                           "the booking, order or other record it pays for.")
+        if kind != source_type or source_type not in COMMITMENT_SOURCES:
+            raise Blocked(f"{source_id} is a {kind!r} record, not a payable {source_type!r} "
+                          f"obligation; source_type must match the record type "
+                          f"({', '.join(sorted(COMMITMENT_SOURCES))}).")
         existing = next((c for c in commitments
                          if c.get("source_type") == source_type and c.get("source_id") == source_id), None)
         key = f"{source_type}:{source_id}"
@@ -122,6 +134,13 @@ def _commit(amount, label, source_type="", source_id=""):
     if amount <= 0 or amount > _money()["remaining"]:
         raise Blocked(f"Amount {amount} is not within the remaining budget {_money()['remaining']}.")
     try:
+        if not source_id:
+            # A manual entry still needs a real obligation record behind it;
+            # both writes commit atomically so neither can exist alone.
+            with RT.store.tx():
+                obligation = RT.store.add("obligation", label=label, amount=amount, origin="manual")
+                return RT.store.add_unique("commitment", key, amount=amount, label=label,
+                                           source_type="", source_id="", obligation=obligation["id"])
         return RT.store.add_unique("commitment", key, amount=amount, label=label,
                                    source_type=source_type, source_id=source_id)
     except DuplicateKey:
@@ -342,15 +361,16 @@ def _evidence_text(rec):
 
 
 def _result_evidence_ok(m, evidence_id, score_a, score_b):
-    """The evidence behind an official result must identify THIS match: its id,
-    both team names, or the exact score line. Text-less artifact records
-    (scans, photos) are accepted as referenced evidence."""
+    """The evidence behind an official result must be a real record with
+    readable content that identifies THIS match: its id, both team names, or
+    the exact score line. An empty evidence record is never accepted."""
     rec = RT.store.get(evidence_id)
     if not rec:
         raise Blocked(f"Unknown evidence record {evidence_id}.")
     text = _evidence_text(rec)
-    if not text:
-        return
+    if not text.strip():
+        raise Blocked("The evidence record has no readable content; attach the actual "
+                      "scorecard, report or message behind the result.")
     low = text.lower()
     if m["id"].lower() in low:
         return
@@ -375,14 +395,24 @@ def record_score(match_id: str, score_a: int = None, score_b: int = None,
     scores stay pending until a human runs verify_match_result; until then they
     feed standings but never count as completed matches. Pass simulated=True for
     sample/test scores: they are stored and usable for standings/brackets but
-    labelled simulated and never count as officially completed matches."""
+    labelled simulated and never count as officially completed matches. Once a
+    human has verified a result it is immutable: record_score refuses to
+    overwrite a verified or completed score."""
     m = _need(match_id, "match")
     a, b = score_a if score_a is not None else runs_a, score_b if score_b is not None else runs_b
     if a is None or b is None:
         raise Blocked("Provide both scores (score_a, score_b).")
+    # A human-verified result is immutable: overwriting it would leave a
+    # modified score marked as officially completed. Correct a verified
+    # result outside the agent flow and record the correction explicitly.
+    if m.get("result_verified_by") or m.get("status") == "completed" or m.get("completed_at"):
+        raise Blocked(f"{match_id} already has a human-verified result "
+                      f"({m.get('score_a')}-{m.get('score_b')}); verified results cannot be "
+                      "overwritten. Unverified scores can still be re-recorded freely.")
     if simulated:
         return RT.store.update(match_id, score_a=a, score_b=b, result_source="simulated",
-                               score_source=source or "simulated")
+                               score_source=source or "simulated",
+                               result_pending_verification=False)
     if date.fromisoformat(m["date"]) > date.today():
         raise Blocked(f"{match_id} is scheduled for {m['date']}; an official result cannot be "
                       "recorded before the match date. Pass simulated=True for sample data.")
@@ -507,9 +537,21 @@ def assign_shift(contact_id: str, on_date: str, role: str, evidence_id: str,
                  tournament: str = "", match_id: str = "") -> dict:
     """Assign someone who replied that they are available. The reply must answer
     the availability request for this exact date, role, person and tournament —
-    a single-date reply cannot cover other dates or roles."""
+    a single-date reply cannot cover other dates or roles. When match_id is
+    given, the match must belong to that tournament, be played on on_date, and
+    actually require this role."""
     if match_id:
         m = _need(match_id, "match")
+        if tournament and m.get("tournament") != tournament:
+            raise Blocked(f"{match_id} belongs to tournament {m.get('tournament')!r}, "
+                          f"not {tournament!r}.")
+        if m.get("date") != on_date:
+            raise Blocked(f"{match_id} is played on {m.get('date')}, not {on_date}; "
+                          "the availability reply does not cover that date.")
+        roles = m.get("required_roles") or STAFFING.get(_sport(), STAFFING["football"])["roles"]
+        if not roles.get(role):
+            raise Blocked(f"{match_id} does not require a {role}; required roles are "
+                          f"{sorted(roles)}.")
         tournament = tournament or m.get("tournament", "")
     _evidence(evidence_id, contact_id)
     reply = RT.store.get(evidence_id)
@@ -1634,11 +1676,14 @@ def generate_certificates(tournament: str) -> list:
 # Money and orders
 @tool(3)
 def record_commitment(label: str, amount: float, source_type: str = "", source_id: str = "") -> dict:
-    """Reserve money from the budget. Obligations that pay for a booking, order
-    or other record MUST pass source_type and source_id pointing at it; the pair
-    deduplicates, so the same obligation can never be committed twice even under
-    a different label. Unlinked manual entries are rejected when their amount is
-    already committed to a sourced obligation."""
+    """Reserve money from the budget. Every commitment must reference a real
+    obligation record: obligations that pay for a booking, order, invoice or
+    other record MUST pass source_type and source_id pointing at it (source_type
+    must equal the record's kind), and the pair deduplicates, so the same
+    obligation can never be committed twice even under a different label.
+    Unlinked manual entries are backed by a dedicated obligation record created
+    atomically, and are rejected when their amount is already committed to a
+    sourced obligation."""
     _commit(amount, label, source_type=source_type, source_id=source_id)
     return _money()
 

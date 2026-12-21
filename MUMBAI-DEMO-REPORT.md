@@ -190,9 +190,40 @@ emergency plan / emergency contacts checks are still `not_started`, staffing
 has unfilled per-role gaps, and no human sign-off exists. `create_run_sheet`
 correctly produced **no** run_sheet record.
 
-`pytest`: **64 passed** (see `tests/test_mvp_fixes.py` and
+`pytest`: **64 passed** at that checkpoint (see `tests/test_mvp_fixes.py` and
 `tests/test_final_fixes.py` for the regression suites covering safeguarding,
 evidence, medical, staffing, weather, sign-off invalidation, emergency
 contacts, R2 recipient binding, finance, football standings, commitment
 idempotency, completion validation, match-state integrity, reply resumption
 and qualification enforcement).
+
+## Second-pass review fixes (same day, after re-review of `sportlaunch-main (5).zip`)
+
+A follow-up review found four remaining defects. All are fixed in source and
+covered by new regression tests in `tests/test_final_fixes.py`:
+
+1. **Unlinked manual commitments (P0)** — every commitment must now reference a
+   real obligation record. Sourced commitments validate that `source_type`
+   equals the linked record's actual kind and that the kind is payable
+   (`booking`, `order`, `invoice`, `obligation`, `medical_booking`). Unlinked
+   manual entries are backed by a dedicated `obligation` record written in the
+   same transaction as the commitment, so money can never be reserved without
+   a traceable obligation behind it.
+2. **Completion claims with empty scope (P0)** — `validate_task_completion`
+   now refuses `done` when there is nothing to verify: operations and safety
+   need an identifiable tournament, venue needs a booking or a venue that has
+   progressed past identification, and safeguarding needs registered
+   participants.
+3. **Verified results could be overwritten (P0)** — `record_score` now rejects
+   any change to a human-verified or completed score (official and simulated
+   alike); unverified scores can still be corrected freely. Match-result
+   evidence must also contain readable content — an empty evidence record is
+   rejected both when recording and when a human verifies.
+4. **Shift-to-match binding (P0)** — `assign_shift` with `match_id` now
+   verifies the match belongs to the supplied tournament, is played on
+   `on_date`, and actually requires the assigned role before creating the
+   assignment.
+
+`pytest`: **80 passed** (full suite run locally in `.venv`; the earlier
+collection failure was an environment issue — `google-adk` is pinned in
+`requirements.txt` and installed in the project venv).

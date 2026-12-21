@@ -601,3 +601,118 @@ def test_waiting_task_ignores_auto_and_uncorrelated_replies(tmp_path):
     engine._resume_waiting()
     assert store.get(task["id"])["status"] == "pending"
     assert store.get(rid)["consumed"] is True
+
+
+# --- 10. Second-pass review fixes -------------------------------------------------
+
+def test_manual_commitment_backed_by_obligation_record(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    domain.create_budget("all", 50000)
+    res = _approve_if_needed(domain.record_commitment("misc", 100))
+    assert res["status"] == "succeeded"
+    c = store.find("commitment")[0]
+    assert c["label"] == "misc" and c["amount"] == 100
+    # Every commitment references a real obligation record.
+    ob = store.get(c["obligation"])
+    assert ob and ob["label"] == "misc" and ob["amount"] == 100
+    assert len(store.find("obligation")) == 1
+    # Repeating the same manual entry dedupes; it does not pile up obligations.
+    _approve_if_needed(domain.record_commitment("misc", 100))
+    assert len(store.find("commitment")) == 1 and len(store.find("obligation")) == 1
+
+
+def test_commitment_rejects_wrong_source_type(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    domain.create_budget("all", 50000)
+    vid, _ = _venue_quoted(store, engine)
+    booking = _approve_if_needed(domain.confirm_booking(vid, "2027-01-10", 5000))
+    bid = booking["data"]["id"]
+    # source_type must equal the linked record's actual kind.
+    res = _approve_if_needed(domain.record_commitment(
+        "x", 5000, source_type="order", source_id=bid))
+    assert res["status"] == "blocked" and "booking" in res["error"]
+    # A non-payable record kind is refused even when the type string matches.
+    m = store.add("match", tournament="t", stage="Group A", team_a="A", team_b="B",
+                  date="2027-01-01", slot=1)
+    res = _approve_if_needed(domain.record_commitment(
+        "x", 100, source_type="match", source_id=m["id"]))
+    assert res["status"] == "blocked"
+    assert len(store.find("commitment")) == 1      # only the booking's own
+
+
+def test_done_blocked_when_no_records_exist(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    for agent in ("operations", "safety", "venue", "safeguarding"):
+        _, task = _submit(store, agent)
+        assert task["status"] == "blocked", (agent, task["status"])
+    assert "booking" in store.find("task", agent="venue")[-1]["summary"]
+    assert "participant" in store.find("task", agent="safeguarding")[-1]["summary"]
+
+
+def test_verified_result_cannot_be_overwritten(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    start = (date.today() - timedelta(days=10)).isoformat()
+    domain.create_teams("t", ["A", "B", "C", "D"])
+    m = domain.generate_fixtures("t", start, 2)["data"][0]
+    ev = _scorecard(store, m, 2, 1)
+    domain.record_score(m["id"], score_a=2, score_b=1, evidence_id=ev)
+    # Still pending: the score can be corrected freely before verification.
+    ev2 = _scorecard(store, m, 3, 1)
+    assert domain.record_score(m["id"], score_a=3, score_b=1, evidence_id=ev2)["status"] == "succeeded"
+    assert _approve_if_needed(domain.verify_match_result(m["id"]))["status"] == "succeeded"
+    assert store.get(m["id"])["status"] == "completed"
+    # Once verified, official AND simulated overwrites are refused outright.
+    res = domain.record_score(m["id"], score_a=1, score_b=0, evidence_id=ev)
+    assert res["status"] == "blocked" and "verified" in res["error"]
+    res = domain.record_score(m["id"], score_a=9, score_b=9, simulated=True)
+    assert res["status"] == "blocked"
+    m2 = store.get(m["id"])
+    assert m2["status"] == "completed" and (m2["score_a"], m2["score_b"]) == (3, 1)
+    assert domain.calculate_impact()["data"]["matches_completed"] == 1
+
+
+def test_empty_evidence_record_rejected(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    start = (date.today() - timedelta(days=10)).isoformat()
+    domain.create_teams("t", ["A", "B", "C", "D"])
+    m = domain.generate_fixtures("t", start, 2)["data"][0]
+    empty = store.add("scorecard")["id"]                    # record with no content
+    res = domain.record_score(m["id"], score_a=1, score_b=0, evidence_id=empty)
+    assert res["status"] == "blocked" and "content" in res["error"]
+    # Verification re-checks the evidence too: swapped-in empty evidence fails.
+    ev = _scorecard(store, m, 1, 0)
+    domain.record_score(m["id"], score_a=1, score_b=0, evidence_id=ev)
+    store.update(m["id"], score_evidence=empty)
+    res = _approve_if_needed(domain.verify_match_result(m["id"]))
+    assert res["status"] == "blocked" and "content" in res["error"]
+
+
+def test_assign_shift_validates_match_link(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    matches = _teams_fixtures(store)
+    _teams_fixtures(store, "t2")
+    c = _contact(store, "s@example.org", category="umpire")
+    d1 = sorted({m["date"] for m in matches})[0]
+    d2 = sorted({m["date"] for m in matches})[1]
+    m1 = next(m for m in matches if m["date"] == d1)
+    m2 = next(m for m in matches if m["date"] == d2)
+    other = store.find("match", tournament="t2")[0]
+    ev = _availability(store, engine, c["id"], d1, "referee")
+    # A match from another tournament cannot be covered by this reply.
+    res = domain.assign_shift(c["id"], d1, "referee", ev, tournament="t", match_id=other["id"])
+    assert res["status"] == "blocked" and "tournament" in res["error"]
+    # The match must be played on the shift date.
+    res = domain.assign_shift(c["id"], d1, "referee", ev, tournament="t", match_id=m2["id"])
+    assert res["status"] == "blocked"
+    # The role must actually be required by that match.
+    res = domain.assign_shift(c["id"], d1, "umpire", ev, tournament="t", match_id=m1["id"])
+    assert res["status"] == "blocked"
+    # The correct binding works.
+    assert domain.assign_shift(c["id"], d1, "referee", ev, tournament="t",
+                               match_id=m1["id"])["status"] == "succeeded"

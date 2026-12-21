@@ -67,6 +67,10 @@ class Store:
         row = self.db.execute("select data from rec where id=?", (rid,)).fetchone()
         return json.loads(row[0]) if row else None
 
+    def kind_of(self, rid):
+        row = self.db.execute("select kind from rec where id=?", (rid,)).fetchone()
+        return row[0] if row else None
+
     def update(self, rid, **changes):
         data = self.get(rid)
         if data is None:
