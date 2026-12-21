@@ -1,0 +1,188 @@
+"""Every agent calls every one of its tools through the real ADK runner (scripted model)."""
+import asyncio
+
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.llm_response import LlmResponse
+from google.genai import types
+
+from sportlaunch import agents, policy
+from sportlaunch.adapters import Simulator
+from sportlaunch.engine import Engine
+from sportlaunch.runtime import RT
+from sportlaunch.store import Store
+
+
+class OneCall(BaseLlm):
+    model: str = "fake"
+    call: tuple = ()
+    seen: list = []
+
+    async def generate_content_async(self, llm_request, stream=False):
+        replies = [p.function_response.response for c in llm_request.contents for p in c.parts or [] if p.function_response]
+        self.seen[:] = replies
+        part = types.Part(text="ok") if replies else types.Part(
+            function_call=types.FunctionCall(name=self.call[0], args=self.call[1]))
+        yield LlmResponse(content=types.Content(role="model", parts=[part]))
+
+
+def test_every_tool_on_every_agent(tmp_path):
+    store = Store(str(tmp_path / "a.db"))
+    model = OneCall()
+    engine = Engine(store, Simulator(store), model=model)
+    store.add("programme", goal="g", budget=500000, mode="demo")
+    used = set()
+
+    def run(agent, tool, /, **args):
+        used.add((agent, tool))
+        task = store.add("task", agent=agent, objective=tool, depends_on=[], status="running", notes=[], attempts=0, summary="")
+        model.call = (tool, args)
+        asyncio.run(engine.ask(agent, "go", task["id"]))
+        result = model.seen[0]
+        if result["status"] == "needs_approval":
+            result = policy.decide(result["data"]["approval_id"], True)
+        assert result["status"] == "succeeded", (agent, tool, result["error"])
+        engine.route()
+        return result["data"]
+
+    def reply(contact):
+        return [i for i in store.find("interaction", direction="in") if i["contact"] == contact][-1]["id"]
+
+    run("director", "create_task", agent="venue", objective="x", depends_on=[])
+    run("director", "update_task", task_id=store.find("task", agent="venue")[0]["id"], status="cancelled", note="n")
+    run("director", "request_user_input", question="Which city?")
+    run("director", "get_programme_state")
+
+    def outreach(agent, category):
+        run(agent, "search_organisations", category=category, city="Pune")
+        cid = run(agent, "find_contacts", name=f"Demo {agent} {category}", category=category)["id"]
+        run(agent, "upsert_contact", name="Rep", category=category, email=f"{agent}@example.org", role="representative")
+        run(agent, "send_email", contact_id=cid, subject="Hello", body="Hi")
+        run(agent, "read_inbox")
+        run(agent, "search_crm", category=category)
+        return cid
+
+    school = outreach("community", "school")
+    ground = outreach("venue", "venue")
+    funder = outreach("sponsorship", "sponsor")
+    person = outreach("workforce", "umpire")
+    shop = outreach("procurement", "supplier")
+    medic = outreach("safety", "medical")
+
+    run("finance", "create_budget", label="all", amount=400000)
+    venue = run("venue", "save_venue", name="G", contact_id=ground)["id"]
+    run("venue", "request_quote", venue_id=venue, on_date="2027-01-10")
+    run("venue", "record_venue_quote", venue_id=venue, amount=12000, evidence_id=reply(ground))
+    run("venue", "compare_quotes")
+    booking = run("venue", "confirm_booking", venue_id=venue, on_date="2027-01-10", amount=12000)["id"]
+    run("venue", "mark_booking_confirmed", booking_id=booking, evidence_id=reply(ground))
+    run("venue", "cancel_booking", booking_id=booking, reason="rain")
+
+    sponsor = run("sponsorship", "save_sponsor", name="S", contact_id=funder, fit_reason="local")["id"]
+    run("sponsorship", "submit_application", sponsor_id=sponsor, proposal_text="Please support us")
+    run("sponsorship", "record_interest", sponsor_id=sponsor, evidence_id=reply(funder))
+    run("sponsorship", "record_pledge", sponsor_id=sponsor, amount=1000, money_received=True)
+
+    run("tournament", "create_teams", tournament="t", team_names=list("ABCDEFGH"))
+    matches = run("tournament", "generate_fixtures", tournament="t", start_date="2027-01-10", matches_per_day=4)
+    for m in matches[:12]:
+        run("tournament", "record_score", match_id=m["id"], runs_a=80, runs_b=60)
+    run("tournament", "calculate_standings", tournament="t")
+    run("tournament", "generate_bracket", tournament="t")
+    for m in matches[12:14]:
+        run("operations", "record_score", match_id=m["id"], runs_a=90, runs_b=50)
+    final = run("tournament", "generate_bracket", tournament="t")[-1]
+    assert "Winner" not in final["team_a"] + final["team_b"]
+
+    run("workforce", "request_availability", contact_id=person, on_date="2027-01-10", role="umpire")
+    shift = run("workforce", "assign_shift", contact_id=person, on_date="2027-01-10", role="umpire", evidence_id=reply(person))["id"]
+    run("workforce", "cancel_assignment", assignment_id=shift, reason="ill")
+
+    guardian = run("safeguarding", "upsert_contact", name="Parent", category="guardian", email="p@example.org", role="guardian")["id"]
+    child = run("safeguarding", "register_participant", synthetic_name="Test Child", dob="2013-01-01", team="A", guardian_contact_id=guardian)["id"]
+    run("safeguarding", "read_inbox")
+    run("safeguarding", "search_crm", category="guardian")
+    run("safeguarding", "check_age", participant_id=child, on_date="2027-01-10", under=16)
+    run("safeguarding", "send_guardian_form", guardian_contact_id=guardian, message="Consent form")
+    run("safeguarding", "approve_participant", participant_id=child, consent_seen=True)
+    run("safeguarding", "flag_record", participant_id=child, concern="c")
+
+    run("procurement", "calculate_equipment", teams=8, matches=15)
+    run("procurement", "request_supplier_quote", contact_id=shop, items="kit")
+    run("procurement", "get_budget_balance")
+    run("procurement", "place_order", supplier="S", items="kit", amount=18000)
+    invoice = run("finance", "record_invoice", supplier="S", amount=18000)["id"]
+    run("finance", "get_budget_balance")
+    run("finance", "execute_payment", invoice_id=invoice, amount=18000)
+
+    run("safety", "request_medical_quote", contact_id=medic, on_date="2027-01-10")
+    run("safety", "check_weather_alerts", city="Pune", on_date="2027-01-10")
+    for check in ["risk_assessment", "first_aid_cover", "venue_documents", "weather", "emergency_plan", "emergency_contacts"]:
+        run("safety", "create_safety_record", tournament="t", check=check, details="d", evidence_id=reply(medic))
+    run("safety", "request_safety_signoff", tournament="t")
+    run("safety", "escalate_safety_incident", description="test")
+
+    run("operations", "create_run_sheet", tournament="t")
+    run("operations", "record_checkin", person="Team A", tournament="t")
+    run("operations", "broadcast_update", contact_ids=[school], message="Time change")
+    run("operations", "escalate_safety_incident", description="test 2")
+    run("operations", "search_crm", category="school")
+    run("impact", "calculate_impact")
+    run("impact", "calculate_standings", tournament="t")
+    run("impact", "generate_report", title="r", text="x")
+
+    run("director", "assign_task", task_id=store.find("task", agent="venue")[0]["id"], agent="venue")
+    run("director", "request_approval", action="a", details="d")
+    for agent, cid in [("community", school), ("venue", ground), ("sponsorship", funder), ("workforce", person),
+                       ("procurement", shop), ("safety", medic)]:
+        run(agent, "draft_message", contact_id=cid, subject="s", body="b")
+        run(agent, "classify_reply", interaction_id=reply(cid), label="other")
+        run(agent, "schedule_follow_up", contact_id=cid, due_date="2027-01-01", note="n")
+        org = run(agent, "upsert_organisation", name=agent, category="school", city="Pune")["id"]
+        run(agent, "log_interaction", contact_id=cid, note="n")
+        run(agent, "set_pipeline_stage", organisation_id=org, stage="interested", evidence_id=reply(cid))
+    for agent in ("community", "venue"):
+        run(agent, "web_search", query="q")
+        run(agent, "search_places", query="ground", city="Pune")
+        run(agent, "get_place_details", name="G")
+        run(agent, "calculate_distance", lat1=18.5, lon1=73.8, lat2=18.6, lon2=73.9)
+        run(agent, "get_weather", city="Pune", on_date="2027-01-10")
+    for agent in ("sponsorship", "workforce", "procurement"):
+        run(agent, "web_search", query="q")
+    run("venue", "check_availability", venue_id=venue)
+    run("venue", "hold_booking", venue_id=venue, on_date="2027-01-11")
+    run("venue", "create_calendar_event", title="t", on_date="2027-01-10")
+    run("operations", "create_calendar_event", title="u", on_date="2027-01-11")
+    run("sponsorship", "score_sponsor_fit", supports_youth=True, supports_sport=True, local=False)
+    run("sponsorship", "check_grant_eligibility", required=["a"], we_have=["a"])
+    run("sponsorship", "generate_proposal", sponsor_id=sponsor, ask_amount=5000, benefits="logo")
+    run("sponsorship", "track_deliverable", sponsor_id=sponsor, item="banner", delivered=False)
+    run("tournament", "recommend_format", teams=8)
+    run("tournament", "check_conflicts", tournament="t")
+    run("tournament", "generate_certificates", tournament="t")
+    form = run("safeguarding", "create_form", title="f", fields=["name", "dob"])["id"]
+    run("safeguarding", "get_responses", form_id=form)
+    run("safeguarding", "record_consent", participant_id=child, evidence_id=reply(guardian))
+    run("safeguarding", "check_documents", participant_id=child)
+    run("workforce", "check_qualification", contact_id=person)
+    run("workforce", "find_replacement", role_category="umpire", excluding_contact_id=person)
+    order = store.find("order")[0]["id"]
+    run("procurement", "create_purchase_order", supplier="S", items="kit", amount=100)
+    run("procurement", "track_delivery", order_id=order)
+    run("finance", "record_commitment", label="x", amount=100)
+    run("finance", "reconcile_invoice", invoice_id=invoice, order_id=order)
+    run("operations", "record_incident", description="minor")
+    run("safety", "create_event_risk_assessment", tournament="t", risks_and_controls="heat")
+    run("safety", "verify_venue_safety_documents", tournament="t", details="d", evidence_id=reply(medic))
+    run("safety", "create_emergency_response_plan", tournament="t", plan="p")
+    run("safety", "create_safety_checklist", tournament="t")
+    run("safety", "search_medical_providers", city="Pune")
+    for agent in ("community", "venue", "sponsorship", "workforce", "procurement", "safety"):
+        run(agent, "opt_out_contact", contact_id=store.find("contact", email=f"{agent}@example.org")[0]["id"])
+
+    for name in agents.SPECS:                       # shared tools on every specialist
+        run(name, "get_programme_state")
+        run(name, "request_user_input", question="q")
+        run(name, "submit_result", status="done", summary="ok")
+
+    wired = {(a, f.__name__) for a in ["director", *agents.SPECS] for f in agents.build(a, "x").tools}
+    assert not wired - used, sorted(wired - used)
