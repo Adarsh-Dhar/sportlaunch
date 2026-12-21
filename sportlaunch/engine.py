@@ -39,7 +39,7 @@ class Engine:
                 return
             except Exception as exc:
                 text = f"{type(exc).__name__}: {exc}"
-                if "429" not in text and "RESOURCE_EXHAUSTED" not in text.upper():
+                if not any(x in text for x in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")):
                     raise
                 if attempt == 9:
                     raise
@@ -60,6 +60,9 @@ class Engine:
         async with self.limit:
             history = [f"{i['subject']} -> {i['contact']}" for i in self.store.find("interaction", task=task["id"], direction="out")]
             replies = self.store.find("interaction", task=task["id"], direction="in")
+            for r in replies:                       # mark replies the agent is about to see
+                if not r.get("consumed"):
+                    self.store.update(r["id"], consumed=True)
             done = [f"{t['agent']}: {t['summary']}" for t in (self.store.get(x) for x in task["depends_on"])]
             prompt = json.dumps({"programme": self.store.find("programme")[0], "objective": task["objective"],
                                  "notes": task["notes"],
@@ -139,11 +142,25 @@ class Engine:
                    for q in quarantined]
         return orphans + flagged
 
+    def _resume_waiting(self):
+        """Move waiting tasks back to pending when an unprocessed correlated reply
+        is already stored — covers replies that arrived during the agent's turn,
+        before it went waiting, or while the worker was down."""
+        for t in self.store.find("task", status="waiting"):
+            fresh = [i for i in self.store.find("interaction", task=t["id"], direction="in")
+                     if not i.get("consumed")]
+            if fresh:
+                for i in fresh:
+                    self.store.update(i["id"], consumed=True)
+                self.store.update(t["id"], status="pending", attempts=0)
+
     async def run(self, max_rounds=20):
         for task in self.store.find("task", status="running"):     # recover after a crash
             self.store.update(task["id"], status="pending")
+        self._resume_waiting()
         for _ in range(max_rounds):
             orphans = self.route()
+            self._resume_waiting()
             for f in self.store.find("followup", done=False):
                 task = self.store.get(f["task"])
                 if f["due"] <= date.today().isoformat() and task and task["status"] == "waiting":

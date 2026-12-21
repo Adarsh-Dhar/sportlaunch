@@ -51,14 +51,86 @@ def request_user_input(question: str) -> dict:
     return RT.store.add("question", text=question, task=TASK.get(), answer="")
 
 
+def _tournaments():
+    """Every tournament referenced by matches or participants."""
+    s = RT.store
+    names = {m.get("tournament") for m in s.find("match") if m.get("tournament")}
+    names |= {p.get("tournament") for p in s.find("participant") if p.get("tournament")}
+    return sorted(names)
+
+
+def validate_task_completion(task_id):
+    """Deterministic check that a 'done' claim is backed by stored records.
+
+    Returns (ok, blockers). Only agents with verifiable completion requirements
+    are checked; everything else may report done freely."""
+    from . import domain            # lazy: domain imports this module
+    task = RT.store.get(task_id) or {}
+    agent = task.get("agent") or AGENT.get()
+    s = RT.store
+    blockers = []
+    if agent == "workforce":
+        for t in _tournaments():
+            derived = domain._derived_checks(t)
+            if derived["staffing"] in ("failed", "in_progress"):
+                gaps = derived.get("staffing_gaps") or [f"staffing is {derived['staffing']}"]
+                blockers += [f"{t}: {g}" for g in gaps]
+    elif agent == "operations":
+        for t in _tournaments():
+            if not s.find("run_sheet", tournament=t):
+                blockers.append(f"{t}: no run sheet has been generated and stored")
+    elif agent == "venue":
+        bookings = s.find("booking")
+        outstanding = [b["id"] for b in bookings if b.get("status") in ("requested", "hold_requested")]
+        if outstanding:
+            blockers.append("bookings still awaiting confirmation: " + ", ".join(outstanding))
+        if bookings and not s.find("booking", status="confirmed"):
+            blockers.append("no booking has been confirmed")
+    elif agent == "sponsorship":
+        for sp in s.find("sponsor"):
+            if sp.get("stage") in ("agreement_signed", "money_received") and not sp.get("amount"):
+                blockers.append(f"{sp['id']}: claims {sp['stage']} without a recorded amount")
+    elif agent == "safeguarding":
+        for p in s.find("participant"):
+            if not p.get("approved"):
+                blockers.append(f"{p['id']}: participant approval gates not complete")
+    elif agent == "safety":
+        for t in _tournaments():
+            try:
+                domain._safety_ready(t)
+            except Exception as exc:
+                blockers.append(f"{t}: {exc}")
+            if not domain._current_signoff(t):
+                blockers.append(f"{t}: no current human safety sign-off")
+    return (not blockers, blockers)
+
+
+def _unprocessed_replies(task_id):
+    "Inbound replies recorded for this task that the agent has not seen yet."
+    return [i for i in RT.store.find("interaction", task=task_id, direction="in")
+            if not i.get("consumed")]
+
+
 @tool(1)
 def submit_result(status: str, summary: str) -> dict:
     """Finish your turn. status: done, waiting (for a reply), needs_approval, blocked or failed."""
     if status not in ("done", "waiting", "needs_approval", "blocked", "failed"):
         raise Blocked("invalid status")
-    if RT.store.find("approval", task=TASK.get(), decision="pending"):
+    task_id = TASK.get()
+    if RT.store.find("approval", task=task_id, decision="pending"):
         status = "needs_approval"
-    return RT.store.update(TASK.get(), status=status, summary=summary)
+    if status == "waiting" and task_id:
+        fresh = _unprocessed_replies(task_id)
+        if fresh:
+            for i in fresh:
+                RT.store.update(i["id"], consumed=True)
+            status, summary = "pending", summary + " (reply already received; resuming)"
+    if status == "done" and task_id:
+        ok, blockers = validate_task_completion(task_id)
+        if not ok:
+            status = "blocked"
+            summary = summary + " Blocked: " + "; ".join(blockers)
+    return RT.store.update(task_id, status=status, summary=summary)
 
 
 @tool(0)

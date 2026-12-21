@@ -252,6 +252,8 @@ def _staffed(store, engine):
         _send_and_reply(store, engine, c["id"], domain.request_availability,
                         {"contact_id": c["id"], "on_date": matches[0]["date"], "role": role})
         officials.append((c, role))
+    for c, role in officials:
+        _approve_if_needed(domain.verify_staff_qualification(c["id"], role))
     for d in sorted({m["date"] for m in matches}):
         for c, role in officials:
             domain.assign_shift(c["id"], d, role, _reply(store, c["id"]), tournament="t")
@@ -511,7 +513,8 @@ def _group_scores(store, pairs):
             continue
         scores = pairs.get(frozenset((m["team_a"], m["team_b"])))
         if scores:
-            domain.record_score(m["id"], score_a=scores[m["team_a"]], score_b=scores[m["team_b"]])
+            domain.record_score(m["id"], score_a=scores[m["team_a"]], score_b=scores[m["team_b"]],
+                                simulated=True)
 
 
 def test_football_standings_3_1_0_and_tiebreaks(tmp_path):

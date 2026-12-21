@@ -104,7 +104,7 @@ def test_tournament_to_final(tmp_path):
         domain.generate_fixtures(t, "2027-01-10", 4)
         for m in RT.store.find("match", tournament=t):
             if m["stage"].startswith("Group"):
-                domain.record_score(m["id"], 80, 60)
+                domain.record_score(m["id"], 80, 60, simulated=True)
         ko = domain.generate_bracket(t)["data"]
         assert len(ko) == final_count and ko[0]["team_a"] in names
 
@@ -250,6 +250,8 @@ def _make_tournament(store, engine, days_ahead=5):
         _send_and_reply(store, engine, c["id"], domain.request_availability,
                         {"contact_id": c["id"], "on_date": start, "role": role})
         officials.append((c, role))
+    for c, role in officials:                        # football officials need human-verified quals
+        _approve_if_needed(domain.verify_staff_qualification(c["id"], role))
     for d in sorted({m["date"] for m in matches}):
         for c, role in officials:
             ev = _reply(store, c["id"])
@@ -542,7 +544,7 @@ def test_sport_neutral_equipment_and_scores(tmp_path):
     assert eq["sport"] == "football" and "footballs" in eq and "stump_sets" not in eq
     domain.create_teams("t", list("ABCD"))
     m = domain.generate_fixtures("t", "2027-02-01", 2)["data"][0]
-    domain.record_score(m["id"], score_a=2, score_b=1)
+    domain.record_score(m["id"], score_a=2, score_b=1, simulated=True)
     assert domain.calculate_standings("t")["data"]
 
 

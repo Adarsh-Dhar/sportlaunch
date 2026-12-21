@@ -88,11 +88,11 @@ def test_every_tool_on_every_agent(tmp_path):
     run("tournament", "create_teams", tournament="t", team_names=list("ABCDEFGH"))
     matches = run("tournament", "generate_fixtures", tournament="t", start_date=start, matches_per_day=4)
     for m in matches[:12]:
-        run("tournament", "record_score", match_id=m["id"], runs_a=80, runs_b=60)
+        run("tournament", "record_score", match_id=m["id"], runs_a=80, runs_b=60, simulated=True)
     run("tournament", "calculate_standings", tournament="t")
     run("tournament", "generate_bracket", tournament="t")
     for m in matches[12:14]:
-        run("operations", "record_score", match_id=m["id"], runs_a=90, runs_b=50)
+        run("operations", "record_score", match_id=m["id"], runs_a=90, runs_b=50, simulated=True)
     final = run("tournament", "generate_bracket", tournament="t")[-1]
     assert "Winner" not in final["team_a"] + final["team_b"]
 
@@ -170,13 +170,16 @@ def test_every_tool_on_every_agent(tmp_path):
          "contact_id": person},
         {"name": "Medic", "role": "first_aid", "phone_or_email": store.get(medic)["email"]}])
     run("safety", "verify_safety_check", tournament="t", check="emergency_contacts", note="ok")
-    # Staffing: football needs 1 referee + 2 assistant referees per match.
+    # Staffing: football needs 1 referee + 2 assistant referees per match, all
+    # with human-verified qualifications.
+    run("workforce", "verify_staff_qualification", contact_id=person, role="referee")
     officials = [(person, "referee")]
     for i, role in enumerate(("assistant_referee", "assistant_referee")):
         cid = run("workforce", "upsert_contact", name=f"Official {i}", category="umpire",
                   email=f"official{i}@example.org", role="representative")
         run("workforce", "request_availability", contact_id=cid["id"],
             on_date=match_days[0], role=role)
+        run("workforce", "verify_staff_qualification", contact_id=cid["id"], role=role)
         officials.append((cid["id"], role))
     for d in match_days:
         for cid, role in officials:

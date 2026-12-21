@@ -1,4 +1,5 @@
 """Specialist tools. Arithmetic, fixtures, age checks and money live in code, not the model."""
+import uuid
 from datetime import date, timedelta
 from itertools import combinations
 
@@ -77,10 +78,31 @@ def _money():
     return {"budget": total, "committed": spent, "remaining": total - spent}
 
 
-def _commit(amount, label):
+def _commit(amount, label, source_type="", source_id=""):
+    """Record a financial commitment exactly once per source obligation.
+
+    Sourced commitments (bookings, orders) dedupe on (source_type, source_id);
+    unsourced manual commitments dedupe on identical label+amount. A retry with
+    the same amount returns the existing record; a different amount for the same
+    obligation is rejected. The check runs before insertion so retries cannot
+    double-commit, and tier>=2 policy idempotency prevents re-execution anyway.
+    """
+    commitments = RT.store.find("commitment")
+    if source_id:
+        existing = next((c for c in commitments
+                         if c.get("source_type") == source_type and c.get("source_id") == source_id), None)
+    else:
+        existing = next((c for c in commitments
+                         if c.get("label") == label and c["amount"] == amount), None)
+    if existing:
+        if existing["amount"] != amount:
+            raise Blocked(f"A commitment for {label} already exists with amount "
+                          f"{existing['amount']}, not {amount}.")
+        return existing
     if amount <= 0 or amount > _money()["remaining"]:
         raise Blocked(f"Amount {amount} is not within the remaining budget {_money()['remaining']}.")
-    RT.store.add("commitment", amount=amount, label=label)
+    return RT.store.add("commitment", amount=amount, label=label,
+                        source_type=source_type, source_id=source_id)
 
 
 # Venues
@@ -138,8 +160,9 @@ def confirm_booking(venue_id: str, on_date: str, amount: float, tournament: str 
         raise Blocked("Not enough budget left for this booking.")
     out = dispatch(v["contact"], "Booking request",
                    f"Please confirm our booking on {on_date} at INR {amount}.")
-    _commit(amount, f"venue {v['name']} {on_date}")
-    return RT.store.add("booking", venue=venue_id, date=on_date, amount=amount,
+    bid = f"booking-{uuid.uuid4().hex[:8]}"
+    _commit(amount, f"venue {v['name']} {on_date}", source_type="booking", source_id=bid)
+    return RT.store.add("booking", id=bid, venue=venue_id, date=on_date, amount=amount,
                         tournament=tournament, request_interaction=out["id"], status="requested")
 
 
@@ -243,7 +266,8 @@ def schedule(teams, start, per_day):
 # Sport-specific match official requirements. Roles are validated per match;
 # a headcount of warm bodies is not enough.
 STAFFING = {
-    "football": {"roles": {"referee": 1, "assistant_referee": 2}, "qualified_roles": []},
+    "football": {"roles": {"referee": 1, "assistant_referee": 2},
+                 "qualified_roles": ["referee", "assistant_referee"]},
     "cricket": {"roles": {"umpire": 2, "scorer": 1}, "qualified_roles": []},
 }
 
@@ -257,7 +281,7 @@ def generate_fixtures(tournament: str, start_date: str, matches_per_day: int) ->
     if RT.store.find("match", tournament=tournament):
         raise Blocked("Fixtures already exist.")
     cfg = STAFFING.get(_sport(), STAFFING["football"])
-    return [RT.store.add("match", tournament=tournament,
+    return [RT.store.add("match", tournament=tournament, status="scheduled",
                          officials_needed=sum(cfg["roles"].values()),
                          required_roles=dict(cfg["roles"]),
                          qualified_roles=list(cfg["qualified_roles"]), **m)
@@ -271,13 +295,27 @@ def _score(m):
 
 @tool(1)
 def record_score(match_id: str, score_a: int = None, score_b: int = None,
-                 runs_a: int = None, runs_b: int = None) -> dict:
-    """Record a result. score_a/score_b are sport-neutral; runs_a/runs_b accepted for legacy callers."""
-    _need(match_id, "match")
+                 runs_a: int = None, runs_b: int = None,
+                 simulated: bool = False, source: str = "") -> dict:
+    """Record a result. score_a/score_b are sport-neutral; runs_a/runs_b accepted for legacy callers.
+
+    An official result is only accepted on or after the scheduled match date and
+    marks the match completed. Pass simulated=True for sample/test scores: they
+    are stored and usable for standings/brackets but labelled simulated and never
+    count as officially completed matches."""
+    m = _need(match_id, "match")
     a, b = score_a if score_a is not None else runs_a, score_b if score_b is not None else runs_b
     if a is None or b is None:
         raise Blocked("Provide both scores (score_a, score_b).")
-    return RT.store.update(match_id, score_a=a, score_b=b)
+    if simulated:
+        return RT.store.update(match_id, score_a=a, score_b=b, result_source="simulated",
+                               score_source=source or "simulated")
+    if date.fromisoformat(m["date"]) > date.today():
+        raise Blocked(f"{match_id} is scheduled for {m['date']}; an official result cannot be "
+                      "recorded before the match date. Pass simulated=True for sample data.")
+    return RT.store.update(match_id, score_a=a, score_b=b, status="completed",
+                           completed_at=now(), result_source="official",
+                           score_source=source or "agent")
 
 
 # Points systems per sport. Football: 3/1/0. Cricket league: 4/2/0.
@@ -523,8 +561,9 @@ def request_supplier_quote(contact_id: str, items: str) -> dict:
 @tool(3)
 def place_order(supplier: str, items: str, amount: float) -> dict:
     """Order goods or transport."""
-    _commit(amount, f"order {supplier}")
-    return RT.store.add("order", supplier=supplier, items=items, amount=amount, status="ordered")
+    oid = f"order-{uuid.uuid4().hex[:8]}"
+    _commit(amount, f"order {supplier}", source_type="order", source_id=oid)
+    return RT.store.add("order", id=oid, supplier=supplier, items=items, amount=amount, status="ordered")
 
 
 # Event safety — evidence-based readiness
@@ -621,6 +660,8 @@ def _staffing_gaps(tournament, matches, match_ids):
         if a.get("role") in (m.get("qualified_roles") or []):
             c = RT.store.get(a.get("contact") or "")
             if not c or a["role"] not in (c.get("qualified_roles") or []):
+                return False
+            if c.get("qualification_verified_by") != "human":
                 return False
         return True
 
@@ -1297,16 +1338,22 @@ def _current_signoff(tournament):
 
 # Operations and impact
 @tool(1)
-def create_run_sheet(tournament: str) -> list:
-    """Run sheet from the fixtures. Requires a current sign-off AND a fresh full
-    safety-readiness check — evidence may have changed since sign-off."""
+def create_run_sheet(tournament: str) -> dict:
+    """Run sheet from the fixtures, persisted as a run_sheet record. Requires a
+    current sign-off AND a fresh full safety-readiness check — evidence may have
+    changed since sign-off."""
     _safety_ready(tournament)
     signoff = _current_signoff(tournament)
     if not signoff:
         stale = [s for s in RT.store.find("signoff", tournament=tournament) if not s.get("invalidated")]
         raise Blocked("Safety sign-off is missing or stale; a fresh human sign-off is required."
                       if stale else "No safety sign-off for this tournament.")
-    return RT.store.find("match", tournament=tournament)
+    matches = RT.store.find("match", tournament=tournament)
+    sheet = RT.store.add("run_sheet", tournament=tournament,
+                         match_ids=[m["id"] for m in matches],
+                         signoff_id=signoff["id"],
+                         assessment_version=signoff.get("assessment_version"))
+    return {**sheet, "matches": matches}
 
 
 @tool(1)
@@ -1326,7 +1373,9 @@ def calculate_impact() -> dict:
     """Confirmed outcomes only, from the database."""
     s = RT.store
     return {"simulated": RT.adapter.simulated,
-            "matches_completed": sum(_score(m)[0] is not None for m in s.find("match")),
+            "matches_completed": sum(1 for m in s.find("match")
+                                     if m.get("status") == "completed"
+                                     and m.get("result_source") != "simulated"),
             "approved_participants": len(s.find("participant", approved=True)),
             "confirmed_bookings": len(s.find("booking", status="confirmed")),
             "money_received": sum(x.get("amount", 0) for x in s.find("sponsor", stage="money_received")),
@@ -1444,9 +1493,11 @@ def generate_certificates(tournament: str) -> list:
 
 # Money and orders
 @tool(3)
-def record_commitment(label: str, amount: float) -> dict:
-    """Reserve money from the budget."""
-    _commit(amount, label)
+def record_commitment(label: str, amount: float, source_type: str = "", source_id: str = "") -> dict:
+    """Reserve money from the budget. Pass source_type/source_id to link the
+    commitment to the booking or order it pays for; duplicates of the same
+    obligation are deduplicated, inconsistent amounts are rejected."""
+    _commit(amount, label, source_type=source_type, source_id=source_id)
     return _money()
 
 
@@ -1483,7 +1534,9 @@ def check_qualification(contact_id: str) -> dict:
     """Qualifications on file. Never a judgement about suitability with children."""
     c = _need(contact_id, "contact")
     return {"name": c["name"], "qualified_roles": c.get("qualified_roles", []),
-            "verified": False, "note": "A human must check certificates and background."}
+            "verified": c.get("qualification_verified_by") == "human",
+            "verified_at": c.get("qualification_verified_at"),
+            "note": "A human must check certificates and background."}
 
 
 @tool(4)
