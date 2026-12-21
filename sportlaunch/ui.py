@@ -82,16 +82,107 @@ def databases():
     return sorted(p.name for p in ROOT.glob("*.db"))
 
 
+def _safe(v):
+    """JSON-safe copy of a store record."""
+    return v
+
+
+def approval_context(engine, a):
+    """The evidence a human needs to decide an approval: related records, the
+    expected recipient, the actual evidence sender, dates, prices and sources."""
+    from .tools import domain as d
+    s = engine.store
+    tool_name, args = a.get("tool"), a.get("args") or {}
+    ctx = {}
+    if a.get("campaign"):
+        camp = a["campaign"]
+        ctx["campaign"] = {k: camp.get(k) for k in
+                           ("recipients", "approved_recipients", "subject", "tool",
+                            "max_messages", "expires_at", "approved_by")}
+    try:
+        if tool_name == "verify_safety_check":
+            t, c = args.get("tournament"), args.get("check")
+            ctx["check"] = s.get(f"safety-{t}-{c}")
+            if c == "weather":
+                ctx["weather"] = _sorted([w for w in s.find("weather_check", tournament=t)],
+                                         lambda r: (r.get("on_date"), r.get("retrieved_at")))
+            elif c == "first_aid_cover":
+                ctx["medical_coverage"] = d.check_medical_coverage(t)["data"]
+            elif c == "venue_documents":
+                ctx["documents"] = s.find("venue_doc", tournament=t)
+            elif c == "emergency_contacts":
+                ctx["contacts"] = s.find("emergency_contacts", tournament=t)
+                ctx["authorised_leads"] = [c2["id"] for c2 in d._lead_contacts(t)]
+        elif tool_name == "request_safety_signoff":
+            t = args.get("tournament")
+            ctx["checklist"] = {c: (s.get(f"safety-{t}-{c}") or {}).get("status", "not_started")
+                                for c in d.CHECKS}
+            ctx["derived"] = d._derived_checks(t)
+            try:
+                d._safety_ready(t)
+                ctx["readiness"] = "ready"
+            except Exception as exc:
+                ctx["readiness"] = f"blocked: {exc}"
+        elif tool_name == "verify_medical_credentials":
+            b = s.get(args.get("booking_id") or "")
+            ctx["booking"] = b
+            ctx["credentials"] = s.find("medical_credential", booking=(b or {}).get("id"))
+        elif tool_name == "record_medical_booking":
+            ctx["provider"] = s.get(args.get("contact_id") or "")
+            ctx["quotes"] = s.find("medical_quote", provider_contact=args.get("contact_id"),
+                                   on_date=args.get("on_date"))
+        elif tool_name == "mark_booking_confirmed":
+            b = s.get(args.get("booking_id") or "")
+            ctx["booking"] = b
+            v = s.get((b or {}).get("venue") or "")
+            ctx["venue"] = {k: v.get(k) for k in ("id", "name", "contact")} if v else None
+            req = s.get((b or {}).get("request_interaction") or "")
+            ctx["booking_request"] = req
+            ev = s.get(args.get("evidence_id") or "")
+            ctx["evidence_reply"] = {k: ev.get(k) for k in ("id", "source", "text", "contact")} if ev else None
+        elif tool_name in ("approve_participant", "verify_participant_age", "verify_guardian_consent"):
+            p = s.get(args.get("participant_id") or "")
+            ctx["participant"] = {k: p.get(k) for k in
+                                  ("id", "team", "tournament", "consent", "approved", "age_check")}
+            if tool_name == "verify_guardian_consent":
+                ev = s.get(args.get("evidence_id") or "")
+                ctx["evidence_reply"] = {k: ev.get(k) for k in ("id", "source", "text", "contact")} if ev else None
+        elif tool_name == "verify_venue_documents":
+            ctx["documents"] = [s.get(i) for i in args.get("document_ids") or []]
+        elif tool_name == "designate_event_lead":
+            ctx["contact"] = s.get(args.get("contact_id") or "")
+            ctx["tournament"] = args.get("tournament")
+        elif tool_name == "acknowledge_incident":
+            ctx["incident"] = s.get(args.get("incident_id") or "")
+        elif tool_name == "record_weather_decision":
+            ctx["forecast"] = _sorted([w for w in s.find("weather_check", tournament=args.get("tournament"),
+                                                        on_date=args.get("on_date"))],
+                                      lambda r: r.get("retrieved_at"))
+    except Exception as exc:
+        ctx["context_error"] = str(exc)
+    return ctx
+
+
+def _sorted(items, key):
+    return sorted((i for i in items if i), key=key)
+
+
 @app.get("/api/state")
 def state(db: str):
-    store = Store(str(dbpath(db)))
+    engine = engine_for(db)                 # sets RT.store/adapter for domain reads
+    store = engine.store
     def rows(kind, n=500):
         return store.find(kind)[:n]
+    approvals = []
+    for a in rows("approval"):
+        item = dict(a)
+        item["context"] = approval_context(engine, a)
+        approvals.append(item)
     return {
         "running": db in running,
         "programme": store.find("programme"),
         "tasks": rows("task"),
-        "approvals": rows("approval"),
+        "approvals": approvals,
         "questions": rows("question"),
         "interactions": rows("interaction"),
         "audit": rows("audit", 200),
@@ -191,8 +282,8 @@ async function refresh(){
  if(!db.value)return;
  const s=await (await fetch('/api/state?db='+db.value)).json();
  running.textContent=s.running?' — engine running…':'';
- approvals.innerHTML='<table><tr><th>id</th><th>tier</th><th>tool</th><th>args</th><th>agent/task</th><th></th></tr>'+
-  s.approvals.filter(a=>a.decision=='pending').map(a=>`<tr class=pend><td>${a.id}</td><td>R${a.tier}</td><td>${esc(a.tool)}</td><td><pre>${esc(j(a.args))}</pre></td><td>${esc(a.agent)}<br>${esc(a.task)}</td><td><button onclick="post('/api/decide',{db:db.value,id:'${a.id}',approve:true})">Approve</button> <button onclick="post('/api/decide',{db:db.value,id:'${a.id}',approve:false})">Reject</button></td></tr>`).join('')+'</table>';
+ approvals.innerHTML='<table><tr><th>id</th><th>tier</th><th>tool</th><th>args</th><th>context / evidence</th><th>agent/task</th><th></th></tr>'+
+  s.approvals.filter(a=>a.decision=='pending').map(a=>`<tr class=pend><td>${a.id}</td><td>R${a.tier}</td><td>${esc(a.tool)}</td><td><pre>${esc(j(a.args))}</pre></td><td><pre>${esc(j(a.context||{}))}</pre></td><td>${esc(a.agent)}<br>${esc(a.task)}</td><td><button onclick="post('/api/decide',{db:db.value,id:'${a.id}',approve:true})">Approve</button> <button onclick="post('/api/decide',{db:db.value,id:'${a.id}',approve:false})">Reject</button></td></tr>`).join('')+'</table>';
  questions.innerHTML='<table><tr><th>question</th><th>answer</th><th></th></tr>'+
   s.questions.map(q=>`<tr><td>${esc(q.text)}<br><small>${esc(q.id)}</small></td><td><input id="ans-${q.id}" value="${esc(q.answer||'')}"></td><td><button onclick="post('/api/answer',{db:db.value,id:'${q.id}',text:document.getElementById('ans-${q.id}').value)})">Save</button></td></tr>`).join('')+'</table>';
  tasks.innerHTML='<table><tr><th>agent</th><th>status</th><th>objective</th><th>summary</th></tr>'+
@@ -220,6 +311,12 @@ def index():
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--host", default="127.0.0.1",
+                   help="bind address (localhost only unless SPORTLAUNCH_ALLOW_REMOTE=1)")
     args = p.parse_args()
+    if args.host not in ("127.0.0.1", "localhost", "::1") \
+            and os.environ.get("SPORTLAUNCH_ALLOW_REMOTE") != "1":
+        p.error("Refusing to expose SportLaunch beyond localhost. "
+                "Set SPORTLAUNCH_ALLOW_REMOTE=1 to override (not recommended for the MVP).")
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=args.port)
+    uvicorn.run(app, host=args.host, port=args.port)

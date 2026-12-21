@@ -75,8 +75,14 @@ and staffing are computed from the safeguarding/workforce records.
   booking with verified credentials covering every match date *of that tournament*;
   a quote alone never satisfies `first_aid_cover`.
 - **Staffing**: derived from workforce assignments scoped to the tournament. Every
-  required role (umpire/referee and first-aider) must have an active assignment on
-  every match date.
+  required role per sport (football: referee + assistant referees; cricket:
+  umpires + scorer) backed by availability evidence on every match date,
+  with human-verified qualifications where the sport requires them.
+- **Safeguarding**: participants are registered against a tournament and team.
+  Age eligibility is computed against the tournament's first match date;
+  `verify_participant_age` and `verify_guardian_consent` are human-only checks
+  bound to the real DOB source and the guardian's actual reply. Approval is
+  refused until both verifications pass for that tournament.
 - **Weather**: `record_weather_check` stores the Open-Meteo forecast (live) or a
   labelled simulation *for each event date*. Sign-off requires a check retrieved
   within 14 days of the relevant event date; dates outside the forecast window must

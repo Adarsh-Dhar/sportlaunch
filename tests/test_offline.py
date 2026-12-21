@@ -203,9 +203,21 @@ def _reply(store, contact_id):
     return store.find("interaction", direction="in", contact=contact_id)[-1]["id"]
 
 
-def _inbound(store, contact_id, text="ok"):
-    return store.add("interaction", direction="in", source="x", text=text,
-                     contact=contact_id, simulated=True)["id"]
+def _outbound(store, contact_id, subject=""):
+    return [i for i in store.find("interaction", direction="out", contact=contact_id)
+            if not subject or subject in (i.get("subject") or "")]
+
+
+def _inbound(store, contact_id, text="ok", request=None):
+    """A simulated inbound reply, correlated to the contact's latest outbound
+    (or the given request interaction id). Source is the contact's real email."""
+    c = store.get(contact_id)
+    if request is None:
+        outs = _outbound(store, contact_id)
+        request = outs[-1]["id"] if outs else ""
+    return store.add("interaction", direction="in", source=c["email"], text=text,
+                     contact=contact_id, reply_to_interaction_id=request,
+                     simulated=True)["id"]
 
 
 def _approve_if_needed(result):
@@ -214,66 +226,101 @@ def _approve_if_needed(result):
     return result
 
 
-def _make_tournament(store, days_ahead=5):
+def _send_and_reply(store, engine, contact_id, tool, kwargs, subject=""):
+    """Run an R2 tool through approval, then import the simulator's reply."""
+    res = _approve_if_needed(tool(**kwargs))
+    assert res["status"] == "succeeded", res
+    engine.route()
+    return res
+
+
+def _make_tournament(store, engine, days_ahead=5):
+    """Teams, fixtures and a fully staffed match day (football: 1 referee +
+    2 assistant referees per match date)."""
     start = (date.today() + timedelta(days=days_ahead)).isoformat()
+    prog = store.find("programme")[0]
+    store.update(prog["id"], budget=max(prog.get("budget", 0), 200000))
     domain.create_teams("t", ["A", "B", "C", "D"])
     matches = domain.generate_fixtures("t", start, 2)["data"]
+    domain.create_budget("all", 150000)
     medic = _contact(store, "medic@example.org", category="medical", name="MedCo")
-    evid = _inbound(store, medic["id"], "quote INR 100")
     officials = []
-    for i in range(3):                      # officials_needed = 3 per match
-        c = _contact(store, f"ump{i}@example.org", category="umpire", name=f"Ump{i}")
-        officials.append((c, _inbound(store, c["id"], "available")))
-    person = officials[0][0]
-    evid_p = officials[0][1]
+    for i, role in enumerate(("referee", "assistant_referee", "assistant_referee")):
+        c = _contact(store, f"off{i}@example.org", category="umpire", name=f"Off{i}")
+        _send_and_reply(store, engine, c["id"], domain.request_availability,
+                        {"contact_id": c["id"], "on_date": start, "role": role})
+        officials.append((c, role))
     for d in sorted({m["date"] for m in matches}):
-        for c, ev in officials:
-            domain.assign_shift(c["id"], d, "umpire", ev, tournament="t")
-    return matches, medic, evid, person
+        for c, role in officials:
+            ev = _reply(store, c["id"])
+            domain.assign_shift(c["id"], d, role, ev, tournament="t")
+    return matches, medic, officials[0][0]
 
 
-def _verify_all(store, t="t"):
-    """Drive every mandatory check to verified with evidence."""
+def _book_venue(store, engine, tournament, on_date, amount=12000):
+    """Full venue flow: quote request -> quote -> booking -> confirmed booking."""
+    venue = store.find("contact", email="venue@example.org")[0]
+    vid = domain.save_venue("Game Ground", venue["id"])["data"]["id"]
+    _send_and_reply(store, engine, venue["id"], domain.request_quote,
+                    {"venue_id": vid, "on_date": on_date})
+    domain.record_venue_quote(vid, amount, _reply(store, venue["id"]))
+    booking = _approve_if_needed(domain.confirm_booking(vid, on_date, amount,
+                                                        tournament=tournament))
+    assert booking["status"] == "succeeded", booking
+    engine.route()
+    res = _approve_if_needed(domain.mark_booking_confirmed(
+        booking["data"]["id"], _reply(store, venue["id"])))
+    assert res["status"] == "succeeded", res
+    return vid, booking["data"]["id"]
+
+
+def _verify_all(store, engine, t="t"):
+    """Drive every mandatory check to verified with real evidence."""
     matches = store.find("match", tournament=t)
+    match_date = sorted({m["date"] for m in matches})[0]
     medic = store.find("contact", email="medic@example.org")[0]
-    evid = _reply(store, medic["id"])
+    _book_venue(store, engine, t, match_date)
     for d in sorted({m["date"] for m in matches}):
-        domain.record_medical_quote("MedCo", d, 100, evid, tournament=t)
-        booking = domain.record_medical_booking("MedCo", d, "first aid team", evid,
-                                                tournament=t)["data"]
-        domain.record_medical_credentials(booking["id"], "certificates", evid)
-        _approve_if_needed(domain.verify_medical_credentials(booking["id"]))
+        _send_and_reply(store, engine, medic["id"], domain.request_medical_quote,
+                        {"contact_id": medic["id"], "on_date": d})
+        evid = _reply(store, medic["id"])
+        domain.record_medical_quote(medic["id"], d, 3000, evid, tournament=t)
+        booking = _approve_if_needed(domain.record_medical_booking(
+            medic["id"], d, "first aid team", evid, tournament=t))
+        assert booking["status"] == "succeeded", booking
+        domain.record_medical_credentials(booking["data"]["id"], "certificates", evid)
+        _approve_if_needed(domain.verify_medical_credentials(booking["data"]["id"]))
     domain.update_safety_check(t, "first_aid_cover", "pending_verification")
-    venue = store.find("contact", email="venue@example.org")
-    evid_v = _inbound(store, venue[0]["id"], "documents attached") if venue else evid
-    docs = domain.record_venue_documents_received(t, [{"name": "insurance", "kind": "insurance"}], evid_v)["data"]["document_ids"]
+    venue = store.find("contact", email="venue@example.org")[0]
+    docs = domain.record_venue_documents_received(
+        t, [{"name": "insurance", "kind": "insurance"}], _reply(store, venue["id"]))["data"]["document_ids"]
     _approve_if_needed(domain.verify_venue_documents(t, docs))
     domain.record_weather_check(t, "Pune")
     domain.create_emergency_response_plan(t, {k: "x" for k in
         ("location", "entrance", "coordinator", "first_aid_contact", "medical_facility",
          "access", "evacuation", "comms", "escalation", "recording")})
-    domain.record_emergency_contacts(t, [{"name": "L", "role": "event_lead",
-                                          "phone_or_email": "l@x.org",
-                                          "contact_id": store.find("contact", email="ump0@example.org")[0]["id"]},
-                                         {"name": "F", "role": "first_aid", "phone_or_email": "f@x.org"}])
+    domain.record_emergency_contacts(t, [
+        {"name": "L", "role": "event_lead", "phone_or_email": "l@x.org",
+         "contact_id": store.find("contact", email="off0@example.org")[0]["id"]},
+        {"name": "F", "role": "first_aid", "phone_or_email": "medic@example.org"}])
     domain.create_event_risk_assessment(t, [{"hazard": "heat", "likelihood": "m", "severity": "h",
                                              "controls": "water", "residual_risk": "l", "owner": "lead"}])
     for c in domain.CHECKS:
         _approve_if_needed(domain.verify_safety_check(t, c))
-    return booking
+    return store.find("medical_booking", tournament=t)[0]
 
 
 def test_safety_signoff_requires_verified_evidence(tmp_path):
     store, engine = fresh(tmp_path)
     store.add("programme", goal="g", budget=10000, mode="demo")
     _contact(store, "venue@example.org")
-    _make_tournament(store)
+    _make_tournament(store, engine)
 
     # Nothing recorded: blocked before a human is even asked
     assert domain.request_safety_signoff("t")["status"] == "blocked"
     assert domain.create_run_sheet("t")["status"] == "blocked"
 
-    _verify_all(store)
+    _verify_all(store, engine)
     held = domain.request_safety_signoff("t")
     assert held["status"] == "needs_approval"
     signoff = policy.decide(held["data"]["approval_id"], True)
@@ -287,9 +334,12 @@ def test_safety_quote_is_not_coverage(tmp_path):
     store, engine = fresh(tmp_path)
     store.add("programme", goal="g", budget=10000, mode="demo")
     _contact(store, "venue@example.org")
-    matches, medic, evid, person = _make_tournament(store)
+    matches, medic, person = _make_tournament(store, engine)
     d0 = matches[0]["date"]
-    domain.record_medical_quote("MedCo", d0, 100, evid)          # quote only
+    _send_and_reply(store, engine, medic["id"], domain.request_medical_quote,
+                    {"contact_id": medic["id"], "on_date": d0})
+    domain.record_medical_quote(medic["id"], d0, 100, _reply(store, medic["id"]),
+                                tournament="t")                    # quote only
     # verify everything else quickly by faking the remaining checks
     for c in ("risk_assessment", "venue_documents", "weather", "emergency_plan", "emergency_contacts"):
         domain._set_check("t", c, "verified")
@@ -303,11 +353,11 @@ def test_safety_unverified_document_blocks_signoff(tmp_path):
     store, engine = fresh(tmp_path)
     store.add("programme", goal="g", budget=10000, mode="demo")
     venue = _contact(store, "venue@example.org")
-    evid = _inbound(store, venue["id"])
-    _make_tournament(store)
-    _verify_all(store)
+    _make_tournament(store, engine)
+    _verify_all(store, engine)
     # A new unverified document arrival re-opens the check
-    domain.record_venue_documents_received("t", [{"name": "new insurance"}], evid)
+    domain.record_venue_documents_received("t", [{"name": "new insurance"}],
+                                          _reply(store, venue["id"]))
     assert domain.request_safety_signoff("t")["status"] == "blocked"
 
 
@@ -315,15 +365,18 @@ def test_safety_signoff_invalidated_by_change(tmp_path):
     store, engine = fresh(tmp_path)
     store.add("programme", goal="g", budget=10000, mode="demo")
     _contact(store, "venue@example.org")
-    _make_tournament(store)
-    _verify_all(store)
+    _make_tournament(store, engine)
+    _verify_all(store, engine)
     held = domain.request_safety_signoff("t")
     policy.decide(held["data"]["approval_id"], True)
     assert domain.create_run_sheet("t")["status"] == "succeeded"
-    # A material change (new venue on file) invalidates the fingerprint
+    # An unrelated venue does NOT invalidate this tournament's sign-off
     store.add("venue", name="Brand New Ground", contact="x", stage="identified")
+    assert domain.create_run_sheet("t")["status"] == "succeeded"
+    # A material change to this tournament's evidence does
+    domain.record_incident("stray ball", tournament="t")
     assert domain.create_run_sheet("t")["status"] == "blocked"
-    domain.invalidate_safety_signoff("t", "venue change")
+    domain.invalidate_safety_signoff("t", "incident")
     assert domain.create_run_sheet("t")["status"] == "blocked"
 
 
@@ -331,10 +384,10 @@ def test_safety_critical_incident_blocks_signoff(tmp_path):
     store, engine = fresh(tmp_path)
     store.add("programme", goal="g", budget=10000, mode="demo")
     _contact(store, "venue@example.org")
-    _make_tournament(store)
-    _verify_all(store)
-    lead = store.find("contact", email="ump0@example.org")[0]
-    _approve_if_needed(domain.designate_event_lead(lead["id"]))
+    _make_tournament(store, engine)
+    _verify_all(store, engine)
+    lead = store.find("contact", email="off0@example.org")[0]
+    _approve_if_needed(domain.designate_event_lead(lead["id"], "t"))
     domain.escalate_safety_incident("t", "critical", "Pitch", "child collapsed")
     assert store.find("notification")                          # lead was notified
     blocked = domain.request_safety_signoff("t")
@@ -358,8 +411,8 @@ def _signed_off(tmp_path):
     store, engine = fresh(tmp_path)
     store.add("programme", goal="g", budget=10000, mode="demo")
     _contact(store, "venue@example.org")
-    _make_tournament(store)
-    _verify_all(store)
+    _make_tournament(store, engine)
+    _verify_all(store, engine)
     held = domain.request_safety_signoff("t")
     assert held["status"] == "needs_approval", held
     assert policy.decide(held["data"]["approval_id"], True)["status"] == "succeeded"
@@ -385,8 +438,8 @@ def test_weather_needs_every_event_date(tmp_path):
     store, engine = fresh(tmp_path)
     store.add("programme", goal="g", budget=10000, mode="demo")
     _contact(store, "venue@example.org")
-    _make_tournament(store, days_ahead=20)          # beyond the 14-day window
-    _verify_all(store)
+    _make_tournament(store, engine, days_ahead=20)  # beyond the 14-day window
+    _verify_all(store, engine)
     blocked = domain.request_safety_signoff("t")
     assert blocked["status"] == "blocked" and "weather" in blocked["error"]
 
@@ -395,7 +448,7 @@ def test_weather_rolling_recheck_per_date(tmp_path):
     store, engine = fresh(tmp_path)
     store.add("programme", goal="g", budget=10000, mode="demo")
     _contact(store, "venue@example.org")
-    matches, *_ = _make_tournament(store)
+    matches, *_ = _make_tournament(store, engine)
     res = domain.record_weather_check("t", "Pune")
     assert res["data"]["checks"] == len({m["date"] for m in matches})
     # Drop the forecast for one date: that day is no longer covered.
@@ -411,8 +464,8 @@ def test_medical_coverage_is_tournament_scoped(tmp_path):
     store, engine = fresh(tmp_path)
     store.add("programme", goal="g", budget=10000, mode="demo")
     _contact(store, "venue@example.org")
-    _make_tournament(store)
-    _verify_all(store)
+    _make_tournament(store, engine)
+    _verify_all(store, engine)
     domain.create_teams("t2", ["W", "X", "Y", "Z"])
     domain.generate_fixtures("t2", "2027-02-01", 2)
     cov = domain.check_medical_coverage("t2")
@@ -425,7 +478,9 @@ def test_staffing_is_tournament_scoped(tmp_path):
     domain.create_teams("t", ["A", "B", "C", "D"])
     matches = domain.generate_fixtures("t", "2027-02-01", 2)["data"]
     c = _contact(store, "ump@example.org", category="umpire")
-    ev = _inbound(store, c["id"], "available")
+    _send_and_reply(store, engine, c["id"], domain.request_availability,
+                    {"contact_id": c["id"], "on_date": "2027-02-01", "role": "umpire"})
+    ev = _reply(store, c["id"])
     for d in sorted({m["date"] for m in matches}):
         for _ in range(3):
             domain.assign_shift(c["id"], d, "umpire", ev, tournament="other-event")
@@ -446,10 +501,10 @@ def test_booking_evidence_must_be_from_venue(tmp_path):
     booking = _approve(domain.confirm_booking(vid, "2027-01-10", 5000))["data"]["id"]
     engine.route()
     wrong = _inbound(store, other["id"], "sure, confirmed")
-    res = domain.mark_booking_confirmed(booking, wrong)
+    res = _approve_if_needed(domain.mark_booking_confirmed(booking, wrong))
     assert res["status"] == "blocked" and "expected contact" in res["error"]
     right = _inbound(store, venue["id"], "confirmed")
-    assert domain.mark_booking_confirmed(booking, right)["status"] == "succeeded"
+    assert _approve_if_needed(domain.mark_booking_confirmed(booking, right))["status"] == "succeeded"
 
 
 def test_campaign_approval_binds_recipient_email(tmp_path):

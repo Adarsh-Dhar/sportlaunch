@@ -123,6 +123,9 @@ class Engine:
                 continue
             item = self.store.add("interaction", direction="in", source=e["source"], text=e["text"],
                                   task=out["task"], contact=out.get("contact", ""),
+                                  reply_to_interaction_id=out["id"],
+                                  campaign=out.get("campaign", ""),
+                                  reply_to_subject=out.get("subject", ""),
                                   label="auto" if e.get("auto") else "",
                                   thread_id=e.get("thread_id"), simulated=e["simulated"])
             if e.get("auto"):

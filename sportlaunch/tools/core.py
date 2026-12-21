@@ -2,8 +2,9 @@
 from datetime import date
 from math import asin, cos, radians, sin, sqrt
 
-from ..policy import tool, Blocked, campaign
+from ..policy import tool, Blocked, campaign, REGISTRY
 from ..runtime import AGENT, CALL, TASK, RT
+from ..store import now
 
 SPECIALISTS = ["community", "venue", "sponsorship", "tournament", "workforce", "safeguarding",
                "procurement", "finance", "operations", "impact", "safety"]
@@ -16,7 +17,8 @@ def get_programme_state() -> dict:
     keys = ("programme", "task", "question", "organisation", "venue", "booking", "sponsor", "team", "match",
             "budget", "order", "invoice", "assignment", "participant", "safety", "signoff", "incident")
     state = {k: s.find(k)[-40:] for k in keys}
-    state["participant"] = [{k: p[k] for k in ("id", "team", "consent", "approved")} for p in state["participant"]]
+    state["participant"] = [{k: p.get(k) for k in ("id", "team", "tournament", "consent", "approved")}
+                            for p in state["participant"]]
     state["pending_approvals"] = [a["id"] + " " + a["tool"] for a in s.find("approval", decision="pending")]
     return state
 
@@ -104,6 +106,15 @@ def dispatch(contact_id, subject, body):
         name, args = "send_email", {"contact_id": contact_id, "subject": subject, "body": body}
     camp = campaign(args, name)
     cid = camp["campaign_id"]
+    tier = REGISTRY.get(name, (None, 2))[1]
+    if tier == 2:
+        approved = [a for a in RT.store.find("approval", scope=f"campaign:{cid}", decision="approved")
+                    if (a.get("campaign") or {}).get("approved_by") and a.get("expires_at", "") > now()]
+        if not approved:
+            raise Blocked("No live approved campaign covers this exact recipient set; request a new approval.")
+        allowed = {r.lower() for r in (approved[-1]["campaign"].get("approved_recipients") or [])}
+        if (c["email"] or "").lower() not in allowed:
+            raise Blocked(f"{c['email']} is not in the approved campaign recipient list; request a new approval.")
     sent = RT.store.find("interaction", direction="out", campaign=cid)
     if len(sent) >= camp["max_messages"]:
         raise Blocked("Approved campaign message limit reached.")

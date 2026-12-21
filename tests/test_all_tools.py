@@ -75,9 +75,9 @@ def test_every_tool_on_every_agent(tmp_path):
     run("venue", "request_quote", venue_id=venue, on_date="2027-01-10")
     run("venue", "record_venue_quote", venue_id=venue, amount=12000, evidence_id=reply(ground))
     run("venue", "compare_quotes")
-    booking = run("venue", "confirm_booking", venue_id=venue, on_date="2027-01-10", amount=12000)["id"]
-    run("venue", "mark_booking_confirmed", booking_id=booking, evidence_id=reply(ground))
-    run("venue", "cancel_booking", booking_id=booking, reason="rain")
+    early = run("venue", "confirm_booking", venue_id=venue, on_date="2027-01-10", amount=12000)["id"]
+    run("venue", "mark_booking_confirmed", booking_id=early, evidence_id=reply(ground))
+    run("venue", "cancel_booking", booking_id=early, reason="rain")
 
     sponsor = run("sponsorship", "save_sponsor", name="S", contact_id=funder, fit_reason="local")["id"]
     run("sponsorship", "submit_application", sponsor_id=sponsor, proposal_text="Please support us")
@@ -98,15 +98,21 @@ def test_every_tool_on_every_agent(tmp_path):
 
     run("workforce", "request_availability", contact_id=person, on_date="2027-01-10", role="umpire")
     shift = run("workforce", "assign_shift", contact_id=person, on_date="2027-01-10", role="umpire", evidence_id=reply(person))["id"]
+    run("workforce", "verify_staff_qualification", contact_id=person, role="umpire")
     run("workforce", "cancel_assignment", assignment_id=shift, reason="ill")
 
     guardian = run("safeguarding", "upsert_contact", name="Parent", category="guardian", email="p@example.org", role="guardian")["id"]
-    child = run("safeguarding", "register_participant", synthetic_name="Test Child", dob="2013-01-01", team="A", guardian_contact_id=guardian)["id"]
+    child = run("safeguarding", "register_participant", synthetic_name="Test Child", dob="2013-01-01",
+                team="A", guardian_contact_id=guardian, tournament="t")["id"]
     run("safeguarding", "read_inbox")
     run("safeguarding", "search_crm", category="guardian")
-    run("safeguarding", "check_age", participant_id=child, on_date="2027-01-10", under=16)
+    run("safeguarding", "check_age", participant_id=child)
+    run("safeguarding", "verify_participant_age", participant_id=child,
+        source_checked="birth certificate sighted")
     run("safeguarding", "send_guardian_form", guardian_contact_id=guardian, message="Consent form")
-    run("safeguarding", "approve_participant", participant_id=child, consent_seen=True)
+    run("safeguarding", "record_consent", participant_id=child, evidence_id=reply(guardian))
+    run("safeguarding", "verify_guardian_consent", participant_id=child, evidence_id=reply(guardian))
+    run("safeguarding", "approve_participant", participant_id=child)
     run("safeguarding", "flag_record", participant_id=child, concern="c")
 
     run("procurement", "calculate_equipment", teams=8, matches=15)
@@ -119,12 +125,18 @@ def test_every_tool_on_every_agent(tmp_path):
 
     # Safety: full evidence workflow. Quotes are not coverage; humans verify.
     match_days = sorted({m["date"] for m in matches})
+    tournament_date = match_days[0]
+    # The venue booked for this tournament (on a real match date) is what venue
+    # safety documents must come from.
+    tour_booking = run("venue", "confirm_booking", venue_id=venue, on_date=tournament_date,
+                       amount=12000, tournament="t")["id"]
+    run("venue", "mark_booking_confirmed", booking_id=tour_booking, evidence_id=reply(ground))
     run("safety", "search_medical_providers", city="Pune")
     for day in match_days:
         run("safety", "request_medical_quote", contact_id=medic, on_date=day)
-        run("safety", "record_medical_quote", provider="Demo First Aid Unit", on_date=day,
+        run("safety", "record_medical_quote", contact_id=medic, on_date=day,
             amount=3000, evidence_id=reply(medic), details="first aid team", tournament="t")
-        booking_med = run("safety", "record_medical_booking", provider="Demo First Aid Unit",
+        booking_med = run("safety", "record_medical_booking", contact_id=medic,
                           on_date=day, coverage="first aid team", evidence_id=reply(medic),
                           reference=f"BK-{day}", tournament="t")["id"]
         run("safety", "record_medical_credentials", booking_id=booking_med, document="first aid certificates",
@@ -144,6 +156,8 @@ def test_every_tool_on_every_agent(tmp_path):
     run("safety", "verify_venue_documents", tournament="t", document_ids=docs, note="genuine")
     run("safety", "verify_safety_check", tournament="t", check="venue_documents", note="ok")
     run("safety", "record_weather_check", tournament="t", city="Pune")
+    run("safety", "record_weather_decision", tournament="t", on_date=match_days[0],
+        decision="proceed", note="forecast reviewed, no material alerts")
     run("safety", "verify_safety_check", tournament="t", check="weather", note="fresh forecast")
     run("safety", "create_emergency_response_plan", tournament="t", plan={
         "location": "Demo Ground River", "entrance": "Gate B", "coordinator": "Event Lead",
@@ -154,21 +168,22 @@ def test_every_tool_on_every_agent(tmp_path):
     run("safety", "record_emergency_contacts", tournament="t", contacts=[
         {"name": "Lead", "role": "event_lead", "phone_or_email": "lead@example.org",
          "contact_id": person},
-        {"name": "Medic", "role": "first_aid", "phone_or_email": "medic@example.org"}])
+        {"name": "Medic", "role": "first_aid", "phone_or_email": store.get(medic)["email"]}])
     run("safety", "verify_safety_check", tournament="t", check="emergency_contacts", note="ok")
-    # Staffing: every match needs `officials_needed` distinct assigned people.
-    officials = [person]
-    for i in range(2):
+    # Staffing: football needs 1 referee + 2 assistant referees per match.
+    officials = [(person, "referee")]
+    for i, role in enumerate(("assistant_referee", "assistant_referee")):
         cid = run("workforce", "upsert_contact", name=f"Official {i}", category="umpire",
                   email=f"official{i}@example.org", role="representative")
-        run("workforce", "send_email", contact_id=cid["id"], subject="Availability?", body="Free on match days?")
-        officials.append(cid["id"])
-    for d in sorted({m["date"] for m in matches}):
-        for cid in officials:
-            run("workforce", "assign_shift", contact_id=cid, on_date=d, role="umpire",
+        run("workforce", "request_availability", contact_id=cid["id"],
+            on_date=match_days[0], role=role)
+        officials.append((cid["id"], role))
+    for d in match_days:
+        for cid, role in officials:
+            run("workforce", "assign_shift", contact_id=cid, on_date=d, role=role,
                 tournament="t", evidence_id=reply(cid))
     run("safety", "create_safety_checklist", tournament="t")
-    run("safety", "designate_event_lead", contact_id=person)
+    run("safety", "designate_event_lead", contact_id=person, tournament="t")
     incident = run("safety", "escalate_safety_incident", tournament="t", severity="minor",
                    location="Boundary", description="child slipped")
     run("safety", "notify_event_lead", incident_id=incident["id"])

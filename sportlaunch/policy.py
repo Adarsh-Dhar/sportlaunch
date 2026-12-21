@@ -57,32 +57,63 @@ def execute(name, args):
     return result
 
 
+def _resolve_email(ref):
+    """A contact id or an email address -> lowercase email, or None."""
+    if not ref:
+        return None
+    ref = str(ref)
+    if "@" in ref:
+        return ref.lower()
+    c = RT.store.get(ref)
+    return ((c or {}).get("email") or "").lower() or None
+
+
+def _recipients(args):
+    """Every real destination address an R2 call will reach, sorted and deduplicated."""
+    out = []
+    ids = args.get("contact_ids")
+    if isinstance(ids, list):
+        for i in ids:
+            e = _resolve_email(i)
+            if e:
+                out.append(e)
+    for key in ("contact_id", "guardian_contact_id"):
+        e = _resolve_email(args.get(key))
+        if e:
+            out.append(e)
+    for key in ("venue_id", "sponsor_id"):
+        rec = RT.store.get(args.get(key) or "")
+        if rec:
+            e = _resolve_email(rec.get("contact"))
+            if e:
+                out.append(e)
+    for key in ("email", "to"):
+        e = _resolve_email(args.get(key))
+        if e:
+            out.append(e)
+    return sorted(set(out))
+
+
 def campaign(args, name):
     """The OutreachCampaign an outbound (R2) call belongs to.
 
-    Approval is scoped to the exact recipient(s), the message template and the
-    content version, so one approval can never cover a different recipient or
-    materially different message.
+    Approval is scoped to the exact recipient address(es), the message template
+    and the content version, so one approval can never cover a different
+    recipient or materially different message.
     """
-    recipient = args.get("email") or args.get("to") or ""
-    ids = args.get("contact_ids")
-    if isinstance(ids, list):
-        # Bind the campaign to the actual destination addresses, not internal ids.
-        resolved = []
-        for i in ids:
-            c = RT.store.get(str(i))
-            resolved.append((c or {}).get("email") or str(i))
-        recipient = ",".join(sorted(resolved))
-    elif not recipient and args.get("contact_id"):
-        c = RT.store.get(args["contact_id"])
-        recipient = (c or {}).get("email") or str(args["contact_id"])
+    recipients = _recipients(args)
     template_id = args.get("subject") or name
     version = _digest(name, args)
+    body = args.get("body") or args.get("message") or args.get("proposal_text") or ""
     return {
-        "campaign_id": _digest("campaign", str(recipient), template_id, version),
-        "approved_recipients": [str(recipient)] if recipient else [],
+        "campaign_id": _digest("campaign", name, recipients, template_id, version),
+        "recipients": recipients,
+        "approved_recipients": list(recipients),
         "approved_template_id": template_id,
         "template_version": version,
+        "tool": name,
+        "subject": args.get("subject", ""),
+        "body_digest": _digest(body) if body else "",
         "max_messages": RT.max_campaign_messages,
         "expires_at": (datetime.now(timezone.utc) + timedelta(days=RT.campaign_days)).isoformat(timespec="seconds"),
         "approved_by": None,
