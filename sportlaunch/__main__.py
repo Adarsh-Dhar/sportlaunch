@@ -1,5 +1,5 @@
 """Command line: the human side of the system."""
-import argparse, asyncio, json, os
+import argparse, asyncio, json, os, sys
 
 from .adapters import Live, Simulator
 from .engine import Engine
@@ -128,8 +128,30 @@ async def _chat(engine, store, budget, parallel):
         print(f"director> {reply or '(no reply)'}")
 
 
+# Commands that only read state; everything else mutates or has side effects.
+_READ_ONLY = {"status", "approvals", "log", "mail-accounts", "mail-outbox",
+              "user-list", "gmail-status"}
+
+
+def _check_operator_token(args):
+    """CLI auth for shared hosts. Set SPORTLAUNCH_OPERATOR_TOKEN and every
+    command then requires --token (or the env var itself). Unset = trusted-host
+    mode: state-changing commands print a one-line warning."""
+    token = os.environ.get("SPORTLAUNCH_OPERATOR_TOKEN", "")
+    if token:
+        if getattr(args, "token", None) != token:
+            print("error: SPORTLAUNCH_OPERATOR_TOKEN is set — pass --token "
+                  "with the operator token", file=sys.stderr)
+            raise SystemExit(2)
+    elif args.cmd not in _READ_ONLY:
+        print("warning: SPORTLAUNCH_OPERATOR_TOKEN is not set — CLI commands "
+              "run unauthenticated (trusted hosts only)", file=sys.stderr)
+
+
 def main():
     p = argparse.ArgumentParser(prog="sportlaunch")
+    p.add_argument("--token", help="operator token (required when "
+                                 "SPORTLAUNCH_OPERATOR_TOKEN is set)")
     p.add_argument("--db", help="SQLite file path (test/dev adapter). "
                                 "Normal operation uses DATABASE_URL (PostgreSQL).")
     p.add_argument("--programme", help="programme id to act on (default: the only programme, if just one)")
@@ -204,6 +226,7 @@ def main():
     ch.add_argument("--parallel", type=int, default=3,
                     help="max concurrent agent tasks when /run executes (free tier: keep <=3)")
     args = p.parse_args()
+    _check_operator_token(args)
 
     if args.cmd == "migrate":
         if args.migrate_db:
@@ -380,4 +403,5 @@ def main():
             print(f"APPROVE? {x['id']}  R{x['tier']} {x['tool']} {json.dumps(x['args'])[:300]}")
 
 
-main()
+if __name__ == "__main__":
+    main()

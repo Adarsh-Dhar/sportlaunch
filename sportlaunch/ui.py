@@ -3,7 +3,7 @@
 Run:  DATABASE_URL=postgresql+psycopg://... python -m sportlaunch.ui --port 8000
 Then open http://127.0.0.1:8000
 """
-import argparse, asyncio, json, os, threading
+import argparse, asyncio, json, os, threading, time
 from contextlib import contextmanager
 
 from fastapi import FastAPI, HTTPException, Request
@@ -164,11 +164,55 @@ class Login(BaseModel):
     password: str
 
 
+# -- login throttling ---------------------------------------------------------
+# Per (ip, email) failure counter: 5 failures in 5 min -> exponential lockout
+# (30s, 60s, ... capped at 5 min). In-memory: correct for the single-process
+# deployment; put a real WAF/rate limiter in front for multi-worker setups.
+_LOGIN_WINDOW = 300
+_LOGIN_MAX_FAILS = 5
+_login_attempts = {}
+
+
+def _login_key(request, email):
+    ip = request.client.host if request.client else "?"
+    return f"{ip}|{(email or '').strip().lower()}"
+
+
+def _login_lockout(key):
+    rec = _login_attempts.get(key)
+    if not rec:
+        return 0
+    now = time.monotonic()
+    if now - rec["start"] > _LOGIN_WINDOW:
+        _login_attempts.pop(key, None)
+        return 0
+    remaining = rec["locked_until"] - now
+    return max(0, int(remaining) + 1) if remaining > 0 else 0
+
+
+def _login_failed(key):
+    now = time.monotonic()
+    rec = _login_attempts.setdefault(
+        key, {"count": 0, "start": now, "locked_until": 0.0})
+    if now - rec["start"] > _LOGIN_WINDOW:
+        rec.update(count=0, start=now, locked_until=0.0)
+    rec["count"] += 1
+    if rec["count"] >= _LOGIN_MAX_FAILS:
+        over = rec["count"] - _LOGIN_MAX_FAILS
+        rec["locked_until"] = now + min(300, 30 * 2 ** over)
+
+
 @app.post("/api/login")
 def login(request: Request, body: Login):
+    key = _login_key(request, body.email)
+    wait = _login_lockout(key)
+    if wait:
+        raise HTTPException(429, f"too many failed attempts — retry in {wait}s")
     user = authn.verify_login(store(), body.email, body.password)
     if user is None:
+        _login_failed(key)
         raise HTTPException(401, "invalid email or password")
+    _login_attempts.pop(key, None)
     request.session["uid"] = user["id"]
     return {"ok": True, "user": user}
 

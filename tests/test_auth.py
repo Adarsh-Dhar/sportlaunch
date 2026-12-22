@@ -167,3 +167,37 @@ def test_logout_clears_session(client):
     assert c.get("/api/me").status_code == 200
     assert c.post("/api/logout").status_code == 200
     assert c.get("/api/me").status_code == 401
+
+
+def test_login_rate_limiting(client):
+    c, store = client
+    t = _tenant(store, "Club")
+    _member(store, t["id"], "a@club.com")
+    for _ in range(5):
+        assert _login(c, "a@club.com", "bad-password").status_code == 401
+    # 6th attempt (even with the right password) is locked out
+    assert _login(c, "a@club.com", "bad-password").status_code == 429
+    assert _login(c, "a@club.com").status_code == 429
+    # a different account on the same client is unaffected
+    _member(store, t["id"], "b@club.com")
+    assert _login(c, "b@club.com").status_code == 200
+
+
+def test_cli_operator_token(monkeypatch, capsys):
+    import argparse
+    from sportlaunch import __main__ as cli
+    args = argparse.Namespace(cmd="mail-disconnect", token=None)
+    monkeypatch.delenv("SPORTLAUNCH_OPERATOR_TOKEN", raising=False)
+    cli._check_operator_token(args)                      # trusted-host warning only
+    assert "SPORTLAUNCH_OPERATOR_TOKEN" in capsys.readouterr().err
+    monkeypatch.setenv("SPORTLAUNCH_OPERATOR_TOKEN", "sekret")
+    with pytest.raises(SystemExit):
+        cli._check_operator_token(args)                  # missing token rejected
+    args.token = "wrong"
+    with pytest.raises(SystemExit):
+        cli._check_operator_token(args)
+    args.token = "sekret"
+    cli._check_operator_token(args)                      # correct token passes
+    args.cmd, args.token = "mail-accounts", None
+    with pytest.raises(SystemExit):                      # enforced for reads too
+        cli._check_operator_token(args)

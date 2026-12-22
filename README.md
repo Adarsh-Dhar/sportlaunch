@@ -145,8 +145,14 @@ are platform operators and see everything. Enforcement is server-side on every
   route, edit or disconnect mailboxes attached to programmes they own;
   global (unscoped) mailboxes are admin-managed. Members must select a
   programme for mail views and mutations.
-- CLI commands (`mail-*`, `worker`, etc.) run as the local operator and are
-  not subject to UI auth — protect the host accordingly.
+- CLI commands (`mail-*`, `worker`, etc.) run as the local operator. On a
+  shared host set `SPORTLAUNCH_OPERATOR_TOKEN` — every CLI command then
+  requires `--token` (or the env var itself); state-changing commands warn
+  when it is unset.
+- `/api/login` is throttled per client-IP+email: 5 failures in 5 minutes
+  triggers an exponential lockout (30s → 5min cap). In-memory, so it covers
+  the single-process deployment; front multi-worker/public deployments with
+  a real rate limiter (nginx `limit_req`, fail2ban, Cloudflare, ...).
 
 ### Outreach campaigns
 
