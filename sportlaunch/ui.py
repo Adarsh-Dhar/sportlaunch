@@ -20,8 +20,12 @@ from .runtime import PROGRAMME, RT
 from .store import Store
 
 app = FastAPI(title="SportLaunch")
+# Set SPORTLAUNCH_HTTPS=1 when TLS is terminated at your proxy so session
+# cookies are only sent over HTTPS.
 app.add_middleware(SessionMiddleware, secret_key=authn.session_secret(),
-                   same_site="lax")
+                   same_site="lax",
+                   https_only=os.environ.get("SPORTLAUNCH_HTTPS", "").lower()
+                   in ("1", "true", "yes"))
 locks = {}
 locks_guard = threading.Lock()
 running = set()
@@ -165,12 +169,13 @@ class Login(BaseModel):
 
 
 # -- login throttling ---------------------------------------------------------
-# Per (ip, email) failure counter: 5 failures in 5 min -> exponential lockout
-# (30s, 60s, ... capped at 5 min). In-memory: correct for the single-process
-# deployment; put a real WAF/rate limiter in front for multi-worker setups.
+# Per (ip, email) failure counter backed by the database (kind
+# "login_throttle", a GLOBAL_KIND) so it is shared across workers and
+# survives restarts: 5 failures in 5 min -> exponential lockout
+# (30s, 60s, ... capped at 5 min). For public multi-worker deployments
+# still front this with an edge rate limiter.
 _LOGIN_WINDOW = 300
 _LOGIN_MAX_FAILS = 5
-_login_attempts = {}
 
 
 def _login_key(request, email):
@@ -178,28 +183,46 @@ def _login_key(request, email):
     return f"{ip}|{(email or '').strip().lower()}"
 
 
+def _throttle_get(key):
+    for r in store().find("login_throttle", key=key):
+        return r
+    return None
+
+
 def _login_lockout(key):
-    rec = _login_attempts.get(key)
+    rec = _throttle_get(key)
     if not rec:
         return 0
-    now = time.monotonic()
-    if now - rec["start"] > _LOGIN_WINDOW:
-        _login_attempts.pop(key, None)
+    now = time.time()
+    if now - (rec.get("window_start") or 0) > _LOGIN_WINDOW:
         return 0
-    remaining = rec["locked_until"] - now
-    return max(0, int(remaining) + 1) if remaining > 0 else 0
+    locked = rec.get("locked_until") or 0
+    return int(locked - now) + 1 if locked > now else 0
 
 
 def _login_failed(key):
-    now = time.monotonic()
-    rec = _login_attempts.setdefault(
-        key, {"count": 0, "start": now, "locked_until": 0.0})
-    if now - rec["start"] > _LOGIN_WINDOW:
-        rec.update(count=0, start=now, locked_until=0.0)
-    rec["count"] += 1
-    if rec["count"] >= _LOGIN_MAX_FAILS:
-        over = rec["count"] - _LOGIN_MAX_FAILS
-        rec["locked_until"] = now + min(300, 30 * 2 ** over)
+    now = time.time()
+    rec = _throttle_get(key)
+    if rec is None or now - (rec.get("window_start") or 0) > _LOGIN_WINDOW:
+        if rec is None:
+            store().add("login_throttle", key=key, count=1,
+                        window_start=now, locked_until=0)
+        else:
+            store().update(rec["id"], count=1, window_start=now,
+                           locked_until=0)
+        return
+    count = (rec.get("count") or 0) + 1
+    locked = rec.get("locked_until") or 0
+    if count >= _LOGIN_MAX_FAILS and locked <= now:
+        over = count - _LOGIN_MAX_FAILS
+        locked = now + min(300, 30 * 2 ** over)
+    store().update(rec["id"], count=count, locked_until=locked)
+
+
+def _login_clear(key):
+    rec = _throttle_get(key)
+    if rec is not None:
+        store().delete(rec["id"])
 
 
 @app.post("/api/login")
@@ -212,9 +235,65 @@ def login(request: Request, body: Login):
     if user is None:
         _login_failed(key)
         raise HTTPException(401, "invalid email or password")
-    _login_attempts.pop(key, None)
+    _login_clear(key)
+    if authn.is_admin(user):
+        # Platform admins must complete TOTP — enrol on first login.
+        request.session["mfa_uid"] = user["id"]
+        enrolled = bool(authn.get_mfa_secret(store(), user["id"]))
+        return {"ok": True, "mfa_required": True, "mfa_enroll": not enrolled,
+                "user": user}
     request.session["uid"] = user["id"]
     return {"ok": True, "user": user}
+
+
+def _mfa_user(request):
+    """The user who passed the password step but not yet TOTP."""
+    uid = request.session.get("mfa_uid")
+    user = authn.get_user(store(), uid) if uid else None
+    if user is None:
+        raise HTTPException(401, "mfa session expired — sign in again")
+    return user
+
+
+class MfaCode(BaseModel):
+    code: str
+
+
+@app.get("/api/mfa/enroll")
+def mfa_enroll(request: Request):
+    """Return (and persist) the TOTP seed for the pending admin login."""
+    user = _mfa_user(request)
+    secret = authn.get_mfa_secret(store(), user["id"])
+    if not secret:
+        secret = authn.generate_totp_secret()
+        authn.set_mfa_secret(store(), user["id"], secret)
+    return {"otpauth_uri": authn.totp_uri(user["email"], secret),
+            "secret": secret}
+
+
+@app.post("/api/mfa/verify")
+def mfa_verify(request: Request, body: MfaCode):
+    user = _mfa_user(request)
+    secret = authn.get_mfa_secret(store(), user["id"])
+    if not secret:
+        raise HTTPException(400, "no MFA enrolment — call /api/mfa/enroll first")
+    key = f"mfa|{user['id']}"
+    wait = _login_lockout(key)
+    if wait:
+        raise HTTPException(429, f"too many failed attempts — retry in {wait}s")
+    if not authn.verify_totp(secret, body.code):
+        _login_failed(key)
+        raise HTTPException(401, "invalid code")
+    _login_clear(key)
+    request.session["uid"] = user["id"]
+    request.session.pop("mfa_uid", None)
+    return {"ok": True, "user": user}
+
+
+@app.get("/api/mfa/status")
+def mfa_status(request: Request):
+    user = current_user(request)
+    return {"enrolled": bool(authn.get_mfa_secret(store(), user["id"]))}
 
 
 @app.post("/api/logout")
@@ -567,7 +646,13 @@ h2{border-bottom:1px solid #ccc}
 <input id=lemail type=email placeholder="email" autocomplete=username>
 <input id=lpass type=password placeholder="password" autocomplete=current-password>
 <button onclick="doLogin()">Sign in</button>
-<div id=loginerr style="color:#a00"></div></section>
+<div id=loginerr style="color:#a00"></div>
+<div id=mfafield style="display:none;margin-top:12px">
+<h2>Two-factor</h2>
+<div id=mfainfo style="font-size:12px;word-break:break-all"></div>
+<input id=mfacode placeholder="6-digit code" inputmode="numeric" autocomplete="one-time-code">
+<button onclick="doMfa()">Verify</button>
+<div id=mfaerr style="color:#a00"></div></div></section>
 <div id=app style="display:none">
 <div>Programme: <select id=prog></select>
 <button onclick="startRun('resume')">Resume</button>
@@ -635,10 +720,26 @@ async function setRoute(){
  await post('/api/mail/route',{programme:prog.value,agent:routeagent.value,account_id:routeacct.value});
 }
 async function doLogin(){
+ loginerr.textContent='';
  const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify({email:lemail.value,password:lpass.value})});
+ if(!r.ok){loginerr.textContent=(await r.json()).detail||'login failed';return}
+ const d=await r.json();
+ if(d.mfa_required){
+  mfafield.style.display='';
+  if(d.mfa_enroll){
+   const e=await (await fetch('/api/mfa/enroll')).json();
+   mfainfo.innerHTML='First-time setup — add this to your authenticator app:<br><code>'+esc(e.otpauth_uri)+'</code><br>secret: <code>'+esc(e.secret)+'</code>';
+  }else mfainfo.textContent='Enter the 6-digit code from your authenticator app.';
+  return;
+ }
+ login.style.display='none';app.style.display='';init();
+}
+async function doMfa(){
+ const r=await fetch('/api/mfa/verify',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({code:mfacode.value})});
  if(r.ok){login.style.display='none';app.style.display='';init();}
- else loginerr.textContent=(await r.json()).detail||'login failed';
+ else mfaerr.textContent=(await r.json()).detail||'verification failed';
 }
 async function doLogout(){await post('/api/logout',{});location.reload()}
 async function init(){

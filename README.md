@@ -149,10 +149,17 @@ are platform operators and see everything. Enforcement is server-side on every
   shared host set `SPORTLAUNCH_OPERATOR_TOKEN` — every CLI command then
   requires `--token` (or the env var itself); state-changing commands warn
   when it is unset.
-- `/api/login` is throttled per client-IP+email: 5 failures in 5 minutes
-  triggers an exponential lockout (30s → 5min cap). In-memory, so it covers
-  the single-process deployment; front multi-worker/public deployments with
-  a real rate limiter (nginx `limit_req`, fail2ban, Cloudflare, ...).
+- `/api/login` is throttled per client-IP+email (state stored in the
+  `login_throttle` table, so it is shared across workers and survives
+  restarts): 5 failures in 5 minutes triggers an exponential lockout
+  (30s → 5min cap). MFA verify attempts are throttled the same way.
+- **Admin MFA (TOTP):** platform admins must complete a 6-digit
+  authenticator code after their password — enrolment happens inline on
+  first login (otpauth URI shown once). Members are not required to enrol.
+  Lost device? `python -m sportlaunch user-mfa-reset <email>` clears the
+  seed (operator-token protected like every CLI command).
+- **Secure cookies:** set `SPORTLAUNCH_HTTPS=1` when TLS is terminated at
+  your proxy and session cookies get the `Secure` flag.
 
 ### Outreach campaigns
 

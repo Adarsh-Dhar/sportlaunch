@@ -211,6 +211,8 @@ def main():
     ua.add_argument("--tenant", default="", help="tenant id (required for members)")
     ua.add_argument("--admin", action="store_true", help="platform admin (no tenant)")
     sub.add_parser("user-list", help="list users")
+    umr = sub.add_parser("user-mfa-reset", help="clear a user's TOTP secret (lockout recovery)")
+    umr.add_argument("email")
     m = sub.add_parser("migrate", help="apply Alembic migrations to DATABASE_URL")
     m.add_argument("--db", dest="migrate_db", help="SQLite file to migrate instead of DATABASE_URL")
     i = sub.add_parser("import-sqlite", help="import legacy *.db files into the database")
@@ -255,7 +257,7 @@ def main():
         return
 
     # -- tenancy / auth commands (need a Store but no engine) -----------------
-    if args.cmd in ("tenant-add", "user-add", "user-list"):
+    if args.cmd in ("tenant-add", "user-add", "user-list", "user-mfa-reset"):
         from . import auth as _auth
         store = Store(args.db)
         if args.cmd == "tenant-add":
@@ -271,6 +273,13 @@ def main():
             except ValueError as exc:
                 print(f"error: {exc}")
                 raise SystemExit(1)
+        elif args.cmd == "user-mfa-reset":
+            user = _auth.get_user_by_email(store, args.email)
+            if user is None:
+                print(f"error: no user {args.email}", file=sys.stderr)
+                raise SystemExit(1)
+            _auth.clear_mfa_secret(store, user["id"])
+            print(json.dumps({"mfa_reset": user["email"]}, indent=2))
         else:
             print(json.dumps(_auth.list_users(store), indent=2, default=str))
         return

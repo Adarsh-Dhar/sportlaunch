@@ -10,9 +10,13 @@ since those all hang off programme_id.
 
 CLI commands are unaffected: they run as the local operator.
 """
+import base64
 import hashlib
+import hmac
 import os
 import secrets
+import struct
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -169,6 +173,64 @@ def list_users(store):
                 s.scalars(select(User).order_by(User.created)).all()]
     finally:
         s.close()
+
+
+# -- TOTP MFA (RFC 6238, stdlib only) ------------------------------------------
+
+def generate_totp_secret() -> str:
+    """New base32 TOTP seed (20 bytes -> 32 chars)."""
+    return base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+
+
+def _totp_at(secret_b32: str, counter: int, digits: int = 6) -> str:
+    key = base64.b32decode(secret_b32 + "=" * (-len(secret_b32) % 8))
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return str(code % (10 ** digits)).zfill(digits)
+
+
+def verify_totp(secret_b32: str, code: str, window: int = 1,
+                at: float | None = None) -> bool:
+    """Constant-time-ish check of a 6-digit TOTP within +/- `window` steps."""
+    code = (code or "").strip().replace(" ", "")
+    if not secret_b32 or not code.isdigit():
+        return False
+    counter = int((at if at is not None else time.time()) // 30)
+    for c in range(counter - window, counter + window + 1):
+        if secrets.compare_digest(_totp_at(secret_b32, c), code):
+            return True
+    return False
+
+
+def totp_uri(email: str, secret_b32: str) -> str:
+    label = f"SportLaunch:{email}"
+    return ("otpauth://totp/" + label.replace("@", "%40") +
+            f"?secret={secret_b32}&issuer=SportLaunch&digits=6&period=30")
+
+
+def get_mfa_secret(store, user_id) -> str | None:
+    s = _session(store)
+    try:
+        row = s.get(User, user_id)
+        return row.mfa_secret if row else None
+    finally:
+        s.close()
+
+
+def set_mfa_secret(store, user_id, secret) -> None:
+    s = _session(store)
+    try:
+        row = s.get(User, user_id)
+        if row is not None:
+            row.mfa_secret = secret
+            s.commit()
+    finally:
+        s.close()
+
+
+def clear_mfa_secret(store, user_id) -> None:
+    set_mfa_secret(store, user_id, None)
 
 
 # -- tenancy helpers ---------------------------------------------------------
