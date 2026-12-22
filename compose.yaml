@@ -17,5 +17,53 @@ services:
       timeout: 5s
       retries: 10
 
+  api:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # `environment` overrides env_file, so point at the compose Postgres.
+      DATABASE_URL: postgresql+psycopg://sportlaunch:${POSTGRES_PASSWORD}@postgres:5432/sportlaunch
+      SPORTLAUNCH_ALLOW_REMOTE: "1"
+      GMAIL_CLIENT_SECRET_FILE: /root/.config/sportlaunch/gmail_credentials.json
+    command: sh -c "python -m sportlaunch migrate && python -m sportlaunch.ui --host 0.0.0.0 --port 8000"
+    ports:
+      - "8000:8000"
+    volumes:
+      # Gmail OAuth token files + Fernet key material must survive restarts
+      # and be shared with the workers.
+      - ${SPORTLAUNCH_CONFIG_DIR:-${HOME}/.config/sportlaunch}:/root/.config/sportlaunch
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  mail-worker:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://sportlaunch:${POSTGRES_PASSWORD}@postgres:5432/sportlaunch
+      GMAIL_CLIENT_SECRET_FILE: /root/.config/sportlaunch/gmail_credentials.json
+    command: sh -c "python -m sportlaunch migrate && python -m sportlaunch.email_worker --interval 15"
+    volumes:
+      - ${SPORTLAUNCH_CONFIG_DIR:-${HOME}/.config/sportlaunch}:/root/.config/sportlaunch
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  agent-worker:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://sportlaunch:${POSTGRES_PASSWORD}@postgres:5432/sportlaunch
+      GMAIL_CLIENT_SECRET_FILE: /root/.config/sportlaunch/gmail_credentials.json
+    command: sh -c "python -m sportlaunch migrate && python -m sportlaunch worker"
+    volumes:
+      - ${SPORTLAUNCH_CONFIG_DIR:-${HOME}/.config/sportlaunch}:/root/.config/sportlaunch
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   sportlaunch_pgdata:

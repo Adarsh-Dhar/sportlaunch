@@ -97,9 +97,19 @@ provider directly:
   under **Mail**, including connect/disconnect and per-programme routes.
 - **Tenancy:** `programme_id` on `mail_accounts`, routes, campaigns, outbox and
   suppressions is the tenant boundary — each programme (club workspace) sees
-  and manages only its own mailboxes plus global ones, and mailbox resolution
-  prefers programme-owned accounts. The dashboard scopes every `/api/mail*`
-  read/write to the selected programme.
+  and manages its tenant's mailboxes plus global ones. A tenant's programmes
+  **inherit each other's mailboxes**: an account or route attached to one
+  programme of a club resolves for all of that club's programmes, while other
+  tenants see none of it. The dashboard scopes every `/api/mail*` read/write
+  to the selected programme.
+- **Send caps:** each mailbox has `daily_limit`; additionally a per-tenant
+  daily ceiling (`SPORTLAUNCH_PROGRAMME_DAILY_LIMIT`, default 500, 0 disables)
+  counts all of a club's programmes' sent mail so one tenant cannot exhaust
+  shared provider quota.
+- **Quarantine release:** unmatched inbound mail lands in `email_inbox_messages`
+  as `quarantined`; `POST /api/mail/reprocess` (or the *Reprocess* button in
+  the Mail dashboard) re-runs correlation on the stored parse — use it after
+  fixing headers or once the matching outbound interaction appears.
 - **Hosted connect:** the dashboard's *Connect Gmail mailbox* button uses the
   web OAuth flow (`/api/mail/oauth/start` + `/callback`, single-use state).
   It accepts a `web`-type client secret for any deployment, or the Desktop
@@ -119,6 +129,16 @@ provider directly:
 - `python -m sportlaunch mail-worker --interval 15` runs the dedicated
   delivery+inbox loop as a separate supervised process; `python -m
   sportlaunch.email_worker` does the same. `worker` still runs the engine loop.
+- Gmail push: `mail-watch`/the worker registers `users.watch` when
+  `GMAIL_PUBSUB_TOPIC` is set. For near-instant inbound, create a Pub/Sub
+  **push** subscription to `https://<ui-host>/api/mail/push?token=...` with
+  `GMAIL_PUBSUB_PUSH_TOKEN` — the endpoint syncs only the notified mailbox
+  (polling remains the fallback either way).
+- `compose.yaml` now runs the whole stack supervised: `api` (UI + migrations),
+  `mail-worker` (outbox/inbound) and `agent-worker` (engine loop), all with
+  `restart: unless-stopped`, sharing the Postgres service and the host's
+  `~/.config/sportlaunch` credential directory. `docker compose up -d --build`
+  starts everything; the Dockerfile ships the app image.
 
 Scopes are limited to `gmail.send` + `gmail.readonly`; production use needs
 Google OAuth verification for those scopes.

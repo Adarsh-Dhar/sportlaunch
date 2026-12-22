@@ -638,3 +638,102 @@ def test_web_flow_client_type_validation(tmp_path, monkeypatch):
         "redirect_uris": ["https://club.example.com/api/mail/oauth/callback"]}}))
     monkeypatch.setattr(gmail, "WEB_CLIENT_SECRET_PATH", str(web))
     assert gmail._web_flow("https://club.example.com/api/mail/oauth/callback")
+
+
+# --- tenant inheritance, daily cap, quarantine reprocess ----------------------
+
+def test_tenant_programmes_share_mailboxes(tmp_path):
+    from sportlaunch import auth
+    store, engine = fresh(tmp_path)
+    t = auth.create_tenant(store, "Club One")
+    p1 = store.add("programme", goal="g", budget=1, mode="demo",
+                   tenant_id=t["id"])
+    p2 = store.add("programme", goal="g", budget=1, mode="demo",
+                   tenant_id=t["id"])
+    acct = _account(store, "club@example.org", pid=p2["id"])
+    mail.set_route(store, "venue", acct, p2["id"])
+    # the sibling programme inherits the mailbox, route and sender resolution
+    assert acct in [a["id"] for a in
+                    mail.list_accounts(store, programme_id=p1["id"])]
+    assert any(r["mail_account_id"] == acct for r in
+               mail.list_routes(store, programme_id=p1["id"]))
+    assert mail.resolve_sender(store, agent="venue",
+                               programme_id=p1["id"])["id"] == acct
+    # an unrelated programme sees none of it
+    p3 = store.add("programme", goal="g", budget=1, mode="demo")
+    assert acct not in [a["id"] for a in
+                        mail.list_accounts(store, programme_id=p3["id"])]
+    assert not any(r["mail_account_id"] == acct for r in
+                   mail.list_routes(store, programme_id=p3["id"]))
+
+
+def test_programme_daily_send_cap(tmp_path, monkeypatch):
+    store, engine = fresh(tmp_path)
+    prog = _prog(store)
+    _account(store, "ops@example.org")
+    monkeypatch.setattr(mail, "PROGRAMME_DAILY_LIMIT", 1)
+    c1 = _contact(store, "one@example.org")
+    c2 = _contact(store, "two@example.org")
+    token = PROGRAMME.set(prog["id"])
+    try:
+        assert _send(store, c1["id"])["status"] == "succeeded"
+        res = _send(store, c2["id"])
+    finally:
+        PROGRAMME.reset(token)
+    assert res["status"] != "succeeded"
+    assert len(mail.list_outbox(store)) == 1   # second never queued
+
+
+def test_reprocess_releases_quarantined_inbox(tmp_path, monkeypatch):
+    store, engine = fresh(tmp_path)
+    prog = _prog(store)
+    acct = _gmail_account(store)
+    c = _contact(store, "venue@example.org")
+    task = store.add("task", agent="venue", objective="book", depends_on=[],
+                     status="waiting", notes=[], attempts=0, summary="")
+    store.add("interaction", direction="out", contact=c["id"], task=task["id"],
+              subject="Quote", body="...", gmail_thread_id="t1",
+              rfc_message_id="<orig@sportlaunch>", simulated=False,
+              programme_id=prog["id"])
+
+    # reply arrives with headers we cannot parse -> quarantined
+    reply = _msg("m1", "venue@example.org", in_reply_to="", refs="",
+                 thread="unrelated")
+    fake = _FakeGmail({"m1": reply})
+    monkeypatch.setattr(mail, "_gmail_service_for", lambda s, a: fake)
+    mail.sync_inbound(store)
+    inbox = mail.list_inbox(store)
+    assert inbox[0]["status"] == "quarantined"
+
+    # the stored parse is later corrected (e.g. header recovery) and the
+    # message is reprocessed -> correlates and emits the wake-up event
+    from sportlaunch.models import EmailInboxMessage
+    s = store._sessions()
+    try:
+        row = s.get(EmailInboxMessage, inbox[0]["id"])
+        row.in_reply_to = "<orig@sportlaunch>"
+        row.references = "<orig@sportlaunch>"
+        s.commit()
+    finally:
+        s.close()
+    out = mail.reprocess_inbox(store, inbox[0]["id"])
+    assert out["status"] == "processed"
+    assert out["correlation"] == "references"
+    assert store.find("event", handled=False)
+    # reprocessing is idempotent-ish: a second run re-emits correlation
+    # state but does not crash or duplicate the inbox row
+    again = mail.reprocess_inbox(store, inbox[0]["id"])
+    assert again["status"] == "processed"
+    assert len(mail.list_inbox(store)) == 1
+
+
+def test_push_sync_targets_notified_mailbox(tmp_path, monkeypatch):
+    store, engine = fresh(tmp_path)
+    acct = _gmail_account(store, "box@example.org")
+    _gmail_account(store, "other@example.org")
+    fake = _FakeGmail({})
+    monkeypatch.setattr(mail, "_gmail_service_for", lambda s, a: fake)
+    out = mail.push_sync(store, "BOX@example.org")   # case-insensitive match
+    assert out == {"synced": acct}
+    assert mail.push_sync(store, "nobody@example.org") == \
+        {"skipped": "unknown mailbox"}

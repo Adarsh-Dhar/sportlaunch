@@ -34,7 +34,7 @@ from sqlalchemy.exc import IntegrityError
 
 from .models import (AgentMailboxRoute, EmailCampaign, EmailEvent,
                      EmailInboxMessage, EmailOutbox, EmailRecipient,
-                     EmailSuppression, MailAccount, MailSyncState)
+                     EmailSuppression, MailAccount, MailSyncState, Programme)
 from .runtime import PROGRAMME, RT
 
 OUTBOX_STATUSES = ("queued", "sending", "sent", "delivery_failed", "unknown")
@@ -193,14 +193,42 @@ def get_account(store, account_id):
         s.close()
 
 
+def _visible_programme_ids(s, programme_id):
+    """Programme ids sharing the tenant of `programme_id` (itself included).
+    Mail tenancy is per-club: a tenant's programmes see each other's
+    mailboxes, routes and history. programme_id None -> {None}-ish empty."""
+    if not programme_id:
+        return set()
+    prog = s.get(Programme, programme_id)
+    tid = prog.tenant_id if prog is not None else None
+    ids = {programme_id}
+    if tid:
+        ids |= set(s.scalars(select(Programme.id).where(
+            Programme.tenant_id == tid)).all())
+    ids.discard(None)
+    return ids
+
+
+def tenant_programme_ids(store, programme_id):
+    """Public wrapper for UI/API scoping checks."""
+    s = _fresh_session(store)
+    try:
+        return _visible_programme_ids(s, programme_id)
+    finally:
+        s.close()
+
+
 def list_accounts(store, programme_id=None):
-    """Mailboxes visible to a programme: its own plus global (unscoped) ones.
-    programme_id=None lists everything (operator view)."""
+    """Mailboxes visible to a programme: its tenant's plus global (unscoped)
+    ones. programme_id=None lists everything (operator view)."""
     s = _fresh_session(store)
     try:
         rows = s.scalars(select(MailAccount).order_by(MailAccount.created)).all()
+        if programme_id is None:
+            return [_acct_dict(r) for r in rows]
+        vis = _visible_programme_ids(s, programme_id)
         return [_acct_dict(r) for r in rows
-                if programme_id is None or r.programme_id in (None, programme_id)]
+                if r.programme_id is None or r.programme_id in vis]
     finally:
         s.close()
 
@@ -266,15 +294,18 @@ def set_route(store, agent, mail_account_id, programme_id=None):
 
 
 def list_routes(store, programme_id=None):
-    """Routes visible to a programme: its own plus global (NULL) routes.
+    """Routes visible to a programme: its tenant's plus global (NULL) routes.
     programme_id=None lists everything."""
     s = _fresh_session(store)
     try:
         q = select(AgentMailboxRoute).order_by(AgentMailboxRoute.created)
         rows = s.scalars(q).all()
+        vis = (_visible_programme_ids(s, programme_id)
+               if programme_id is not None else None)
         out = []
         for r in rows:
-            if programme_id is not None and r.programme_id not in (None, programme_id):
+            if vis is not None and r.programme_id is not None \
+                    and r.programme_id not in vis:
                 continue
             acct = s.get(MailAccount, r.mail_account_id)
             out.append({"id": r.id, "agent": r.agent,
@@ -312,6 +343,11 @@ def _route_lookup(store, agent, programme_id):
         if programme_id:
             for a in accounts.values():
                 if a["programme_id"] == programme_id:
+                    return a
+            # tenant tier: mailboxes owned by sibling programmes of the same club
+            vis = _visible_programme_ids(s, programme_id)
+            for a in accounts.values():
+                if a["programme_id"] in vis:
                     return a
         return next(iter(accounts.values()))
     finally:
@@ -476,6 +512,24 @@ def _account_sent_today(s, account_id):
         EmailOutbox.sent_at >= start)) or 0
 
 
+def _programme_sent_today(s, programme_id):
+    """Daily sends attributed to this programme AND its tenant siblings —
+    the cap is per-club, so one tenant can't split quota across programmes."""
+    start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    pids = _visible_programme_ids(s, programme_id)
+    return s.scalar(select(sa.func.count()).select_from(EmailOutbox).where(
+        EmailOutbox.programme_id.in_(pids or {programme_id}),
+        EmailOutbox.status == "sent",
+        EmailOutbox.sent_at >= start)) or 0
+
+
+# Per-programme daily ceiling across ALL its mailboxes — a blast-radius cap so
+# one tenant cannot exhaust shared provider quota. Override with
+# SPORTLAUNCH_PROGRAMME_DAILY_LIMIT (0 disables).
+PROGRAMME_DAILY_LIMIT = int(os.environ.get("SPORTLAUNCH_PROGRAMME_DAILY_LIMIT",
+                                           "500"))
+
+
 def enqueue(store, *, contact, subject, body, campaign, task_id="", agent="",
             context=None):
     """Write the approved message to the transactional outbox.
@@ -500,6 +554,11 @@ def enqueue(store, *, contact, subject, body, campaign, task_id="", agent="",
                                                 campaign.get("max_messages") or 25)
             if outstanding >= (campaign.get("max_messages") or 25):
                 raise OutboundBlocked("Approved campaign message limit reached.")
+        if pid and PROGRAMME_DAILY_LIMIT:
+            if _programme_sent_today(s, pid) >= PROGRAMME_DAILY_LIMIT:
+                raise OutboundBlocked(
+                    f"Programme has reached its daily sending limit "
+                    f"({PROGRAMME_DAILY_LIMIT}).")
         if acct_id:
             acct = s.get(MailAccount, acct_id)
             if acct is not None:
@@ -1219,8 +1278,14 @@ def _ingest_message(store, account, service, mid):
                                "references", "sender", "recipients", "subject",
                                "body_text")})
     _update_inbox(store, inbox_id, classification=parsed["classification"])
+    _process_parsed(store, account, inbox_id, mid, parsed)
 
-    out, method = _correlate_inbound(store, parsed, account)
+
+def _process_parsed(store, account, inbox_id, mid, parsed):
+    """correlate -> emit event or quarantine -> suppress bounces -> mark row.
+    Shared by live ingestion and manual reprocessing of stored messages."""
+    acct_id = account.get("id") if account else None
+    out, method = _correlate_inbound(store, parsed, account or {})
     emit_event = out is not None and parsed["classification"] != "bounce"
     pid = None
     event_id = quarantine_id = None
@@ -1239,7 +1304,7 @@ def _ingest_message(store, account, service, mid):
     try:                               # never from the polling engine's scope
         with store.tx():
             s = store._session()
-            pid = (out or {}).get("programme_id") or account.get("programme_id")
+            pid = (out or {}).get("programme_id") or (account or {}).get("programme_id")
             if emit_event:
                 ev = store.add(
                     "event", source=parsed["sender"], text=parsed["body_text"],
@@ -1284,10 +1349,62 @@ def _ingest_message(store, account, service, mid):
             row.correlation = corr
             row.event_id = event_id
             row.quarantine_id = quarantine_id
+            row.programme_id = pid or row.programme_id
             row.processed_at = utcnow()
             s.flush()
     finally:
         PROGRAMME.reset(scope_token)
+
+
+def reprocess_inbox(store, inbox_id):
+    """Re-run correlation + event/quarantine emission for a stored inbox
+    message using its persisted parse (no Gmail refetch). Used to release
+    quarantined mail after e.g. the matching outbound interaction appears.
+    Returns the updated inbox row dict, or None if unknown."""
+    s = _fresh_session(store)
+    try:
+        row = s.get(EmailInboxMessage, inbox_id)
+        if row is None:
+            return None
+        snap = {c.name: getattr(row, c.name) for c in row.__table__.columns}
+    finally:
+        s.close()
+    account = get_account(store, snap["mail_account_id"]) \
+        if snap.get("mail_account_id") else None
+    parsed = {
+        "gmail_thread_id": snap.get("gmail_thread_id"),
+        "rfc_message_id": snap.get("rfc_message_id"),
+        "in_reply_to": snap.get("in_reply_to"),
+        "references": snap.get("references"),
+        "sender": snap.get("sender") or "",
+        "recipients": snap.get("recipients") or [],
+        "subject": snap.get("subject") or "",
+        "body_text": snap.get("body_text") or "",
+        "classification": snap.get("classification") or "human",
+    }
+    s = _fresh_session(store)
+    try:
+        row = s.get(EmailInboxMessage, inbox_id)
+        row.attempts = (row.attempts or 0) + 1
+        row.status = "processing"
+        row.last_error = None
+        s.commit()
+    finally:
+        s.close()
+    _process_parsed(store, account or {}, inbox_id,
+                    snap.get("provider_message_id"), parsed)
+    return get_inbox(store, inbox_id)
+
+
+def get_inbox(store, inbox_id):
+    s = _fresh_session(store)
+    try:
+        row = s.get(EmailInboxMessage, inbox_id)
+        if row is None:
+            return None
+        return {c.name: getattr(row, c.name) for c in row.__table__.columns}
+    finally:
+        s.close()
 
 
 _BOUNCE_RCPT_RES = [
@@ -1390,6 +1507,20 @@ def sync_inbound(store):
             _backoff_failure(store, account, exc)
 
 
+def push_sync(store, email):
+    """Handle a Gmail Pub/Sub push notification: sync just the notified
+    mailbox. Returns what happened; unknown mailboxes are skipped."""
+    email = (email or "").lower()
+    for acct in _sync_accounts(store):
+        if (acct.get("email") or "").lower() == email:
+            try:
+                _sync_account(store, acct)
+            except Exception as exc:
+                _backoff_failure(store, acct, exc)
+            return {"synced": acct.get("id")}
+    return {"skipped": "unknown mailbox"}
+
+
 # -- Gmail push (Pub/Sub watch) -------------------------------------------------
 
 def register_watch(store, account_id, topic_name=None):
@@ -1452,7 +1583,8 @@ def list_inbox(store, programme_id=None, limit=200):
         q = select(EmailInboxMessage).order_by(
             EmailInboxMessage.created.desc()).limit(limit)
         if programme_id is not None:
-            q = q.where(EmailInboxMessage.programme_id == programme_id)
+            vis = _visible_programme_ids(s, programme_id)
+            q = q.where(EmailInboxMessage.programme_id.in_(vis))
         return [_inbox_dict(r) for r in s.scalars(q).all()]
     finally:
         s.close()
@@ -1465,13 +1597,16 @@ def list_events(store, outbox_id=None, programme_id=None, limit=200):
         if outbox_id:
             q = q.where(EmailEvent.outbox_id == outbox_id)
         rows = s.scalars(q).all()
+        vis = (_visible_programme_ids(s, programme_id)
+               if programme_id is not None else None)
         return [{"id": r.id, "outbox_id": r.outbox_id,
                  "inbox_message_id": r.inbox_message_id,
                  "programme_id": r.programme_id, "kind": r.kind,
                  "detail": dict(r.detail or {}),
                  "created": r.created.isoformat() if r.created else None}
                 for r in rows
-                if programme_id is None or r.programme_id in (None, programme_id)]
+                if vis is None or r.programme_id is None
+                or r.programme_id in vis]
     finally:
         s.close()
 
@@ -1481,11 +1616,14 @@ def list_suppressions(store, programme_id=None):
     try:
         q = select(EmailSuppression).order_by(EmailSuppression.created.desc())
         rows = s.scalars(q).all()
+        vis = (_visible_programme_ids(s, programme_id)
+               if programme_id is not None else None)
         return [{"id": r.id, "programme_id": r.programme_id, "email": r.email,
                  "reason": r.reason, "source": r.source,
                  "created": r.created.isoformat() if r.created else None}
                 for r in rows
-                if programme_id is None or r.programme_id in (None, programme_id)]
+                if vis is None or r.programme_id is None
+                or r.programme_id in vis]
     finally:
         s.close()
 

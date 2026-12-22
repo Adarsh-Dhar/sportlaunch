@@ -3,7 +3,7 @@
 Run:  DATABASE_URL=postgresql+psycopg://... python -m sportlaunch.ui --port 8000
 Then open http://127.0.0.1:8000
 """
-import argparse, asyncio, json, os, threading, time
+import argparse, asyncio, base64, hmac, json, os, threading, time
 from contextlib import contextmanager
 
 from fastapi import FastAPI, HTTPException, Request
@@ -149,6 +149,10 @@ class MailAccountUpdate(BaseModel):
     display_name: str | None = None
     daily_limit: int | None = None
     recipient_allowlist: list[str] | None = None
+
+
+class MailReprocess(BaseModel):
+    inbox_id: str
 
 
 @app.get("/api/programmes")
@@ -581,6 +585,39 @@ def mail_account_update(request: Request, body: MailAccountUpdate):
     return acct
 
 
+@app.post("/api/mail/reprocess")
+def mail_reprocess(request: Request, body: MailReprocess):
+    """Re-run correlation on a stored inbox message — releases quarantined
+    mail once the matching outbound interaction exists."""
+    user = current_user(request)
+    row = mailinfra.get_inbox(store(), body.inbox_id)
+    if row is None or not authn.can_access_programme(
+            store(), user, row.get("programme_id")):
+        raise HTTPException(404, f"unknown inbox message {body.inbox_id!r}")
+    out = mailinfra.reprocess_inbox(store(), body.inbox_id)
+    if out is None:
+        raise HTTPException(404, f"unknown inbox message {body.inbox_id!r}")
+    return out
+
+
+@app.post("/api/mail/push")
+async def mail_push(request: Request, token: str = ""):
+    """Gmail Pub/Sub push receiver. Point a Pub/Sub *push* subscription at
+    ``https://<host>/api/mail/push?token=$GMAIL_PUBSUB_PUSH_TOKEN`` — the
+    endpoint is inert until that env var is set, and the token is required
+    on every call (Pub/Sub cannot carry a login session)."""
+    expected = os.environ.get("GMAIL_PUBSUB_PUSH_TOKEN", "")
+    if not expected or not hmac.compare_digest(token, expected):
+        raise HTTPException(403, "push receiver disabled or bad token")
+    try:
+        body = await request.json()
+        data = body.get("message", {}).get("data", "")
+        payload = json.loads(base64.urlsafe_b64decode(data + "=="))
+    except Exception:
+        raise HTTPException(400, "malformed push payload")
+    return mailinfra.push_sync(store(), payload.get("emailAddress") or "")
+
+
 @app.get("/api/mail/oauth/start")
 def mail_oauth_start(request: Request, programme: str = "", name: str = ""):
     """Begin the hosted Gmail OAuth flow; returns the Google consent URL."""
@@ -707,8 +744,8 @@ async function refresh(){
   (m.routes||[]).map(r=>`<tr><td>${esc(r.agent)}</td><td>${esc(r.programme_id||'global')}</td><td>${esc(r.email||r.mail_account_id)}</td></tr>`).join('')+'</table>'+
   '<h3>Outbox</h3><table><tr><th>to</th><th>subject</th><th>status</th><th>attempts</th><th>sender</th><th>error</th><th></th></tr>'+
   (m.outbox||[]).slice(0,50).map(o=>`<tr class=${o.status=='sent'?'done':o.status=='delivery_failed'?'failed':''}><td>${esc(o.recipient)}</td><td>${esc(o.subject)}</td><td>${esc(o.status)}</td><td>${o.attempts}</td><td>${esc((m.accounts.find(a=>a.id==o.mail_account_id)||{}).email||'')}</td><td><small>${esc(o.last_error||'')}</small></td><td>${['delivery_failed','unknown'].includes(o.status)?`<button onclick="post('/api/mail/retry',{id:'${o.id}'})">Retry</button>`:''}</td></tr>`).join('')+'</table>'+
-  '<h3>Inbox</h3><table><tr><th>from</th><th>subject</th><th>class</th><th>status</th><th>correlation</th></tr>'+
-  (m.inbox||[]).slice(0,30).map(i=>`<tr><td>${esc(i.sender)}</td><td>${esc(i.subject)}</td><td>${esc(i.classification)}</td><td>${esc(i.status)}</td><td>${esc(i.correlation||'')}</td></tr>`).join('')+'</table>'+
+  '<h3>Inbox</h3><table><tr><th>from</th><th>subject</th><th>class</th><th>status</th><th>correlation</th><th></th></tr>'+
+  (m.inbox||[]).slice(0,30).map(i=>`<tr><td>${esc(i.sender)}</td><td>${esc(i.subject)}</td><td>${esc(i.classification)}</td><td>${esc(i.status)}</td><td>${esc(i.correlation||'')}</td><td>${['quarantined','failed'].includes(i.status)?`<button onclick="post('/api/mail/reprocess',{inbox_id:'${i.id}'})">Reprocess</button>`:''}</td></tr>`).join('')+'</table>'+
   '<h3>Suppressions</h3><table><tr><th>email</th><th>reason</th></tr>'+
   (m.suppressions||[]).map(x=>`<tr><td>${esc(x.email)}</td><td>${esc(x.reason)}</td></tr>`).join('')+'</table>';
 }
