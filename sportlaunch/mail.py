@@ -597,9 +597,23 @@ def _gmail_send(account, row):
     msg.set_content(row["body"] or "")
     raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
     resp = service.users().messages().send(userId="me", body={"raw": raw}).execute()
+    # Gmail rewrites the Message-ID header on submission, so the id receivers
+    # quote back is NOT the one we generated. Fetch the assigned header so
+    # reply correlation can match it exactly.
+    header_id = None
+    try:
+        meta = service.users().messages().get(
+            userId="me", id=resp["id"], format="metadata",
+            metadataHeaders=["Message-ID"]).execute()
+        for h in (meta.get("payload") or {}).get("headers") or []:
+            if (h.get("name") or "").lower() == "message-id":
+                header_id = (h.get("value") or "").strip() or None
+    except Exception:
+        header_id = None
     return {"gmail_message_id": resp.get("id"),
             "gmail_thread_id": resp.get("threadId"),
             "rfc_message_id": row["rfc_message_id"],
+            "gmail_message_id_header": header_id,
             "sent_at": utcnow().isoformat(timespec="seconds")}
 
 
@@ -708,6 +722,7 @@ def _record_sent(store, row, ids):
             gmail_message_id=ids.get("gmail_message_id"),
             gmail_thread_id=ids.get("gmail_thread_id"),
             rfc_message_id=ids.get("rfc_message_id") or row.get("rfc_message_id"),
+            rfc_message_id_gmail=ids.get("gmail_message_id_header"),
             mail_account_id=row.get("mail_account_id"),
             sender_email=(acct or {}).get("email"),
             programme_id=row.get("programme_id"))
@@ -750,27 +765,82 @@ def _gmail_service_for(store, account):
     return gmail.build_service_for_account(account)
 
 
+def _gmail_msg_header(service, mid, name):
+    meta = service.users().messages().get(
+        userId="me", id=mid, format="metadata",
+        metadataHeaders=[name]).execute()
+    for h in (meta.get("payload") or {}).get("headers") or []:
+        if (h.get("name") or "").lower() == name.lower():
+            return (h.get("value") or "").strip()
+    return ""
+
+
+def _gmail_find_sent(service, row):
+    """Locate a possibly-accepted send in the mailbox. Returns
+    (gmail_message_id, assigned Message-ID header) or (None, None).
+
+    Gmail rewrites Message-ID on submission, so the generated
+    rfc_message_id is not searchable; fall back to the unique [SL:task]
+    subject tag + recipient verification. Ambiguous candidates stay
+    unknown rather than risking a duplicate send."""
+    mid = None
+    if row.get("rfc_message_id"):
+        try:
+            resp = service.users().messages().list(
+                userId="me", q=f"rfc822msgid:{row['rfc_message_id']}",
+                maxResults=5).execute()
+            msgs = resp.get("messages") or []
+            if msgs:
+                mid = msgs[0].get("id")
+        except Exception:
+            mid = None
+    if mid is None:
+        tag = row.get("task_id") or ""
+        tagged = f"{row.get('subject')} [SL:{tag}]"
+        try:
+            resp = service.users().messages().list(
+                userId="me", q=f'in:sent subject:"{tagged}"',
+                maxResults=10).execute()
+        except Exception:
+            return None, None
+        cands = []
+        for m in resp.get("messages") or []:
+            cid = m.get("id")
+            try:
+                to = _gmail_msg_header(service, cid, "To")
+                subj = _gmail_msg_header(service, cid, "Subject")
+            except Exception:
+                continue
+            if (row.get("recipient") or "").lower() in to.lower() \
+                    and tagged.lower() in subj.lower():
+                cands.append(cid)
+        if len(cands) != 1:
+            return None, None
+        mid = cands[0]
+    try:
+        header = _gmail_msg_header(service, mid, "Message-ID") or None
+    except Exception:
+        header = None
+    return mid, header
+
+
 def _reconcile(store, row):
     """Resolve an 'unknown' send against the provider before any retry."""
     acct = get_account(store, row.get("mail_account_id")) \
         if row.get("mail_account_id") else None
-    found = None
-    if acct and acct.get("provider") == "gmail" and row.get("rfc_message_id"):
+    found, assigned_header = None, None
+    if acct and acct.get("provider") == "gmail":
         try:
             service = _gmail_service_for(store, acct)
-            resp = service.users().messages().list(
-                userId="me", q=f"rfc822msgid:{row['rfc_message_id']}",
-                maxResults=1).execute()
-            msgs = resp.get("messages") or []
-            if msgs:
-                found = msgs[0].get("id")
+            found, assigned_header = _gmail_find_sent(service, row)
         except Exception:
-            found = None
+            found, assigned_header = None, None
     if found:
         # Provider confirms it accepted the message: record the send exactly
         # like a live success (status, ids, outbound interaction, audit event).
         _record_sent(store, row, {"gmail_message_id": found,
-                                  "rfc_message_id": row.get("rfc_message_id")})
+                                  "rfc_message_id": row.get("rfc_message_id"),
+                                  "gmail_message_id_header": assigned_header})
         s = _fresh_session(store)
         try:
             s.add(EmailEvent(id=_id("evt"), outbox_id=row["id"],
@@ -1039,7 +1109,9 @@ def _correlate_inbound(store, parsed, account):
             refs.update(x.strip().strip("<>") for x in h.split() if x.strip())
         if refs:
             matches = [i for i in outs
-                       if (i.get("rfc_message_id") or "").strip("<>") in refs]
+                       if ({(i.get("rfc_message_id") or "").strip("<>"),
+                            (i.get("rfc_message_id_gmail") or "").strip("<>")}
+                           - {""}) & refs]
             if matches:
                 return matches[-1], "references"
         tid = parsed.get("gmail_thread_id")

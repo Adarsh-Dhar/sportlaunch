@@ -160,7 +160,9 @@ class Engine:
             refs.update(x.strip().strip("<>") for x in h.split() if x.strip())
         if refs:
             matches = [i for i in self.store.find("interaction", direction="out")
-                       if (i.get("rfc_message_id") or "").strip("<>") in refs]
+                       if ({(i.get("rfc_message_id") or "").strip("<>"),
+                            (i.get("rfc_message_id_gmail") or "").strip("<>")}
+                           - {""}) & refs]
             if matches:
                 out = matches[-1]
         if out is None and e.get("thread_id"):
