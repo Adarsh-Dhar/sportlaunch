@@ -1,0 +1,154 @@
+"""Relational schema for SportLaunch.
+
+One PostgreSQL database holds every programme. Each domain area is a real
+table with a foreign key to ``programmes``; flexible agent-written payloads
+live in the ``data`` JSONB column. ``record_locator`` maps every record id to
+its table so the generic Store API can resolve ids without scanning tables.
+"""
+import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+JSONType = sa.JSON().with_variant(postgresql.JSONB(), "postgresql")
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+def _record_model(name, table, kind, extras=()):
+    """Build a record table: id/kind/programme_id/data/created + optional
+    real columns (used by programmes for goal/budget/mode/status)."""
+    attrs = {
+        "__tablename__": table,
+        "id": mapped_column(sa.String, primary_key=True),
+        "kind": mapped_column(sa.String, nullable=False),
+        "programme_id": mapped_column(sa.String, sa.ForeignKey("programmes.id"),
+                                      nullable=True, index=True),
+        "data": mapped_column(JSONType, nullable=False, default=dict),
+        "created": mapped_column(sa.String, nullable=False),
+        "__table_args__": (sa.Index(f"ix_{table}_kind_created", "kind", "created"),),
+    }
+    for col, typ in extras:
+        attrs[col] = mapped_column(typ, nullable=True)
+    return type(name, (Base,), attrs)
+
+
+# (class name, table, primary kind, extra real columns)
+_SPECS = [
+    ("Programme", "programmes", "programme",
+     [("goal", sa.Text), ("budget", sa.Float), ("mode", sa.String), ("status", sa.String)]),
+    ("Task", "tasks", "task", []),
+    ("Approval", "approvals", "approval", []),
+    ("Question", "questions", "question", []),
+    ("Organisation", "organisations", "organisation", []),
+    ("Contact", "contacts", "contact", []),
+    ("Tournament", "tournaments", "tournament", []),
+    ("Team", "teams", "team", []),
+    ("Match", "matches", "match", []),
+    ("Participant", "participants", "participant", []),
+    ("GuardianConsent", "guardian_consents", "guardian_consent", []),
+    ("Venue", "venues", "venue", []),
+    ("Booking", "bookings", "booking", []),
+    ("Staff", "staff", "staff", []),
+    ("StaffCredential", "staff_credentials", "staff_credential", []),
+    ("ShiftAssignment", "shift_assignments", "assignment", []),
+    ("SponsorProspect", "sponsor_prospects", "sponsor", []),
+    ("OutreachCampaign", "outreach_campaigns", "outreach_campaign", []),
+    ("Interaction", "interactions", "interaction", []),
+    ("MedicalBooking", "medical_bookings", "medical_booking", []),
+    ("MedicalCredential", "medical_credentials", "medical_credential", []),
+    ("SafetyAssessment", "safety_assessments", "risk_assessment", []),
+    ("SafetyCheck", "safety_checks", "signoff", []),
+    ("WeatherCheck", "weather_checks", "weather_check", []),
+    ("EmergencyContact", "emergency_contacts", "emergency_contacts", []),
+    ("Incident", "incidents", "incident", []),
+    ("RunSheet", "run_sheets", "run_sheet", []),
+    ("BudgetLine", "budget_lines", "budget", []),
+    ("FinancialObligation", "financial_obligations", "obligation", []),
+    ("Commitment", "commitments", "commitment", []),
+    ("PurchaseOrder", "purchase_orders", "order", []),
+    ("Invoice", "invoices", "invoice", []),
+    ("ImpactReport", "impact_reports", "report", []),
+    ("AuditEvent", "audit_events", "audit", []),
+    ("Event", "events", "event", []),
+    ("Notification", "notifications", "notification", []),
+    ("SystemRecord", "records", "record", []),
+]
+
+MODELS = {}
+for _name, _table, _kind, _extras in _SPECS:
+    MODELS[_table] = _record_model(_name, _table, _kind, _extras)
+    globals()[_name] = MODELS[_table]
+
+
+class IdempotencyKey(Base):
+    """Database-level dedupe for add_unique / action idempotency, scoped per programme."""
+    __tablename__ = "idempotency_keys"
+    programme_id = mapped_column(sa.String, nullable=False, default="")
+    scope = mapped_column(sa.String, nullable=False)
+    key = mapped_column(sa.String, nullable=False)
+    record_id = mapped_column(sa.String, nullable=False)
+    created = mapped_column(sa.String, nullable=False)
+    __table_args__ = (
+        sa.PrimaryKeyConstraint("programme_id", "scope", "key"),
+        sa.Index("ix_idem_record", "record_id"),
+    )
+
+
+class RecordLocator(Base):
+    """id -> table lookup so Store.get/update work across all record tables."""
+    __tablename__ = "record_locator"
+    id = mapped_column(sa.String, primary_key=True)
+    table_name = mapped_column(sa.String, nullable=False)
+    programme_id = mapped_column(sa.String, nullable=True, index=True)
+
+
+# record kind -> table name. Anything not listed lands in the generic
+# ``records`` table (gmail markers, drafts, notes, alerts, ...).
+KIND_TABLE = {
+    "programme": "programmes",
+    "task": "tasks",
+    "approval": "approvals",
+    "question": "questions",
+    "organisation": "organisations",
+    "contact": "contacts",
+    "tournament": "tournaments",
+    "team": "teams",
+    "match": "matches",
+    "participant": "participants",
+    "guardian_consent": "guardian_consents",
+    "venue": "venues",
+    "booking": "bookings",
+    "staff": "staff",
+    "staff_credential": "staff_credentials",
+    "assignment": "shift_assignments",
+    "sponsor": "sponsor_prospects",
+    "outreach_campaign": "outreach_campaigns",
+    "interaction": "interactions",
+    "medical_booking": "medical_bookings",
+    "medical_credential": "medical_credentials",
+    "risk_assessment": "safety_assessments",
+    "signoff": "safety_checks",
+    "safety": "safety_checks",
+    "weather_check": "weather_checks",
+    "emergency_contacts": "emergency_contacts",
+    "incident": "incidents",
+    "run_sheet": "run_sheets",
+    "budget": "budget_lines",
+    "obligation": "financial_obligations",
+    "commitment": "commitments",
+    "order": "purchase_orders",
+    "po": "purchase_orders",
+    "invoice": "invoices",
+    "report": "impact_reports",
+    "audit": "audit_events",
+    "event": "events",
+    "notification": "notifications",
+}
+
+# Kinds that are global system state, never programme-scoped.
+GLOBAL_KINDS = {"gmail-sync", "gmail_msg"}
+
+# Real columns mirrored from data for the programmes table.
+PROGRAMME_COLUMNS = ("goal", "budget", "mode", "status")

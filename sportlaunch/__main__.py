@@ -4,17 +4,144 @@ import argparse, asyncio, json, os
 from .adapters import Live, Simulator
 from .engine import Engine
 from .policy import decide
+from .runtime import PROGRAMME
 from .store import Store
+
+
+def _programmes(store):
+    return store.find("programme")
+
+
+def _pick_programme(store, pid):
+    """Resolve which programme CLI commands act on. Returns the id or None
+    (unscoped / global)."""
+    if pid:
+        if not store.get(pid):
+            raise SystemExit(f"unknown programme {pid!r}")
+        return pid
+    progs = _programmes(store)
+    if len(progs) == 1:
+        return progs[0]["id"]
+    return None
+
+
+def _engine(store, pid=None, parallel=3):
+    progs = _programmes(store)
+    if pid is None and len(progs) == 1:
+        pid = progs[0]["id"]
+    prog = store.get(pid) if pid else None
+    live = bool(prog and prog.get("mode") == "live")
+    return Engine(store, Live(store) if live else Simulator(store),
+                  parallel=parallel, programme_id=pid)
+
+
+def _chat_context(store):
+    progs = _programmes(store)
+    prog = progs[0] if progs else {}
+    tasks = [{"agent": t["agent"], "status": t["status"], "objective": t["objective"][:80]}
+             for t in store.find("task")]
+    approvals = store.find("approval", decision="pending")
+    questions = [q for q in store.find("question") if not q["answer"]]
+    return json.dumps({"programme": {k: prog.get(k) for k in ("goal", "budget", "mode")},
+                       "tasks": tasks,
+                       "pending_approvals": [{"id": a["id"], "tool": a["tool"]} for a in approvals],
+                       "open_questions": [q["text"][:120] for q in questions]})
+
+
+async def _chat(engine, store, budget, parallel):
+    """Codex-style REPL: talk to the Programme Director, /run executes tasks."""
+    import asyncio as _aio
+    engine.limit = _aio.Semaphore(parallel)
+    progs = _programmes(store)
+    multi = len(progs) > 1 and engine.programme_id is None
+    if multi:
+        print("Multiple programmes — pick one with /use ID, start another with /new GOAL, "
+              "or /programmes to list. Messages are ignored until you pick.")
+        for x in progs:
+            print(f"  {x['id']}  {x.get('goal', '')[:70]}")
+    if engine.programme_id is None and len(progs) == 1:
+        engine.programme_id = progs[0]["id"]
+    if engine.programme_id:
+        PROGRAMME.set(engine.programme_id)
+    print("SportLaunch chat — talk to the Programme Director.")
+    print("Commands: /run execute tasks, /status, /approvals, /new GOAL start another programme, "
+          "/programmes list, /use ID switch, /quit")
+    if engine.programme_id is None:
+        print("No programme yet — your first message becomes the goal.")
+    while True:
+        try:
+            line = input("you> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not line:
+            continue
+        if line in ("/quit", "/exit"):
+            break
+        if line.startswith("/new"):
+            goal = line[4:].strip()
+            if not goal:
+                print("usage: /new <goal>")
+                continue
+            await engine.start(goal, budget)
+            multi = False
+            print(f"director> New programme {engine.programme_id} created — planning and "
+                  "execution started. Use /status, /approvals, /run as needed.")
+            continue
+        if line == "/programmes":
+            for x in _programmes(store):
+                mark = "*" if x["id"] == engine.programme_id else " "
+                print(f" {mark} {x['id']}  {x.get('goal', '')[:70]}")
+            continue
+        if line.startswith("/use"):
+            pid = line[4:].strip()
+            if store.get(pid):
+                engine.programme_id = pid
+                PROGRAMME.set(pid)
+                multi = False
+                print(f"Switched to {pid}")
+            else:
+                print("unknown programme id — see /programmes")
+            continue
+        if line == "/run":
+            await engine.run()
+            continue
+        if line == "/status":
+            for t in store.find("task"):
+                print(f"  {t['agent']:12} {t['status']:15} {t['objective'][:60]}")
+            continue
+        if line == "/approvals":
+            for x in store.find("approval", decision="pending"):
+                print(f"  {x['id']}  R{x['tier']} {x['tool']} {json.dumps(x['args'])[:200]}")
+            continue
+        if multi and not line.startswith("/"):
+            print("Pick a programme first: /use ID, /new GOAL, or /programmes.")
+            continue
+        if engine.programme_id is None:
+            await engine.start(line, budget)
+            multi = False
+            print("director> Programme created — the specialist tasks are planned. "
+                  "Type /run to execute them, or keep chatting to adjust the plan.")
+            continue
+        reply = await engine.ask("director",
+                                 f"Human operator message: {line}\n\nContext: {_chat_context(store)}")
+        print(f"director> {reply or '(no reply)'}")
 
 
 def main():
     p = argparse.ArgumentParser(prog="sportlaunch")
-    p.add_argument("--db", default="sportlaunch.db")
+    p.add_argument("--db", help="SQLite file path (test/dev adapter). "
+                                "Normal operation uses DATABASE_URL (PostgreSQL).")
+    p.add_argument("--programme", help="programme id to act on (default: the only programme, if just one)")
     p.add_argument("--live", action="store_true", help="real Gmail (see .env.example)")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("start"); s.add_argument("goal"); s.add_argument("--budget", type=float, default=1_000_000)
     for name in ("resume", "status", "approvals", "log"):
         sub.add_parser(name)
+    sub.choices["start"].add_argument("--parallel", type=int, default=3,
+                                      help="max concurrent agent tasks (free tier: keep <=3)")
+    sub.choices["resume"].add_argument("--parallel", type=int, default=3,
+                                       help="max concurrent agent tasks (free tier: keep <=3)")
     for name in ("approve", "reject"):
         sub.add_parser(name).add_argument("id")
     q = sub.add_parser("answer"); q.add_argument("id"); q.add_argument("text")
@@ -25,19 +152,72 @@ def main():
     e.add_argument("text")
     for name in ("gmail-auth", "gmail-status", "gmail-disconnect"):
         sub.add_parser(name)
+    m = sub.add_parser("migrate", help="apply Alembic migrations to DATABASE_URL")
+    m.add_argument("--db", dest="migrate_db", help="SQLite file to migrate instead of DATABASE_URL")
+    i = sub.add_parser("import-sqlite", help="import legacy *.db files into the database")
+    i.add_argument("paths", nargs="*", help="SQLite files (default: all *.db in cwd)")
+    i.add_argument("--dry-run", action="store_true")
     w = sub.add_parser("worker", help="background poller: replies, follow-ups, resume")
     w.add_argument("--interval", type=int, default=60)
     w.add_argument("--cycles", type=int, default=0, help="0 = forever")
+    w.add_argument("--parallel", type=int, default=3,
+                   help="max concurrent agent tasks (free tier: keep <=3)")
+    ch = sub.add_parser("chat", help="interactive chat with the Programme Director")
+    ch.add_argument("--budget", type=float, default=1_000_000)
+    ch.add_argument("--parallel", type=int, default=3,
+                    help="max concurrent agent tasks when /run executes (free tier: keep <=3)")
     args = p.parse_args()
 
-    store = Store(args.db)
-    existing = store.find("programme")
-    live = args.live or bool(existing and existing[0]["mode"] == "live")
-    engine = Engine(store, Live(store) if live else Simulator(store))
+    if args.cmd == "migrate":
+        if args.migrate_db:
+            os.environ["DATABASE_URL"] = "sqlite:///" + os.path.abspath(args.migrate_db)
+        from alembic import command
+        from alembic.config import Config
+        cfg = Config("alembic.ini")
+        command.upgrade(cfg, "head")
+        print("migrations applied")
+        return
+    if args.cmd == "import-sqlite":
+        from .import_sqlite import import_files
+        import_files(args.paths or None, dry_run=args.dry_run, store=Store(args.db))
+        return
+    if args.cmd == "gmail-auth":
+        from . import gmail
+        print(json.dumps(gmail.complete_gmail_oauth(), indent=2))
+        return
+    if args.cmd == "gmail-status":
+        from . import gmail
+        print(json.dumps(gmail.get_gmail_connection(), indent=2))
+        return
+    if args.cmd == "gmail-disconnect":
+        from . import gmail
+        print(json.dumps(gmail.disconnect_gmail(), indent=2))
+        return
 
-    if args.cmd in ("start", "resume", "worker") and not (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GOOGLE_GENAI_USE_VERTEXAI")):
+    store = Store(args.db)
+    pid = _pick_programme(store, args.programme)
+    multi = len(_programmes(store)) > 1
+    if args.cmd in ("resume", "worker", "status", "approvals", "log", "answer") and pid is None and multi:
+        p.error("Multiple programmes in this database; pass --programme ID. "
+                + ", ".join(f"{x['id']} ({x.get('goal', '')[:40]})" for x in _programmes(store)))
+    if args.cmd == "event" and pid is None and multi:
+        p.error("Multiple programmes; pass --programme ID so the event reaches the right one.")
+
+    scoped_cmds = ("resume", "worker", "event", "answer", "status", "approvals", "log")
+    engine_pid = pid if args.cmd in ("resume", "worker") else None
+    engine = _engine(store, engine_pid, parallel=getattr(args, "parallel", 3))
+    if pid and args.cmd in scoped_cmds:
+        PROGRAMME.set(pid)
+    if args.live:
+        engine.adapter = Live(store)
+        from .runtime import RT
+        RT.adapter = engine.adapter
+
+    if args.cmd in ("start", "resume", "worker", "chat") and not (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GOOGLE_GENAI_USE_VERTEXAI")):
         p.error("Set GOOGLE_API_KEY first (from Google AI Studio).")
-    if args.cmd == "start":
+    if args.cmd == "chat":
+        asyncio.run(_chat(engine, store, args.budget, args.parallel))
+    elif args.cmd == "start":
         asyncio.run(engine.start(args.goal, args.budget))
     elif args.cmd == "resume":
         asyncio.run(engine.run())
@@ -56,15 +236,6 @@ def main():
                         role="representative", opted_out=False))
     elif args.cmd == "event":
         store.add("event", source="human", text=args.text, task="", handled=False, simulated=True)
-    elif args.cmd == "gmail-auth":
-        from . import gmail
-        print(json.dumps(gmail.complete_gmail_oauth(), indent=2))
-    elif args.cmd == "gmail-status":
-        from . import gmail
-        print(json.dumps(gmail.get_gmail_connection(), indent=2))
-    elif args.cmd == "gmail-disconnect":
-        from . import gmail
-        print(json.dumps(gmail.disconnect_gmail(), indent=2))
     elif args.cmd == "worker":
         cycles = args.cycles or None
         asyncio.run(engine.worker(interval=args.interval, max_cycles=cycles))

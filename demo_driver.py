@@ -16,13 +16,17 @@ from sportlaunch.store import Store
 from sportlaunch.adapters import Simulator
 from sportlaunch.engine import Engine
 from sportlaunch.policy import decide
+from sportlaunch.runtime import PROGRAMME
 
-DB = sys.argv[1] if len(sys.argv) > 1 else "mumbai-final3.db"
+# argv[1]: optional SQLite path (test adapter); default DATABASE_URL (PostgreSQL).
+# argv[2]: optional programme id to resume; default starts a new programme.
+DB = sys.argv[1] if len(sys.argv) > 1 else None
+PID = sys.argv[2] if len(sys.argv) > 2 else None
 GOAL = "Organise one Under-16 football tournament in Mumbai"
 BUDGET = 500000
 
 store = Store(DB)
-engine = Engine(store, Simulator(store))
+engine = Engine(store, Simulator(store), programme_id=PID)
 
 
 def context_answer(q):
@@ -84,12 +88,14 @@ def snapshot():
 
 
 async def main():
-    if not store.find("programme"):
+    if PID:
+        print("=== RESUME ===", PID)
+        await engine.run()
+    else:
         print("=== START ===")
         await engine.start(GOAL, BUDGET)
-    else:
-        print("=== RESUME ===")
-        await engine.run()
+    if engine.programme_id:
+        PROGRAMME.set(engine.programme_id)
 
     stable = 0
     last = None

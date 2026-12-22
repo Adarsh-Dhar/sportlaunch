@@ -6,22 +6,62 @@ a policy gate in code, and demo / live adapters. A minimal web UI exists in
 `uvicorn sportlaunch.ui:app --port 8000` for approvals/status. The CLI below is the
 primary interface.
 
+## Database: one PostgreSQL for all programmes
+
+SportLaunch stores everything in a single PostgreSQL database (SQLAlchemy +
+Alembic + Psycopg 3). Many programmes coexist in it; every record carries a
+`programme_id` foreign key and the engine scopes all reads/writes to the
+active programme, so programmes cannot see each other's tasks, approvals,
+finances or participants.
+
+Local setup:
+
+    docker compose up -d                      # PostgreSQL on localhost:5434
+    # .env: POSTGRES_PASSWORD=... and
+    # DATABASE_URL=postgresql+psycopg://sportlaunch:...@localhost:5434/sportlaunch
+    python -m sportlaunch migrate             # apply Alembic migrations once
+
+`Store(path)` with a plain file path still works as a SQLite test/dev adapter
+(tests use it); normal operation uses `DATABASE_URL`.
+
 ## Run
     python3 -m venv .venv && source .venv/bin/activate
     pip install -r requirements.txt
-    cp .env.example .env    # add your key, then: source .env
+    cp .env.example .env    # add your key + DATABASE_URL, then: source .env
     python -m pytest -q     # offline, no key needed
 
     python -m sportlaunch start "Organise one Under-16 cricket tournament in Pune" --budget 200000
-    python -m sportlaunch approvals
-    python -m sportlaunch approve <approval-id>
-    python -m sportlaunch resume
-    python -m sportlaunch event "Demo Coach A has cancelled"   # then resume
-    python -m sportlaunch answer <question-id> "Pune"
-    python -m sportlaunch log
+    python -m sportlaunch --programme <id> approvals
+    python -m sportlaunch --programme <id> approve <approval-id>
+    python -m sportlaunch --programme <id> resume
+    python -m sportlaunch --programme <id> event "Demo Coach A has cancelled"   # then resume
+    python -m sportlaunch --programme <id> answer <question-id> "Pune"
+    python -m sportlaunch --programme <id> log
 
-Repeat approve / resume until no work is left. Use a new `--db` file for a fresh run.
+`--programme` goes before the subcommand. With exactly one programme in the
+database it is optional; with several it is required for resume/status/worker.
+Each `start` creates a new programme in the same database — no per-run files.
 Start with one tournament: five use many more model calls and can hit free-tier limits.
+
+### Web dashboard
+
+    python -m sportlaunch.ui --port 8000     # http://127.0.0.1:8000
+
+The dashboard lists programmes from the `programmes` table (no `.db` files),
+and tasks/questions/approvals/interactions/audit are scoped to the selected
+programme.
+
+### Importing legacy SQLite databases
+
+Old per-file `*.db` databases can be merged into PostgreSQL without deleting
+them:
+
+    python -m sportlaunch import-sqlite [--dry-run] [file.db ...]
+
+Each file's programme is recreated with its own `programme_id`, legacy ids are
+preserved (collisions are suffixed and references rewritten), `uniq` rows
+become `idempotency_keys`, and re-running is safe (already-imported records
+are skipped).
 
 ## Live mode: Gmail
 
@@ -116,7 +156,11 @@ OpenStreetMap Overpass. Other live discovery remains blocked — add contacts wi
     sportlaunch/adapters.py    simulator and live (Gmail API, Open-Meteo, OSM)
     sportlaunch/gmail.py       OAuth flow and token storage
     sportlaunch/tools/         tool functions
-    sportlaunch/store.py       SQLite
+    sportlaunch/models.py      SQLAlchemy schema (one table per domain area)
+    sportlaunch/store.py       Store API over SQLAlchemy, programme-scoped
+    sportlaunch/db.py          engine/session management (DATABASE_URL)
+    sportlaunch/import_sqlite.py  legacy *.db -> PostgreSQL importer
+    alembic/                   schema migrations
 
 ADK runs each agent's model and tool loop. Ordering between agents is handled by
 `engine.py`, not by ADK graph workflows.

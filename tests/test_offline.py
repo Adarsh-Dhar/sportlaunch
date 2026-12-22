@@ -455,8 +455,7 @@ def test_weather_rolling_recheck_per_date(tmp_path):
     # Drop the forecast for one date: that day is no longer covered.
     last = sorted({m["date"] for m in matches})[-1]
     for w in store.find("weather_check", tournament="t", on_date=last):
-        store.db.execute("delete from rec where id=?", (w["id"],))
-    store.db.commit()
+        store.delete(w["id"])
     ok, why = domain._weather_ok("t")
     assert not ok and last in why
 

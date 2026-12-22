@@ -1,22 +1,62 @@
 """Durable task engine and event router. Specialists never call each other."""
-import asyncio, json, os, re
+import asyncio, itertools, json, os, re, time
 from datetime import date
 
 from google.adk.agents.run_config import RunConfig
+from google.adk.models.google_llm import Gemini
 from google.adk.runners import InMemoryRunner
 from google.genai import types
 
 from . import agents
-from .runtime import AGENT, TASK, RT
+from .runtime import AGENT, PROGRAMME, TASK, RT
 
-MODEL = os.environ.get("SPORTLAUNCH_MODEL", "gemini-3.8-flash")
+# Comma-separated list: free-tier quotas are per-model, so rotating across
+# models multiplies the effective requests/minute.
+MODELS = [m.strip() for m in os.environ.get(
+    "SPORTLAUNCH_MODEL", "gemini-3.1-flash-lite,gemini-3.5-flash-lite").split(",") if m.strip()]
+
+
+def _as_model_list(model):
+    if model is None:
+        return list(MODELS)
+    if isinstance(model, str):
+        return [m.strip() for m in model.split(",") if m.strip()]
+    return [model]          # a BaseLlm instance (tests)
+
+
+# Free tier allows ~15 requests/minute per model. Pace calls per model so the
+# tool loop inside one agent turn can't burst past the quota no matter how
+# many tasks run in parallel.
+_PACE = {}                     # model name -> earliest next-call monotonic time
+_PACE_LOCK = asyncio.Lock()
+PACE_INTERVAL = float(os.environ.get("SPORTLAUNCH_MIN_INTERVAL", "4.2"))
+
+
+class PacedGemini(Gemini):
+    """Gemini wrapper that spaces generate_content calls per model."""
+
+    async def generate_content_async(self, llm_request, stream=False):
+        key = llm_request.model or self.model
+        async with _PACE_LOCK:
+            now = time.monotonic()
+            start = max(now, _PACE.get(key, 0.0))
+            _PACE[key] = start + PACE_INTERVAL
+            delay = start - now
+        if delay > 0:
+            await asyncio.sleep(delay)
+        async for response in super().generate_content_async(llm_request, stream=stream):
+            yield response
 
 
 class Engine:
-    def __init__(self, store, adapter, model=None, parallel=3):
+    def __init__(self, store, adapter, model=None, parallel=3, programme_id=None):
         RT.store, RT.adapter = store, adapter
+        PROGRAMME.set(programme_id)
         self.store, self.adapter = store, adapter
-        self.model = model or MODEL
+        self.programme_id = programme_id
+        self.models = _as_model_list(model)
+        self.model = self.models[0]      # kept for callers/tests that inspect it
+        self._model_cycle = itertools.cycle(self.models)
         self.limit = asyncio.Semaphore(parallel)
 
     async def ask(self, name, prompt, task_id=""):
@@ -29,14 +69,22 @@ class Engine:
         TASK.set(task_id)
         RT.calls[task_id] = 0
         message = types.Content(role="user", parts=[types.Part(text=prompt)])
+        reply = ""
         for attempt in range(10):
-            runner = InMemoryRunner(agent=agents.build(name, self.model), app_name="sportlaunch")
+            # Rotate per attempt: concurrent tasks spread across models, and a
+            # 429 retry automatically lands on the next model's quota.
+            model = next(self._model_cycle)
+            llm = model if not isinstance(model, str) else PacedGemini(model=model)
+            runner = InMemoryRunner(agent=agents.build(name, llm), app_name="sportlaunch")
             session = await runner.session_service.create_session(app_name="sportlaunch", user_id="local")
             try:
-                async for _ in runner.run_async(user_id="local", session_id=session.id, new_message=message,
-                                                run_config=RunConfig(max_llm_calls=20)):
-                    pass
-                return
+                async for event in runner.run_async(user_id="local", session_id=session.id, new_message=message,
+                                                     run_config=RunConfig(max_llm_calls=20)):
+                    if event.content and event.content.parts:
+                        text = "".join(p.text for p in event.content.parts if getattr(p, "text", None))
+                        if text:
+                            reply = text
+                return reply
             except Exception as exc:
                 text = f"{type(exc).__name__}: {exc}"
                 if not any(x in text for x in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")):
@@ -49,12 +97,28 @@ class Engine:
                 await asyncio.sleep(delay)
 
     async def start(self, goal, budget):
-        if self.store.find("programme"):
-            raise ValueError("This database already has a programme. Use resume or another --db.")
-        self.store.add("programme", goal=goal, budget=budget,
-                       mode="demo" if self.adapter.simulated else "live")
+        """Create a new programme in the shared database and run it."""
+        prog = self.store.add("programme", goal=goal, budget=budget,
+                              mode="demo" if self.adapter.simulated else "live")
+        self.programme_id = prog["id"]
+        PROGRAMME.set(self.programme_id)
         await self.ask("director", f"Goal: {goal}\nTotal budget INR {budget}. Plan the tasks.")
         await self.run()
+
+    def _resolve_programme(self):
+        """The programme this engine runs. One programme per database used to be
+        the rule; now several coexist, so an engine must know which is its own."""
+        if self.programme_id:
+            PROGRAMME.set(self.programme_id)
+            return
+        PROGRAMME.set(None)
+        progs = self.store.find("programme")
+        if len(progs) != 1:
+            raise ValueError("This database holds "
+                             f"{len(progs)} programmes; pass programme_id to Engine "
+                             "(CLI: --programme ID).")
+        self.programme_id = progs[0]["id"]
+        PROGRAMME.set(self.programme_id)
 
     async def work(self, task):
         async with self.limit:
@@ -158,6 +222,7 @@ class Engine:
                 self.store.update(t["id"], status="pending", attempts=0)
 
     async def run(self, max_rounds=20):
+        self._resolve_programme()
         for task in self.store.find("task", status="running"):     # recover after a crash
             self.store.update(task["id"], status="pending")
         self._resume_waiting()

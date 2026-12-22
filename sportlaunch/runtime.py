@@ -4,6 +4,7 @@ from contextvars import ContextVar
 AGENT: ContextVar[str] = ContextVar("agent", default="human")
 TASK: ContextVar[str] = ContextVar("task", default="")
 CALL: ContextVar[tuple] = ContextVar("call", default=(None, {}))
+PROGRAMME: ContextVar[str | None] = ContextVar("programme", default=None)
 
 
 class RT:

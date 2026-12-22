@@ -7,7 +7,7 @@ R3 money/booking/terms (approval of the exact arguments), R4 human decision.
 import functools, hashlib, inspect, json
 from datetime import datetime, timedelta, timezone
 
-from .runtime import AGENT, CALL, TASK, RT
+from .runtime import AGENT, CALL, PROGRAMME, TASK, RT
 from .store import now
 
 REGISTRY = {}
@@ -34,7 +34,10 @@ def execute(name, args):
     """Run an already authorised call exactly once, and audit it."""
     fn, tier = REGISTRY[name]
     key = _digest(name, args) if tier >= 2 else None
-    action_id = f"action-{key}" if key else None
+    # Action ids are globally unique, so include the programme: identical calls
+    # in two programmes must not collide on the same action record.
+    pid = PROGRAMME.get() or "global"
+    action_id = f"action-{pid}-{key}" if key else None
     if key:
         prior = RT.store.get(action_id)
         if prior and prior["state"] == "succeeded":
@@ -149,6 +152,17 @@ def decide(approval_id, approve):
     a = RT.store.get(approval_id)
     if not a or a["decision"] != "pending":
         raise ValueError("No pending approval with that id")
+    pid = a.get("programme_id")
+    token = PROGRAMME.set(pid) if pid else None
+    try:
+        return _decide_scoped(a, approve)
+    finally:
+        if token is not None:
+            PROGRAMME.reset(token)
+
+
+def _decide_scoped(a, approve):
+    approval_id = a["id"]
     if a.get("expires_at") and a["expires_at"] <= now():
         RT.store.update(approval_id, decision="rejected", decided=now())
         raise ValueError("Approval expired; request a fresh one.")
