@@ -160,7 +160,7 @@ def connect_account(store, display_name: str = "", programme_id: str | None = No
     it as a mail_accounts row. Returns the account dict."""
     from . import mail as _mail  # deferred: mail imports gmail lazily too
     creds = _flow().run_local_server(
-        port=0, prompt="consent",
+        port=0, prompt="select_account consent",
         authorization_prompt_message="Open this URL to authorise this SportLaunch mailbox:")
     service = _service_from_creds(creds)
     profile = service.users().getProfile(userId="me").execute()
@@ -222,7 +222,8 @@ def web_authorization_url(store, redirect_uri: str, display_name: str = "",
     """Begin a web OAuth flow; returns the Google consent URL. The state is
     stored server-side (single use, 10-minute expiry)."""
     flow = _web_flow(redirect_uri)
-    url, state = flow.authorization_url(prompt="consent", access_type="offline",
+    url, state = flow.authorization_url(prompt="select_account consent",
+                                        access_type="offline",
                                         include_granted_scopes=True)
     now = datetime.now(timezone.utc)
     store.add("oauth_state", state=state, redirect_uri=redirect_uri,

@@ -527,6 +527,7 @@ def test_web_oauth_state_and_exchange(tmp_path, monkeypatch):
     url = gmail.web_authorization_url(store, "http://localhost:8000/api/mail/oauth/callback",
                                       display_name="Venue Box")
     assert url.startswith("https://")
+    assert "select_account" in url   # account chooser: multi-mailbox connects
     rec = store.find("oauth_state")[-1]
     state = rec["state"]
 
