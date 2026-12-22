@@ -96,10 +96,11 @@ class Engine:
                 print(f"  [{name}] rate limited, retrying in {delay:.0f}s")
                 await asyncio.sleep(delay)
 
-    async def start(self, goal, budget):
+    async def start(self, goal, budget, tenant_id=None):
         """Create a new programme in the shared database and run it."""
         prog = self.store.add("programme", goal=goal, budget=budget,
-                              mode="demo" if self.adapter.simulated else "live")
+                              mode="demo" if self.adapter.simulated else "live",
+                              tenant_id=tenant_id)
         self.programme_id = prog["id"]
         PROGRAMME.set(self.programme_id)
         await self.ask("director", f"Goal: {goal}\nTotal budget INR {budget}. Plan the tasks.")

@@ -9,7 +9,9 @@ from contextlib import contextmanager
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel
+from starlette.middleware.sessions import SessionMiddleware
 
+from . import auth as authn
 from . import mail as mailinfra
 from .adapters import Live, Simulator
 from .engine import Engine
@@ -18,18 +20,42 @@ from .runtime import PROGRAMME, RT
 from .store import Store
 
 app = FastAPI(title="SportLaunch")
+app.add_middleware(SessionMiddleware, secret_key=authn.session_secret(),
+                   same_site="lax")
 locks = {}
 locks_guard = threading.Lock()
 running = set()
 _STORE = None
+_bootstrapped = False
 
 
 def store():
     """One shared Store: sessions are per-thread inside it."""
-    global _STORE
+    global _STORE, _bootstrapped
     if _STORE is None:
         _STORE = Store()
+    if not _bootstrapped:
+        authn.bootstrap_admin(_STORE)
+        _bootstrapped = True
     return _STORE
+
+
+def current_user(request: Request):
+    """The logged-in user, or 401. Sessions are signed cookies."""
+    uid = request.session.get("uid")
+    user = authn.get_user(store(), uid) if uid else None
+    if user is None:
+        raise HTTPException(401, "authentication required")
+    return user
+
+
+def programme_for_user(pid, user):
+    """404 unless the programme exists and the user may access it."""
+    if pid:
+        programme_or_404(pid)
+        if not authn.can_access_programme(store(), user, pid):
+            raise HTTPException(404, f"unknown programme {pid!r}")
+    return pid
 
 
 def programme_or_404(pid):
@@ -122,9 +148,41 @@ class MailAccountUpdate(BaseModel):
 
 
 @app.get("/api/programmes")
-def programmes():
+def programmes(request: Request):
+    user = current_user(request)
     with scoped(None):
-        return store().find("programme")
+        return authn.user_programmes(store(), user)
+
+
+@app.get("/api/me")
+def me(request: Request):
+    return current_user(request)
+
+
+class Login(BaseModel):
+    email: str
+    password: str
+
+
+@app.post("/api/login")
+def login(request: Request, body: Login):
+    user = authn.verify_login(store(), body.email, body.password)
+    if user is None:
+        raise HTTPException(401, "invalid email or password")
+    request.session["uid"] = user["id"]
+    return {"ok": True, "user": user}
+
+
+@app.post("/api/logout")
+def logout(request: Request):
+    request.session.clear()
+    return {"ok": True}
+
+
+@app.get("/api/tenants")
+def tenants(request: Request):
+    current_user(request)
+    return authn.list_tenants(store())
 
 
 def _safe(v):
@@ -214,7 +272,9 @@ def _sorted(items, key):
 
 
 @app.get("/api/state")
-def state(programme: str):
+def state(request: Request, programme: str):
+    user = current_user(request)
+    programme_for_user(programme, user)
     engine = engine_for(programme)             # sets RT.store/adapter for domain reads
     st = engine.store
     with scoped(programme):
@@ -237,9 +297,11 @@ def state(programme: str):
 
 
 @app.post("/api/start")
-def start(body: Start):
+def start(request: Request, body: Start):
+    user = current_user(request)
     if not (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GOOGLE_GENAI_USE_VERTEXAI")):
         raise HTTPException(400, "Set GOOGLE_API_KEY first")
+    tenant_id = None if authn.is_admin(user) else user.get("tenant_id")
     key = f"new:{body.goal[:40]}"
     with locks_guard:
         if key in running:
@@ -249,7 +311,8 @@ def start(body: Start):
         try:
             st = store()
             adapter = Live(st) if body.live else Simulator(st)
-            asyncio.run(Engine(st, adapter).start(body.goal, body.budget))
+            asyncio.run(Engine(st, adapter).start(body.goal, body.budget,
+                                                  tenant_id=tenant_id))
         finally:
             running.discard(key)
     threading.Thread(target=worker, daemon=True).start()
@@ -257,10 +320,11 @@ def start(body: Start):
 
 
 @app.post("/api/resume")
-def resume(body: Programme):
+def resume(request: Request, body: Programme):
+    user = current_user(request)
     if not (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GOOGLE_GENAI_USE_VERTEXAI")):
         raise HTTPException(400, "Set GOOGLE_API_KEY first")
-    programme_or_404(body.programme)
+    programme_for_user(body.programme, user)
     async def go(engine):
         await engine.run()
     launch(body.programme, lambda e: go(e))
@@ -268,7 +332,9 @@ def resume(body: Programme):
 
 
 @app.post("/api/decide")
-def approve_or_reject(body: Decide):
+def approve_or_reject(request: Request, body: Decide):
+    user = current_user(request)
+    programme_for_user(body.programme, user)
     with scoped(body.programme):
         engine_for(body.programme)      # sets RT.store/adapter for decide()
         try:
@@ -279,8 +345,9 @@ def approve_or_reject(body: Decide):
 
 
 @app.post("/api/answer")
-def answer(body: Answer):
-    programme_or_404(body.programme)
+def answer(request: Request, body: Answer):
+    user = current_user(request)
+    programme_for_user(body.programme, user)
     with scoped(body.programme):
         st = store()
         q = st.update(body.id, answer=body.text)
@@ -295,9 +362,13 @@ def answer(body: Answer):
 
 
 @app.get("/api/mail")
-def mail_state(programme: str = ""):
+def mail_state(request: Request, programme: str = ""):
     """Mailbox fleet, agent routing, outbox, inbox and suppressions."""
+    user = current_user(request)
+    if not authn.is_admin(user) and not programme:
+        raise HTTPException(400, "members must select a programme")
     pid = programme or None
+    programme_for_user(pid, user)
     with scoped(pid):
         st = store()
         return {
@@ -312,36 +383,61 @@ def mail_state(programme: str = ""):
 
 
 @app.post("/api/mail/route")
-def mail_route(body: MailRoute):
-    programme_or_404(body.programme) if body.programme else None
+def mail_route(request: Request, body: MailRoute):
+    user = current_user(request)
+    pid = body.programme or None
+    if not authn.is_admin(user):
+        if not pid:
+            raise HTTPException(403, "members must scope routes to a programme")
+        programme_for_user(pid, user)
+    else:
+        programme_or_404(pid) if pid else None
     acct = body.account_id or None
-    if acct and not mailinfra.get_account(store(), acct):
-        raise HTTPException(404, f"unknown mail account {acct!r}")
-    return mailinfra.set_route(store(), body.agent, acct, body.programme or None)
+    if acct:
+        account = mailinfra.get_account(store(), acct)
+        if account is None:
+            raise HTTPException(404, f"unknown mail account {acct!r}")
+        # members may only route to global or own-programme mailboxes
+        if not authn.is_admin(user) and \
+                account.get("programme_id") not in (None, pid):
+            raise HTTPException(404, f"unknown mail account {acct!r}")
+    return mailinfra.set_route(store(), body.agent, acct, pid)
 
 
 @app.post("/api/mail/retry")
-def mail_retry(body: MailRetry):
+def mail_retry(request: Request, body: MailRetry):
+    user = current_user(request)
+    row = mailinfra.get_outbox(store(), body.id)
+    if row is None:
+        raise HTTPException(404, f"unknown outbox id {body.id!r}")
+    if not authn.can_access_programme(store(), user, row.get("programme_id")):
+        raise HTTPException(404, f"unknown outbox id {body.id!r}")
     row = mailinfra.retry_outbox(store(), body.id)
     if row is None:
         raise HTTPException(404, f"unknown outbox id {body.id!r}")
     return row
 
 
-def _mail_account_scoped(account_id, pid):
-    """Fetch an account, enforcing programme visibility (own + global)."""
+def _mail_account_scoped(account_id, pid, user):
+    """Fetch an account the user may manage. Admins: any account. Members:
+    only accounts attached to the programme they are viewing."""
     acct = mailinfra.get_account(store(), account_id)
-    if acct is None or (pid and acct.get("programme_id") not in (None, pid)):
+    if acct is None:
+        raise HTTPException(404, f"unknown mail account {account_id!r}")
+    if authn.is_admin(user):
+        return acct
+    if not pid or acct.get("programme_id") != pid:
         raise HTTPException(404, f"unknown mail account {account_id!r}")
     return acct
 
 
 @app.post("/api/mail/disconnect")
-def mail_disconnect(body: MailDisconnect):
+def mail_disconnect(request: Request, body: MailDisconnect):
+    user = current_user(request)
     pid = body.programme or None
     if pid:
-        programme_or_404(pid)
-    _mail_account_scoped(body.account_id, pid)
+        programme_for_user(pid, user)
+    _mail_account_scoped(body.account_id, pid, user)
     acct = mailinfra.disconnect_account(store(), body.account_id)
     if acct is None:
         raise HTTPException(404, f"unknown mail account {body.account_id!r}")
@@ -349,11 +445,12 @@ def mail_disconnect(body: MailDisconnect):
 
 
 @app.post("/api/mail/account")
-def mail_account_update(body: MailAccountUpdate):
+def mail_account_update(request: Request, body: MailAccountUpdate):
+    user = current_user(request)
     pid = body.programme or None
     if pid:
-        programme_or_404(pid)
-    _mail_account_scoped(body.account_id, pid)
+        programme_for_user(pid, user)
+    _mail_account_scoped(body.account_id, pid, user)
     acct = mailinfra.update_account(
         store(), body.account_id, display_name=body.display_name,
         daily_limit=body.daily_limit,
@@ -365,11 +462,20 @@ def mail_account_update(body: MailAccountUpdate):
 def mail_oauth_start(request: Request, programme: str = "", name: str = ""):
     """Begin the hosted Gmail OAuth flow; returns the Google consent URL."""
     from . import gmail
+    user = current_user(request)
+    pid = programme or None
+    if authn.is_admin(user):
+        programme_or_404(pid) if pid else None
+    else:
+        # members must attach the mailbox to a programme they own
+        if not pid:
+            raise HTTPException(400, "members must select a programme")
+        programme_for_user(pid, user)
     redirect_uri = str(request.base_url).rstrip("/") + "/api/mail/oauth/callback"
     try:
         url = gmail.web_authorization_url(store(), redirect_uri,
                                           display_name=name,
-                                          programme_id=programme or None)
+                                          programme_id=pid)
     except Exception as exc:
         raise HTTPException(400, str(exc))
     return {"url": url}
@@ -390,8 +496,9 @@ def mail_oauth_callback(code: str = "", state: str = "", error: str = ""):
 
 
 @app.post("/api/event")
-def event(body: Event):
-    programme_or_404(body.programme)
+def event(request: Request, body: Event):
+    user = current_user(request)
+    programme_for_user(body.programme, user)
     with scoped(body.programme):
         store().add("event", source="human", text=body.text,
                     task="", handled=False, simulated=True)
@@ -410,6 +517,14 @@ input,textarea{width:100%;box-sizing:border-box} section{margin-bottom:24px}
 h2{border-bottom:1px solid #ccc}
 </style>
 <h1>SportLaunch</h1>
+<div id=who style="margin-bottom:12px"></div>
+<section id=login style="display:none;max-width:22em">
+<h2>Sign in</h2>
+<input id=lemail type=email placeholder="email" autocomplete=username>
+<input id=lpass type=password placeholder="password" autocomplete=current-password>
+<button onclick="doLogin()">Sign in</button>
+<div id=loginerr style="color:#a00"></div></section>
+<div id=app style="display:none">
 <div>Programme: <select id=prog></select>
 <button onclick="startRun('resume')">Resume</button>
 <span id=running></span></div>
@@ -431,6 +546,7 @@ account <input id=routeacct placeholder="mail-..." style="width:10em">
 <section><h2>Inject event</h2>
 <input id=eventtext placeholder='e.g. "Demo Coach A has cancelled"'>
 <button onclick="post('/api/event',{programme:prog.value,text:eventtext.value})">Send</button></section>
+</div>
 <script>
 const prog=document.getElementById('prog');let cur='';
 const esc=s=>String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
@@ -474,7 +590,19 @@ async function connectMail(){
 async function setRoute(){
  await post('/api/mail/route',{programme:prog.value,agent:routeagent.value,account_id:routeacct.value});
 }
+async function doLogin(){
+ const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({email:lemail.value,password:lpass.value})});
+ if(r.ok){login.style.display='none';app.style.display='';init();}
+ else loginerr.textContent=(await r.json()).detail||'login failed';
+}
+async function doLogout(){await post('/api/logout',{});location.reload()}
 async function init(){
+ const me=await fetch('/api/me');
+ if(me.status==401){login.style.display='';return}
+ const u=await me.json();
+ who.innerHTML=`Signed in as <b>${esc(u.email)}</b> (${esc(u.role)}${u.tenant_id?' · '+esc(u.tenant_id):' · platform'}) — <a href=# onclick="doLogout();return false">sign out</a>`;
+ app.style.display='';
  const ps=await (await fetch('/api/programmes')).json();
  prog.innerHTML=ps.map(p=>`<option value="${p.id}" ${p.id==cur?'selected':''}>${esc(p.id)} — ${esc((p.goal||'').slice(0,50))}</option>`).join('');
  if(!prog.value&&ps.length)prog.selectedIndex=0;

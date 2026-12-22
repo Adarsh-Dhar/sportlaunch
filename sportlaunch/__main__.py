@@ -180,6 +180,15 @@ def main():
     msp.add_argument("--reason", default="opt_out",
                      choices=["opt_out", "hard_bounce", "complaint", "manual"])
     msp.add_argument("--programme", dest="sup_programme", default="")
+    ta = sub.add_parser("tenant-add", help="create a club/workspace (tenant)")
+    ta.add_argument("name")
+    ua = sub.add_parser("user-add", help="create a login user")
+    ua.add_argument("email")
+    ua.add_argument("--password", required=True)
+    ua.add_argument("--name", dest="display_name", default="")
+    ua.add_argument("--tenant", default="", help="tenant id (required for members)")
+    ua.add_argument("--admin", action="store_true", help="platform admin (no tenant)")
+    sub.add_parser("user-list", help="list users")
     m = sub.add_parser("migrate", help="apply Alembic migrations to DATABASE_URL")
     m.add_argument("--db", dest="migrate_db", help="SQLite file to migrate instead of DATABASE_URL")
     i = sub.add_parser("import-sqlite", help="import legacy *.db files into the database")
@@ -220,6 +229,27 @@ def main():
     if args.cmd == "gmail-disconnect":
         from . import gmail
         print(json.dumps(gmail.disconnect_gmail(), indent=2))
+        return
+
+    # -- tenancy / auth commands (need a Store but no engine) -----------------
+    if args.cmd in ("tenant-add", "user-add", "user-list"):
+        from . import auth as _auth
+        store = Store(args.db)
+        if args.cmd == "tenant-add":
+            print(json.dumps(_auth.create_tenant(store, args.name), indent=2))
+        elif args.cmd == "user-add":
+            role = "admin" if args.admin else "member"
+            tenant_id = None if args.admin else (args.tenant or None)
+            try:
+                print(json.dumps(_auth.create_user(
+                    store, email=args.email, password=args.password,
+                    display_name=args.display_name, tenant_id=tenant_id,
+                    role=role), indent=2))
+            except ValueError as exc:
+                print(f"error: {exc}")
+                raise SystemExit(1)
+        else:
+            print(json.dumps(_auth.list_users(store), indent=2, default=str))
         return
 
     # -- mailbox management commands (need a Store but no engine) -------------

@@ -123,6 +123,31 @@ provider directly:
 Scopes are limited to `gmail.send` + `gmail.readonly`; production use needs
 Google OAuth verification for those scopes.
 
+### Authentication & tenancy
+
+The web UI requires sign-in (PBKDF2 password auth, signed-cookie sessions).
+**Tenants are clubs/workspaces**: a `member` user only sees programmes whose
+`tenant_id` matches their tenant — and therefore only that tenant's mailboxes,
+routes, campaigns, outbox and inbox. `admin` users (or any user with no tenant)
+are platform operators and see everything. Enforcement is server-side on every
+`/api/*` endpoint; the programme dropdown is filtered per user.
+
+- Bootstrap: set `SPORTLAUNCH_ADMIN_EMAIL` + `SPORTLAUNCH_ADMIN_PASSWORD` and
+  the first run creates a platform admin. Otherwise:
+  `python -m sportlaunch tenant-add "Club Name"`,
+  `python -m sportlaunch user-add member@club.com --password ... --tenant tenant-xxx`,
+  `user-add admin@x.com --password ... --admin`, `user-list`.
+- Programmes created via the UI are stamped with the creator's tenant;
+  `Engine.start(..., tenant_id=...)` does the same for API/CLI launches.
+- Session signing key: `SPORTLAUNCH_SECRET_KEY`, else auto-generated at
+  `~/.config/sportlaunch/session.key` (0600).
+- Mailbox management follows the same boundary: members can only connect,
+  route, edit or disconnect mailboxes attached to programmes they own;
+  global (unscoped) mailboxes are admin-managed. Members must select a
+  programme for mail views and mutations.
+- CLI commands (`mail-*`, `worker`, etc.) run as the local operator and are
+  not subject to UI auth — protect the host accordingly.
+
 ### Outreach campaigns
 
 R2 (outbound) approval is per **campaign**: exact recipient(s) + template + content

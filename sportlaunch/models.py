@@ -37,7 +37,8 @@ def _record_model(name, table, kind, extras=()):
 # (class name, table, primary kind, extra real columns)
 _SPECS = [
     ("Programme", "programmes", "programme",
-     [("goal", sa.Text), ("budget", sa.Float), ("mode", sa.String), ("status", sa.String)]),
+     [("goal", sa.Text), ("budget", sa.Float), ("mode", sa.String),
+      ("status", sa.String), ("tenant_id", sa.String)]),
     ("Task", "tasks", "task", []),
     ("Approval", "approvals", "approval", []),
     ("Question", "questions", "question", []),
@@ -80,6 +81,34 @@ MODELS = {}
 for _name, _table, _kind, _extras in _SPECS:
     MODELS[_table] = _record_model(_name, _table, _kind, _extras)
     globals()[_name] = MODELS[_table]
+
+
+# ---------------------------------------------------------------------------
+# Tenancy + authentication: tenants are clubs/workspaces; users sign in with a
+# password and only see programmes (and therefore mailboxes, campaigns and
+# inbox traffic) belonging to their tenant. tenant_id NULL = platform admin.
+# ---------------------------------------------------------------------------
+
+
+class Tenant(Base):
+    """A club/workspace — the top-level isolation boundary."""
+    __tablename__ = "tenants"
+    id = mapped_column(sa.String, primary_key=True)
+    name = mapped_column(sa.String, nullable=False)
+    created = mapped_column(sa.DateTime(timezone=True), nullable=False)
+
+
+class User(Base):
+    __tablename__ = "users"
+    id = mapped_column(sa.String, primary_key=True)
+    email = mapped_column(sa.String, nullable=False, unique=True, index=True)
+    password_hash = mapped_column(sa.String, nullable=False)
+    display_name = mapped_column(sa.String, nullable=False, default="")
+    tenant_id = mapped_column(sa.String, sa.ForeignKey("tenants.id"),
+                              nullable=True, index=True)   # NULL = platform admin
+    role = mapped_column(sa.String, nullable=False, default="member")  # admin / member
+    created = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    last_login_at = mapped_column(sa.DateTime(timezone=True), nullable=True)
 
 
 # ---------------------------------------------------------------------------
@@ -360,4 +389,4 @@ KIND_TABLE = {
 GLOBAL_KINDS = {"gmail-sync", "gmail_msg"}
 
 # Real columns mirrored from data for the programmes table.
-PROGRAMME_COLUMNS = ("goal", "budget", "mode", "status")
+PROGRAMME_COLUMNS = ("goal", "budget", "mode", "status", "tenant_id")
