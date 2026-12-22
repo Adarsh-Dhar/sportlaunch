@@ -566,3 +566,75 @@ def test_web_oauth_state_and_exchange(tmp_path, monkeypatch):
     # the account is routable (only connected account -> fallback sender)
     sender = mail.resolve_sender(store, agent="venue")
     assert sender and sender["id"] == acct["id"]
+
+
+# --- tenancy scoping, account admin, web OAuth client types -------------------
+
+def test_programme_scoped_mail_listings(tmp_path):
+    store, engine = fresh(tmp_path)
+    p1 = _prog(store)
+    p2 = _prog(store)
+    own = _account(store, "own@club.example", pid=p1["id"])
+    other = _account(store, "other@club.example", pid=p2["id"])
+    glob = _account(store, "global@example.org")               # programme_id NULL
+    mail.set_route(store, "venue", own, programme_id=p1["id"])
+    mail.set_route(store, "ops", glob)                          # global route
+    mail.set_route(store, "sponsor", other, programme_id=p2["id"])
+
+    accts = {a["id"] for a in mail.list_accounts(store, programme_id=p1["id"])}
+    assert accts == {own, glob}                  # own + global, not other clubs'
+    assert {a["id"] for a in mail.list_accounts(store)} == {own, other, glob}
+
+    routes = {(r["agent"], r["mail_account_id"]) for r in
+              mail.list_routes(store, programme_id=p1["id"])}
+    assert routes == {("venue", own), ("ops", glob)}
+
+
+def test_disconnect_and_update_account(tmp_path, monkeypatch):
+    from pathlib import Path
+    from sportlaunch import gmail
+    store, engine = fresh(tmp_path)
+    monkeypatch.setattr(gmail, "MAIL_DIR", tmp_path / "mailtokens")
+    acct = mail.register_account(store, email="box@example.org",
+                                 credential_blob='{"token":"x"}',
+                                 granted_scopes=[], recipient_allowlist=["a.com"])
+    cred = Path(gmail.credential_path_for(acct))
+    assert cred.exists()
+
+    upd = mail.update_account(store, acct, daily_limit=50,
+                              recipient_allowlist=["b.com", "C.com"])
+    assert upd["daily_limit"] == 50
+    assert upd["recipient_allowlist"] == ["b.com", "c.com"]
+
+    out = mail.disconnect_account(store, acct)
+    assert out["status"] == "revoked"
+    assert not cred.exists()                     # token material removed
+    assert mail.get_account(store, acct)["status"] == "revoked"
+    # revoked accounts are not usable as senders
+    mail.set_route(store, "venue", acct)
+    assert mail.resolve_sender(store, agent="venue") is None
+
+
+def test_web_flow_client_type_validation(tmp_path, monkeypatch):
+    from sportlaunch import gmail
+    inst = tmp_path / "inst.json"
+    inst.write_text(json.dumps({"installed": {
+        "client_id": "c", "client_secret": "s",
+        "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+        "token_uri": "https://oauth2.googleapis.com/token"}}))
+    monkeypatch.setattr(gmail, "WEB_CLIENT_SECRET_PATH", "")
+    monkeypatch.setattr(gmail, "CLIENT_SECRET_PATH", str(inst))
+    # Desktop client + loopback redirect (localhost UI) is allowed
+    assert gmail._web_flow("http://localhost:8000/api/mail/oauth/callback")
+    # Desktop client + public redirect is rejected with guidance
+    with pytest.raises(RuntimeError, match="Web application client"):
+        gmail._web_flow("https://club.example.com/api/mail/oauth/callback")
+    # A Web client works with any redirect
+    web = tmp_path / "web.json"
+    web.write_text(json.dumps({"web": {
+        "client_id": "c", "client_secret": "s",
+        "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+        "token_uri": "https://oauth2.googleapis.com/token",
+        "redirect_uris": ["https://club.example.com/api/mail/oauth/callback"]}}))
+    monkeypatch.setattr(gmail, "WEB_CLIENT_SECRET_PATH", str(web))
+    assert gmail._web_flow("https://club.example.com/api/mail/oauth/callback")

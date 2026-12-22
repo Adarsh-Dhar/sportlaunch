@@ -94,7 +94,18 @@ provider directly:
   account; `mail-accounts`, `mail-route --agent venue --account mail-xxx`
   (`--programme` scopes it), `mail-disconnect <id>` (revokes, keeps history),
   `mail-outbox`, `mail-retry <id>` manage the fleet. The web UI shows the same
-  under **Mail**.
+  under **Mail**, including connect/disconnect and per-programme routes.
+- **Tenancy:** `programme_id` on `mail_accounts`, routes, campaigns, outbox and
+  suppressions is the tenant boundary — each programme (club workspace) sees
+  and manages only its own mailboxes plus global ones, and mailbox resolution
+  prefers programme-owned accounts. The dashboard scopes every `/api/mail*`
+  read/write to the selected programme.
+- **Hosted connect:** the dashboard's *Connect Gmail mailbox* button uses the
+  web OAuth flow (`/api/mail/oauth/start` + `/callback`, single-use state).
+  It accepts a `web`-type client secret for any deployment, or the Desktop
+  client when the UI is served on localhost (Google only allows loopback
+  redirects for installed-app clients). Set `GMAIL_CLIENT_SECRET_WEB_FILE` to
+  use a dedicated Web client; `mail-connect` remains the CLI path.
 - The worker claims `queued` rows with an atomic conditional UPDATE (safe for
   concurrent workers), retries transient errors with backoff, parks ambiguous
   outcomes in `unknown` and reconciles them against Gmail (`rfc822msgid:`)

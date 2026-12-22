@@ -12,7 +12,7 @@ Two credential layouts are supported:
 
       python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 """
-import json, os
+import json, os, urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -208,13 +208,48 @@ def revoke_account(account) -> dict:
 
 OAUTH_STATE_TTL = timedelta(minutes=10)
 
+# Optional separate client for the hosted (web) flow. Falls back to
+# GMAIL_CLIENT_SECRET_FILE, which also works when SportLaunch is served on
+# localhost (Desktop clients allow loopback redirects).
+WEB_CLIENT_SECRET_PATH = os.environ.get("GMAIL_CLIENT_SECRET_WEB_FILE", "")
+
+
+def _client_file():
+    path = WEB_CLIENT_SECRET_PATH or CLIENT_SECRET_PATH
+    if not path or not Path(path).exists():
+        raise RuntimeError("Set GMAIL_CLIENT_SECRET_FILE to the OAuth client JSON downloaded from Google Cloud.")
+    return path
+
+
+def _client_kind(path):
+    try:
+        data = json.loads(Path(path).read_text())
+    except Exception:
+        return None
+    if "web" in data:
+        return "web"
+    if "installed" in data:
+        return "installed"
+    return None
+
 
 def _web_flow(redirect_uri):
     from google_auth_oauthlib.flow import Flow
-    if not CLIENT_SECRET_PATH or not Path(CLIENT_SECRET_PATH).exists():
-        raise RuntimeError("Set GMAIL_CLIENT_SECRET_FILE to the OAuth client JSON downloaded from Google Cloud.")
-    return Flow.from_client_secrets_file(CLIENT_SECRET_PATH, SCOPES,
-                                         redirect_uri=redirect_uri)
+    path = _client_file()
+    kind = _client_kind(path)
+    host = (urllib.parse.urlparse(redirect_uri).hostname or "").lower()
+    loopback = host in ("localhost", "127.0.0.1", "::1")
+    if kind == "installed" and not loopback:
+        raise RuntimeError(
+            "The configured OAuth client is a Desktop (installed) app, which "
+            "Google only allows to redirect to localhost. Either serve "
+            "SportLaunch on localhost, or create a Web application client in "
+            "Google Cloud Console (redirect URI: <ui-url>/api/mail/oauth/callback) "
+            "and set GMAIL_CLIENT_SECRET_WEB_FILE to its JSON.")
+    if kind is None:
+        raise RuntimeError("OAuth client file is not a Google client secrets JSON "
+                           "(expected a top-level 'web' or 'installed' key).")
+    return Flow.from_client_secrets_file(path, SCOPES, redirect_uri=redirect_uri)
 
 
 def web_authorization_url(store, redirect_uri: str, display_name: str = "",

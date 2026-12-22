@@ -193,11 +193,54 @@ def get_account(store, account_id):
         s.close()
 
 
-def list_accounts(store):
+def list_accounts(store, programme_id=None):
+    """Mailboxes visible to a programme: its own plus global (unscoped) ones.
+    programme_id=None lists everything (operator view)."""
     s = _fresh_session(store)
     try:
         rows = s.scalars(select(MailAccount).order_by(MailAccount.created)).all()
-        return [_acct_dict(r) for r in rows]
+        return [_acct_dict(r) for r in rows
+                if programme_id is None or r.programme_id in (None, programme_id)]
+    finally:
+        s.close()
+
+
+def update_account(store, account_id, *, display_name=None, daily_limit=None,
+                   recipient_allowlist=None):
+    """Edit mailbox metadata/limits. Pass recipient_allowlist=[] explicitly to
+    clear it; None leaves it unchanged."""
+    s = _fresh_session(store)
+    try:
+        row = s.get(MailAccount, account_id)
+        if row is None:
+            return None
+        if display_name is not None:
+            row.display_name = display_name
+        if daily_limit is not None:
+            row.daily_limit = int(daily_limit)
+        if recipient_allowlist is not None:
+            row.recipient_allowlist = [e.strip().lower() for e in recipient_allowlist if e.strip()]
+        s.commit()
+        return _acct_dict(row)
+    finally:
+        s.close()
+
+
+def disconnect_account(store, account_id):
+    """Revoke the OAuth grant, delete local token material and mark the account
+    revoked. All campaigns, outbox and inbox history are preserved for audit."""
+    from . import gmail
+    acct = get_account(store, account_id)
+    if acct is None:
+        return None
+    gmail.revoke_account(acct)
+    s = _fresh_session(store)
+    try:
+        row = s.get(MailAccount, account_id)
+        if row is not None:
+            row.status = "revoked"
+            s.commit()
+        return _acct_dict(row) if row is not None else acct
     finally:
         s.close()
 
@@ -223,12 +266,16 @@ def set_route(store, agent, mail_account_id, programme_id=None):
 
 
 def list_routes(store, programme_id=None):
+    """Routes visible to a programme: its own plus global (NULL) routes.
+    programme_id=None lists everything."""
     s = _fresh_session(store)
     try:
         q = select(AgentMailboxRoute).order_by(AgentMailboxRoute.created)
         rows = s.scalars(q).all()
         out = []
         for r in rows:
+            if programme_id is not None and r.programme_id not in (None, programme_id):
+                continue
             acct = s.get(MailAccount, r.mail_account_id)
             out.append({"id": r.id, "agent": r.agent,
                         "programme_id": r.programme_id,
@@ -1411,18 +1458,20 @@ def list_inbox(store, programme_id=None, limit=200):
         s.close()
 
 
-def list_events(store, outbox_id=None, limit=200):
+def list_events(store, outbox_id=None, programme_id=None, limit=200):
     s = _fresh_session(store)
     try:
         q = select(EmailEvent).order_by(EmailEvent.created.desc()).limit(limit)
         if outbox_id:
             q = q.where(EmailEvent.outbox_id == outbox_id)
+        rows = s.scalars(q).all()
         return [{"id": r.id, "outbox_id": r.outbox_id,
                  "inbox_message_id": r.inbox_message_id,
                  "programme_id": r.programme_id, "kind": r.kind,
                  "detail": dict(r.detail or {}),
                  "created": r.created.isoformat() if r.created else None}
-                for r in s.scalars(q).all()]
+                for r in rows
+                if programme_id is None or r.programme_id in (None, programme_id)]
     finally:
         s.close()
 

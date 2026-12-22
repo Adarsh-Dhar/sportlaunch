@@ -108,6 +108,19 @@ class MailRetry(BaseModel):
     id: str
 
 
+class MailDisconnect(BaseModel):
+    programme: str = ""
+    account_id: str
+
+
+class MailAccountUpdate(BaseModel):
+    programme: str = ""
+    account_id: str
+    display_name: str | None = None
+    daily_limit: int | None = None
+    recipient_allowlist: list[str] | None = None
+
+
 @app.get("/api/programmes")
 def programmes():
     with scoped(None):
@@ -288,12 +301,12 @@ def mail_state(programme: str = ""):
     with scoped(pid):
         st = store()
         return {
-            "accounts": mailinfra.list_accounts(st),
-            "routes": mailinfra.list_routes(st),
+            "accounts": mailinfra.list_accounts(st, programme_id=pid),
+            "routes": mailinfra.list_routes(st, programme_id=pid),
             "sync_states": mailinfra.sync_states(st),
             "outbox": mailinfra.list_outbox(st, programme_id=pid, limit=300),
             "inbox": mailinfra.list_inbox(st, programme_id=pid, limit=200),
-            "events": mailinfra.list_events(st, limit=200),
+            "events": mailinfra.list_events(st, programme_id=pid, limit=200),
             "suppressions": mailinfra.list_suppressions(st, programme_id=pid),
         }
 
@@ -313,6 +326,39 @@ def mail_retry(body: MailRetry):
     if row is None:
         raise HTTPException(404, f"unknown outbox id {body.id!r}")
     return row
+
+
+def _mail_account_scoped(account_id, pid):
+    """Fetch an account, enforcing programme visibility (own + global)."""
+    acct = mailinfra.get_account(store(), account_id)
+    if acct is None or (pid and acct.get("programme_id") not in (None, pid)):
+        raise HTTPException(404, f"unknown mail account {account_id!r}")
+    return acct
+
+
+@app.post("/api/mail/disconnect")
+def mail_disconnect(body: MailDisconnect):
+    pid = body.programme or None
+    if pid:
+        programme_or_404(pid)
+    _mail_account_scoped(body.account_id, pid)
+    acct = mailinfra.disconnect_account(store(), body.account_id)
+    if acct is None:
+        raise HTTPException(404, f"unknown mail account {body.account_id!r}")
+    return acct
+
+
+@app.post("/api/mail/account")
+def mail_account_update(body: MailAccountUpdate):
+    pid = body.programme or None
+    if pid:
+        programme_or_404(pid)
+    _mail_account_scoped(body.account_id, pid)
+    acct = mailinfra.update_account(
+        store(), body.account_id, display_name=body.display_name,
+        daily_limit=body.daily_limit,
+        recipient_allowlist=body.recipient_allowlist)
+    return acct
 
 
 @app.get("/api/mail/oauth/start")
@@ -410,8 +456,8 @@ async function refresh(){
   s.audit.slice(-100).reverse().map(a=>`<tr><td>${esc(a.created)}</td><td>${esc(a.agent)}</td><td>${esc(a.tool)}</td><td>${a.result.status}</td></tr>`).join('')+'</table>';
  const m=await (await fetch('/api/mail?programme='+prog.value)).json();
  mail.innerHTML=
-  '<h3>Mailboxes</h3><table><tr><th>email</th><th>name</th><th>status</th><th>programme</th><th>last sync</th></tr>'+
-  (m.accounts||[]).map(a=>`<tr><td>${esc(a.email)}</td><td>${esc(a.display_name)}</td><td>${esc(a.status)}</td><td>${esc(a.programme_id||'')}</td><td>${esc(a.last_sync_at||'')}</td></tr>`).join('')+'</table>'+
+  '<h3>Mailboxes</h3><table><tr><th>email</th><th>name</th><th>status</th><th>programme</th><th>last sync</th><th></th></tr>'+
+  (m.accounts||[]).map(a=>`<tr><td>${esc(a.email)}</td><td>${esc(a.display_name)}</td><td>${esc(a.status)}</td><td>${esc(a.programme_id||'global')}</td><td>${esc(a.last_sync_at||'')}</td><td>${a.status=='connected'?`<button onclick="if(confirm('Disconnect ${esc(a.email)}? History is kept.'))post('/api/mail/disconnect',{programme:prog.value,account_id:'${a.id}'})">Disconnect</button>`:''}</td></tr>`).join('')+'</table>'+
   '<h3>Routes</h3><table><tr><th>agent</th><th>programme</th><th>mailbox</th></tr>'+
   (m.routes||[]).map(r=>`<tr><td>${esc(r.agent)}</td><td>${esc(r.programme_id||'global')}</td><td>${esc(r.email||r.mail_account_id)}</td></tr>`).join('')+'</table>'+
   '<h3>Outbox</h3><table><tr><th>to</th><th>subject</th><th>status</th><th>attempts</th><th>sender</th><th>error</th><th></th></tr>'+
