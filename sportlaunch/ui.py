@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
+from . import mail as mailinfra
 from .adapters import Live, Simulator
 from .engine import Engine
 from .policy import decide
@@ -95,6 +96,16 @@ class Answer(BaseModel):
 class Event(BaseModel):
     programme: str
     text: str
+
+
+class MailRoute(BaseModel):
+    programme: str = ""
+    agent: str
+    account_id: str = ""
+
+
+class MailRetry(BaseModel):
+    id: str
 
 
 @app.get("/api/programmes")
@@ -269,6 +280,40 @@ def answer(body: Answer):
     return {"ok": True}
 
 
+@app.get("/api/mail")
+def mail_state(programme: str = ""):
+    """Mailbox fleet, agent routing, outbox, inbox and suppressions."""
+    pid = programme or None
+    with scoped(pid):
+        st = store()
+        return {
+            "accounts": mailinfra.list_accounts(st),
+            "routes": mailinfra.list_routes(st),
+            "sync_states": mailinfra.sync_states(st),
+            "outbox": mailinfra.list_outbox(st, programme_id=pid, limit=300),
+            "inbox": mailinfra.list_inbox(st, programme_id=pid, limit=200),
+            "events": mailinfra.list_events(st, limit=200),
+            "suppressions": mailinfra.list_suppressions(st, programme_id=pid),
+        }
+
+
+@app.post("/api/mail/route")
+def mail_route(body: MailRoute):
+    programme_or_404(body.programme) if body.programme else None
+    acct = body.account_id or None
+    if acct and not mailinfra.get_account(store(), acct):
+        raise HTTPException(404, f"unknown mail account {acct!r}")
+    return mailinfra.set_route(store(), body.agent, acct, body.programme or None)
+
+
+@app.post("/api/mail/retry")
+def mail_retry(body: MailRetry):
+    row = mailinfra.retry_outbox(store(), body.id)
+    if row is None:
+        raise HTTPException(404, f"unknown outbox id {body.id!r}")
+    return row
+
+
 @app.post("/api/event")
 def event(body: Event):
     programme_or_404(body.programme)
@@ -302,6 +347,7 @@ h2{border-bottom:1px solid #ccc}
 <section><h2>Tasks</h2><div id=tasks></div></section>
 <section><h2>Interactions</h2><div id=interactions></div></section>
 <section><h2>Audit log</h2><div id=audit></div></section>
+<section><h2>Mail</h2><div id=mail></div></section>
 <section><h2>Inject event</h2>
 <input id=eventtext placeholder='e.g. "Demo Coach A has cancelled"'>
 <button onclick="post('/api/event',{programme:prog.value,text:eventtext.value})">Send</button></section>
@@ -328,6 +374,18 @@ async function refresh(){
   s.interactions.slice(-50).reverse().map(i=>`<tr><td>${i.direction}</td><td>${esc(i.source)}</td><td>${esc(i.text)}</td><td>${esc(i.task)}</td></tr>`).join('')+'</table>';
  audit.innerHTML='<table><tr><th>time</th><th>agent</th><th>tool</th><th>status</th></tr>'+
   s.audit.slice(-100).reverse().map(a=>`<tr><td>${esc(a.created)}</td><td>${esc(a.agent)}</td><td>${esc(a.tool)}</td><td>${a.result.status}</td></tr>`).join('')+'</table>';
+ const m=await (await fetch('/api/mail?programme='+prog.value)).json();
+ mail.innerHTML=
+  '<h3>Mailboxes</h3><table><tr><th>email</th><th>name</th><th>status</th><th>programme</th><th>last sync</th></tr>'+
+  (m.accounts||[]).map(a=>`<tr><td>${esc(a.email)}</td><td>${esc(a.display_name)}</td><td>${esc(a.status)}</td><td>${esc(a.programme_id||'')}</td><td>${esc(a.last_sync_at||'')}</td></tr>`).join('')+'</table>'+
+  '<h3>Routes</h3><table><tr><th>agent</th><th>programme</th><th>mailbox</th></tr>'+
+  (m.routes||[]).map(r=>`<tr><td>${esc(r.agent)}</td><td>${esc(r.programme_id||'global')}</td><td>${esc(r.email||r.mail_account_id)}</td></tr>`).join('')+'</table>'+
+  '<h3>Outbox</h3><table><tr><th>to</th><th>subject</th><th>status</th><th>attempts</th><th>sender</th><th>error</th><th></th></tr>'+
+  (m.outbox||[]).slice(0,50).map(o=>`<tr class=${o.status=='sent'?'done':o.status=='delivery_failed'?'failed':''}><td>${esc(o.recipient)}</td><td>${esc(o.subject)}</td><td>${esc(o.status)}</td><td>${o.attempts}</td><td>${esc((m.accounts.find(a=>a.id==o.mail_account_id)||{}).email||'')}</td><td><small>${esc(o.last_error||'')}</small></td><td>${['delivery_failed','unknown'].includes(o.status)?`<button onclick="post('/api/mail/retry',{id:'${o.id}'})">Retry</button>`:''}</td></tr>`).join('')+'</table>'+
+  '<h3>Inbox</h3><table><tr><th>from</th><th>subject</th><th>class</th><th>status</th><th>correlation</th></tr>'+
+  (m.inbox||[]).slice(0,30).map(i=>`<tr><td>${esc(i.sender)}</td><td>${esc(i.subject)}</td><td>${esc(i.classification)}</td><td>${esc(i.status)}</td><td>${esc(i.correlation||'')}</td></tr>`).join('')+'</table>'+
+  '<h3>Suppressions</h3><table><tr><th>email</th><th>reason</th></tr>'+
+  (m.suppressions||[]).map(x=>`<tr><td>${esc(x.email)}</td><td>${esc(x.reason)}</td></tr>`).join('')+'</table>';
 }
 async function init(){
  const ps=await (await fetch('/api/programmes')).json();

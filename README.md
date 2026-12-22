@@ -79,16 +79,38 @@ Scopes are limited to `gmail.send` + `gmail.readonly`.
 
 ### Two-way mail
 
-- Outgoing mail carries `[SL:<task-id>]` and a unique RFC `Message-ID`; the interaction
-  record stores `gmail_message_id`, `gmail_thread_id`, `rfc_message_id` and the campaign id.
-- `poll()` syncs via the Gmail `historyId` cursor (stored in the DB), so each message is
-  imported once; a 404/expired cursor triggers a rescan and dedupe by message id.
-- Replies are correlated by thread id, then `In-Reply-To`/`References`, then the
-  contact+task hint. The sender must match the expected contact's email — anything else
-  is written to `quarantine` and never wakes a task. Auto-replies and delivery failures
-  are labelled `auto` and recorded without waking the agent.
-- `python -m sportlaunch worker --interval 60` runs a background loop that polls the
-  inbox, fires follow-ups and resumes waiting tasks. `resume` still works manually.
+All outbound mail flows through the durable outbox — agents never call a mail
+provider directly:
+
+`agent tool -> campaign approval -> email_outbox (queued) -> worker claim -> provider -> sent / failed / unknown`
+
+- `mail_accounts` holds each connected mailbox (OAuth token JSON stored in a
+  `0600` file under `~/.config/sportlaunch/mail/`, optionally Fernet-encrypted
+  with `SPORTLAUNCH_CREDENTIAL_KEY`; the DB stores only the path).
+- `agent_mailbox_routes` maps agent (or `default`) + programme to a mailbox;
+  the resolved sender is part of the campaign approval digest, so a message
+  approved for one sender can never go out from another.
+- `python -m sportlaunch mail-connect --name venue` connects an extra Gmail
+  account; `mail-accounts`, `mail-route --agent venue --account mail-xxx`
+  (`--programme` scopes it), `mail-disconnect <id>` (revokes, keeps history),
+  `mail-outbox`, `mail-retry <id>` manage the fleet. The web UI shows the same
+  under **Mail**.
+- The worker claims `queued` rows with an atomic conditional UPDATE (safe for
+  concurrent workers), retries transient errors with backoff, parks ambiguous
+  outcomes in `unknown` and reconciles them against Gmail (`rfc822msgid:`)
+  before any retry — never a blind resend.
+- Inbound: each account has its own `mail_sync_states` history cursor;
+  messages are persisted to `email_inbox_messages` (received -> parsed ->
+  correlated -> processed) with per-account dedupe, recursive MIME parsing and
+  human/auto/bounce classification. Correlation order is exact RFC
+  `In-Reply-To`/`References`, then thread id + expected sender (ambiguous
+  threads are quarantined). Bounces and auto-replies never wake a task.
+- `python -m sportlaunch mail-worker --interval 15` runs the dedicated
+  delivery+inbox loop as a separate supervised process; `python -m
+  sportlaunch.email_worker` does the same. `worker` still runs the engine loop.
+
+Scopes are limited to `gmail.send` + `gmail.readonly`; production use needs
+Google OAuth verification for those scopes.
 
 ### Outreach campaigns
 

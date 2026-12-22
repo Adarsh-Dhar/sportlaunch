@@ -2,7 +2,6 @@
 import base64, json, os, re, ssl, urllib.parse, urllib.request, uuid
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
-from email.utils import parseaddr
 
 from .policy import Blocked
 
@@ -271,97 +270,11 @@ class Live:
                 "rfc_message_id": rfc_id,
                 "sent_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 
-    def _header(self, headers, name):
-        for h in headers:
-            if h["name"].lower() == name.lower():
-                return h["value"]
-        return ""
-
-    def _body_text(self, payload):
-        plain, html = None, None
-        parts = payload.get("parts") or [payload]
-        for p in parts:
-            data = (p.get("body") or {}).get("data")
-            if not data:
-                continue
-            text = base64.urlsafe_b64decode(data).decode(errors="replace")
-            if p.get("mimeType") == "text/plain" and plain is None:
-                plain = text
-            elif p.get("mimeType") == "text/html" and html is None:
-                html = text
-        return (plain if plain is not None else _strip_html(html or ""))[:4000]
-
-    def _sync_messages(self):
-        """All message ids after the stored historyId cursor (full resync on 404)."""
-        svc = self._gmail()
-        sync = self.store.get("gmail-sync") or self.store.add("gmail-sync", id="gmail-sync", history_id="")
-        ids = []
-        cursor = sync.get("history_id")
-        if cursor:
-            try:
-                page = svc.users().history().list(
-                    userId="me", startHistoryId=cursor, historyTypes=["messageAdded"]).execute()
-                for h in page.get("history", []):
-                    for m in h.get("messagesAdded", []):
-                        ids.append(m["message"]["id"])
-                token = page.get("nextPageToken")
-                while token:
-                    page = svc.users().history().list(
-                        userId="me", startHistoryId=cursor, historyTypes=["messageAdded"],
-                        pageToken=token).execute()
-                    for h in page.get("history", []):
-                        for m in h.get("messagesAdded", []):
-                            ids.append(m["message"]["id"])
-                    token = page.get("nextPageToken")
-                new_cursor = page.get("historyId", cursor)
-            except Exception:
-                ids, new_cursor = [], ""
-        if not cursor or not ids and new_cursor == "":
-            # First run or cursor expired: pick up recent tagged mail; dedupe prevents repeats.
-            page = svc.users().messages().list(userId="me", q='subject:"[SL:"', maxResults=100).execute()
-            ids = [m["id"] for m in page.get("messages", [])]
-            profile = svc.users().getProfile(userId="me").execute()
-            new_cursor = profile.get("historyId", cursor)
-        self.store.update("gmail-sync", history_id=new_cursor or cursor)
-        return ids
-
     def poll(self):
-        """Import new replies as events. Each Gmail message is processed once."""
-        svc = self._gmail()
-        me = self._me()
-        for mid in self._sync_messages():
-            marker = f"gmail-{mid}"
-            if self.store.get(marker):
-                continue
-            try:
-                msg = svc.users().messages().get(userId="me", id=mid, format="full").execute()
-            except Exception:
-                self.store.add("gmail_msg", id=marker, skipped="unavailable")   # deleted/inaccessible
-                continue
-            self.store.add("gmail_msg", id=marker, thread_id=msg.get("threadId"))
-            payload = msg.get("payload", {})
-            headers = payload.get("headers", [])
-            sender = parseaddr(self._header(headers, "From"))[1].lower()
-            subject = self._header(headers, "Subject")
-            thread_id = msg.get("threadId")
-            if sender == me:
-                continue
-            # Relevant if the subject carries our tag or the thread matches a message we sent.
-            tagged = "[SL:" in subject
-            threaded = bool(thread_id) and bool(self.store.find("interaction", direction="out",
-                                                                 gmail_thread_id=thread_id))
-            if not tagged and not threaded:
-                continue
-            auto = bool(self._header(headers, "Auto-Submitted") not in ("", "no")
-                        or self._header(headers, "Precedence").lower() in ("bulk", "junk", "auto_reply")
-                        or "mailer-daemon" in sender or "postmaster" in sender)
-            task = subject.split("[SL:")[-1].split("]")[0] if "[SL:" in subject else ""
-            in_reply_to = self._header(headers, "In-Reply-To")
-            references = self._header(headers, "References")
-            self.store.add("event", source=sender, text=self._body_text(payload), task=task,
-                           contact="", thread_id=thread_id,
-                           in_reply_to=in_reply_to, references=references,
-                           gmail_message_id=mid, auto=auto, handled=False, simulated=False)
+        """Sync every connected mailbox (per-account history cursors, durable
+        ingestion, dedupe) then return unhandled events for the engine to route."""
+        from . import mail
+        mail.sync_inbound(self.store)
         return self.store.find("event", handled=False)
 
     def notify(self, to, subject, body):

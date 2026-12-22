@@ -149,22 +149,40 @@ class Engine:
     def _correlate(self, e):
         """Find the outgoing interaction a reply belongs to. Returns (interaction, "") or (None, reason).
 
-        Order: Gmail thread id, then RFC In-Reply-To/References, then the contact+task hint
-        used by the simulator. The sender must match the expected contact's email.
+        Priority: exact RFC Message-ID via In-Reply-To/References, then the
+        Gmail thread id restricted to the expected sender (ambiguous threads are
+        quarantined, never guessed), then the contact+task hint used by the
+        simulator. The sender must match the expected contact's email.
         """
         out = None
-        if e.get("thread_id"):
-            found = self.store.find("interaction", direction="out", gmail_thread_id=e["thread_id"])
-            if found:
-                out = found[-1]
-        if out is None:
-            refs = set()
-            for h in (e.get("references") or "", e.get("in_reply_to") or ""):
-                refs.update(x.strip().strip("<>") for x in h.split() if x.strip())
-            if refs:
-                for i in self.store.find("interaction", direction="out"):
-                    if (i.get("rfc_message_id") or "").strip("<>") in refs:
-                        out = i
+        refs = set()
+        for h in (e.get("references") or "", e.get("in_reply_to") or ""):
+            refs.update(x.strip().strip("<>") for x in h.split() if x.strip())
+        if refs:
+            matches = [i for i in self.store.find("interaction", direction="out")
+                       if (i.get("rfc_message_id") or "").strip("<>") in refs]
+            if matches:
+                out = matches[-1]
+        if out is None and e.get("thread_id"):
+            cands = self.store.find("interaction", direction="out",
+                                    gmail_thread_id=e["thread_id"])
+            sender = (e.get("source") or "").lower()
+            verified = []
+            for c in cands:
+                contact = self.store.get(c.get("contact") or "")
+                if contact and (contact.get("email") or "").lower() == sender:
+                    verified.append(c)
+            pool = verified or cands
+            if len(pool) == 1:
+                out = pool[0]
+            elif len(pool) > 1:
+                open_tasks = [c for c in pool
+                              if (self.store.get(c.get("task") or "") or {}).get("status")
+                              in ("waiting", "pending", "running")]
+                if len(open_tasks) == 1:
+                    out = open_tasks[0]
+                else:
+                    return None, "ambiguous thread match"
         if out is None and e.get("contact"):
             cands = self.store.find("interaction", direction="out", contact=e["contact"])
             if e.get("task"):

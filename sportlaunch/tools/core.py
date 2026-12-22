@@ -320,12 +320,20 @@ def find_contacts(name: str, category: str) -> dict:
 
 
 def dispatch(contact_id, subject, body):
-    """Shared outbound path used by every tool that sends something."""
+    """Shared outbound path used by every tool that sends something.
+
+    Agents never talk to a mail provider directly: the approved message is
+    written to the durable outbox and delivered by the mail worker (drained
+    inline here so the result is immediately visible; the dedicated worker
+    picks up anything left queued after a crash)."""
+    from .. import mail
     c = RT.store.get(contact_id)
     if not c or "email" not in c:
         raise Blocked("contact_id must come from find_contacts or upsert_contact")
     if c["opted_out"]:
         raise Blocked("Contact has opted out.")
+    if mail.is_suppressed(RT.store, c["email"]):
+        raise Blocked("Recipient is suppressed (opt-out or bounce).")
     if c["role"] == "guardian" and AGENT.get() != "safeguarding":
         raise Blocked("Only the safeguarding agent contacts guardians.")
     name, args = CALL.get()
@@ -346,11 +354,21 @@ def dispatch(contact_id, subject, body):
     if len(sent) >= camp["max_messages"]:
         raise Blocked("Approved campaign message limit reached.")
     sport = "cricket" if "cricket" in (RT.store.find("programme") or [{}])[0].get("goal", "").lower() else "football"
-    ids = RT.adapter.send(c["email"], subject, body, {"category": c["category"], "name": c["name"],
-                                                    "task": TASK.get(), "contact": contact_id,
-                                                    "campaign": cid, "sport": sport}) or {}
-    return RT.store.add("interaction", direction="out", contact=contact_id, subject=subject,
-                        body=body, task=TASK.get(), campaign=cid, simulated=RT.adapter.simulated, **ids)
+    context = {"category": c["category"], "name": c["name"], "task": TASK.get(),
+               "contact": contact_id, "campaign": cid, "sport": sport}
+    try:
+        row = mail.enqueue(RT.store, contact=c, subject=subject, body=body,
+                           campaign=camp, task_id=TASK.get() or "",
+                           agent=AGENT.get(), context=context)
+    except mail.OutboundBlocked as exc:
+        raise Blocked(str(exc))
+    mail.process_outbox(RT.store)
+    row = mail.get_outbox(RT.store, row["id"])
+    if row.get("interaction_id"):
+        return RT.store.get(row["interaction_id"])
+    return {"outbox_id": row["id"], "status": row["status"], "queued": True,
+            "note": "Message is in the durable outbox; delivery is pending or failed "
+                    "(see mail-outbox)."}
 
 
 @tool(2)

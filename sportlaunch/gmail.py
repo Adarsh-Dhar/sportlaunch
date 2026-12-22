@@ -1,4 +1,17 @@
-"""Gmail API OAuth 2.0. Tokens live outside the repo; never commit them."""
+"""Gmail API OAuth 2.0. Tokens live outside the repo; never commit them.
+
+Two credential layouts are supported:
+
+- Legacy single mailbox: ``GMAIL_TOKEN_PATH`` (default
+  ``~/.config/sportlaunch/gmail_token.json``), used by ``gmail-auth`` and by
+  accounts whose ``credential_path`` is NULL.
+- Multi-mailbox: one token file per ``mail_accounts`` row under
+  ``~/.config/sportlaunch/mail/<account-id>.json`` (mode 0600). When
+  ``SPORTLAUNCH_CREDENTIAL_KEY`` is set the file contents are Fernet-encrypted;
+  generate a key with::
+
+      python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+"""
 import json, os
 from pathlib import Path
 
@@ -8,7 +21,10 @@ SCOPES = [
 ]
 
 TOKEN_PATH = Path(os.environ.get("GMAIL_TOKEN_PATH", Path.home() / ".config" / "sportlaunch" / "gmail_token.json"))
+MAIL_DIR = Path(os.environ.get("SPORTLAUNCH_MAIL_DIR", Path.home() / ".config" / "sportlaunch" / "mail"))
 CLIENT_SECRET_PATH = os.environ.get("GMAIL_CLIENT_SECRET_FILE", "")
+
+ENC_PREFIX = "enc:"
 
 
 def _flow():
@@ -17,6 +33,38 @@ def _flow():
         raise RuntimeError("Set GMAIL_CLIENT_SECRET_FILE to the OAuth client JSON downloaded from Google Cloud.")
     return InstalledAppFlow.from_client_secrets_file(CLIENT_SECRET_PATH, SCOPES)
 
+
+# -- credential file encryption ----------------------------------------------
+
+def _fernet():
+    key = os.environ.get("SPORTLAUNCH_CREDENTIAL_KEY", "")
+    if not key:
+        return None
+    from cryptography.fernet import Fernet
+    return Fernet(key.encode() if isinstance(key, str) else key)
+
+
+def _write_secret(path: Path, payload: str):
+    """Write token material with 0600 perms, Fernet-encrypted when a key is set."""
+    f = _fernet()
+    if f is not None:
+        payload = ENC_PREFIX + f.encrypt(payload.encode()).decode()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(payload)
+    os.chmod(path, 0o600)
+
+
+def _read_secret(path: Path) -> str:
+    raw = Path(path).read_text()
+    if raw.startswith(ENC_PREFIX):
+        f = _fernet()
+        if f is None:
+            raise RuntimeError("Credential file is encrypted but SPORTLAUNCH_CREDENTIAL_KEY is not set.")
+        return f.decrypt(raw[len(ENC_PREFIX):].encode()).decode()
+    return raw
+
+
+# -- legacy single-account flow (unchanged behaviour) -------------------------
 
 def start_gmail_oauth(port: int = 0) -> str:
     """Begin authorisation; returns the URL the human must open."""
@@ -27,26 +75,23 @@ def start_gmail_oauth(port: int = 0) -> str:
 def complete_gmail_oauth(port: int = 0) -> dict:
     """Finish authorisation (run after the human approves) and store tokens."""
     flow = _flow()
-    # Re-run the flow; InstalledAppFlow caches state in the instance, so for the
-    # CLI we accept the redirect URL or use the local-server flow directly.
     creds = flow.run_local_server(port=port, prompt="consent",
                                   authorization_prompt_message="Open this URL to authorise SportLaunch:")
     TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
-    TOKEN_PATH.write_text(creds.to_json())
-    os.chmod(TOKEN_PATH, 0o600)
+    _write_secret(TOKEN_PATH, creds.to_json())
     return get_gmail_connection()
 
 
-def _credentials():
+def _credentials(path=None):
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
-    if not TOKEN_PATH.exists():
+    token_path = Path(path) if path else TOKEN_PATH
+    if not token_path.exists():
         raise RuntimeError("Gmail is not authorised. Run `python -m sportlaunch gmail-auth` first.")
-    creds = Credentials.from_authorized_user_file(str(TOKEN_PATH), SCOPES)
+    creds = Credentials.from_authorized_user_info(json.loads(_read_secret(token_path)), SCOPES)
     if creds.expired and creds.refresh_token:
         creds.refresh(Request())
-        TOKEN_PATH.write_text(creds.to_json())
-        os.chmod(TOKEN_PATH, 0o600)
+        _write_secret(token_path, creds.to_json())
     if not creds.valid:
         raise RuntimeError("Gmail token is invalid; re-run `python -m sportlaunch gmail-auth`.")
     return creds
@@ -84,7 +129,71 @@ def disconnect_gmail() -> dict:
     return {"connected": False}
 
 
-def build_service():
+def build_service(path=None):
     """An authorised Gmail API service, refreshing the token when needed."""
     from googleapiclient.discovery import build
-    return build("gmail", "v1", credentials=_credentials(), cache_discovery=False)
+    return build("gmail", "v1", credentials=_credentials(path), cache_discovery=False)
+
+
+# -- multi-mailbox accounts ---------------------------------------------------
+
+def credential_path_for(account_id: str) -> Path:
+    return MAIL_DIR / f"{account_id}.json"
+
+
+def build_service_for_account(account) -> object:
+    """Gmail service for a mail_accounts row (dict or ORM object)."""
+    cred_path = getattr(account, "credential_path", None) or \
+        (account.get("credential_path") if isinstance(account, dict) else None)
+    if not cred_path:
+        cred_path = str(credential_path_for(account_id_of(account)))
+    return build_service(path=cred_path)
+
+
+def account_id_of(account) -> str:
+    return getattr(account, "id", None) or (account.get("id") if isinstance(account, dict) else "")
+
+
+def connect_account(store, display_name: str = "", programme_id: str | None = None) -> dict:
+    """Run the installed-app OAuth flow for one additional mailbox and register
+    it as a mail_accounts row. Returns the account dict."""
+    from . import mail as _mail  # deferred: mail imports gmail lazily too
+    creds = _flow().run_local_server(
+        port=0, prompt="consent",
+        authorization_prompt_message="Open this URL to authorise this SportLaunch mailbox:")
+    service = _service_from_creds(creds)
+    profile = service.users().getProfile(userId="me").execute()
+    email = (profile.get("emailAddress") or "").lower()
+    if not email:
+        raise RuntimeError("Google did not return a mailbox address for these credentials.")
+    account_id = _mail.register_account(
+        store, email=email, display_name=display_name or email,
+        credential_blob=creds.to_json(), granted_scopes=list(creds.scopes or SCOPES),
+        programme_id=programme_id)
+    return _mail.get_account(store, account_id)
+
+
+def _service_from_creds(creds):
+    from googleapiclient.discovery import build
+    return build("gmail", "v1", credentials=creds, cache_discovery=False)
+
+
+def revoke_account(account) -> dict:
+    """Revoke the grant and remove local token material for one account."""
+    cred_path = getattr(account, "credential_path", None) or \
+        (account.get("credential_path") if isinstance(account, dict) else None)
+    path = Path(cred_path) if cred_path else credential_path_for(account_id_of(account))
+    try:
+        if path.exists():
+            creds = _credentials(path=path)
+            import requests
+            requests.post("https://oauth2.googleapis.com/revoke",
+                          params={"token": creds.token}, timeout=15)
+    except Exception:
+        pass
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError:
+        pass
+    return {"revoked": True}

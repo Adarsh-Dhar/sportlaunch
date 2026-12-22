@@ -152,6 +152,27 @@ def main():
     e.add_argument("text")
     for name in ("gmail-auth", "gmail-status", "gmail-disconnect"):
         sub.add_parser(name)
+    mc = sub.add_parser("mail-connect", help="connect an additional Gmail mailbox")
+    mc.add_argument("--name", default="", help="display name / department label")
+    mc.add_argument("--programme", dest="mail_programme", default="",
+                    help="owning programme id (default: unscoped/global)")
+    sub.add_parser("mail-accounts", help="list connected mailboxes")
+    mr = sub.add_parser("mail-route", help="route an agent (or 'default') to a mailbox")
+    mr.add_argument("--agent", required=True)
+    mr.add_argument("--account", required=True, help="mail account id ('none' clears)")
+    mr.add_argument("--programme", dest="route_programme", default="",
+                    help="programme id (default: global route)")
+    md = sub.add_parser("mail-disconnect", help="revoke a mailbox (keeps audit history)")
+    md.add_argument("id")
+    mo = sub.add_parser("mail-outbox", help="list outbox messages")
+    mo.add_argument("--status", default="", choices=["", "queued", "sending", "sent",
+                                                     "delivery_failed", "unknown"])
+    mo.add_argument("--limit", type=int, default=50)
+    mrt = sub.add_parser("mail-retry", help="requeue a failed/unknown outbox message")
+    mrt.add_argument("id")
+    mw = sub.add_parser("mail-worker", help="run the dedicated mail worker loop")
+    mw.add_argument("--interval", type=int, default=15)
+    mw.add_argument("--once", action="store_true")
     m = sub.add_parser("migrate", help="apply Alembic migrations to DATABASE_URL")
     m.add_argument("--db", dest="migrate_db", help="SQLite file to migrate instead of DATABASE_URL")
     i = sub.add_parser("import-sqlite", help="import legacy *.db files into the database")
@@ -192,6 +213,62 @@ def main():
     if args.cmd == "gmail-disconnect":
         from . import gmail
         print(json.dumps(gmail.disconnect_gmail(), indent=2))
+        return
+
+    # -- mailbox management commands (need a Store but no engine) -------------
+    if args.cmd in ("mail-connect", "mail-accounts", "mail-route",
+                    "mail-disconnect", "mail-outbox", "mail-retry", "mail-worker"):
+        from . import mail as _mail
+        store = Store(args.db)
+        if args.cmd == "mail-connect":
+            from . import gmail
+            acct = gmail.connect_account(store, display_name=args.name,
+                                         programme_id=args.mail_programme or None)
+            print(json.dumps({"connected": True, **(acct or {})}, indent=2, default=str))
+        elif args.cmd == "mail-accounts":
+            print(json.dumps(_mail.list_accounts(store), indent=2, default=str))
+        elif args.cmd == "mail-route":
+            acct = None if args.account in ("", "none") else args.account
+            print(json.dumps(_mail.set_route(
+                store, args.agent, acct, args.route_programme or None), indent=2))
+        elif args.cmd == "mail-disconnect":
+            from . import gmail
+            acct = _mail.get_account(store, args.id)
+            if not acct:
+                raise SystemExit(f"unknown mail account {args.id!r}")
+            gmail.revoke_account(acct)
+            s = store._sessions()
+            try:
+                from sportlaunch.models import MailAccount
+                row = s.get(MailAccount, args.id)
+                if row is not None:
+                    row.status = "revoked"
+                    s.commit()
+            finally:
+                s.close()
+            print(json.dumps({"disconnected": args.id}, indent=2))
+        elif args.cmd == "mail-outbox":
+            print(json.dumps(_mail.list_outbox(store, status=args.status or None,
+                                               limit=args.limit),
+                             indent=2, default=str))
+        elif args.cmd == "mail-retry":
+            row = _mail.retry_outbox(store, args.id)
+            if row is None:
+                raise SystemExit(f"unknown outbox id {args.id!r}")
+            print(json.dumps(row, indent=2, default=str))
+        elif args.cmd == "mail-worker":
+            from .email_worker import run_cycle
+            if args.once:
+                run_cycle(store)
+                print("cycle complete")
+            else:
+                import time
+                while True:
+                    try:
+                        run_cycle(store)
+                    except Exception as exc:
+                        print(f"mail worker cycle failed: {type(exc).__name__}: {exc}")
+                    time.sleep(args.interval)
         return
 
     store = Store(args.db)

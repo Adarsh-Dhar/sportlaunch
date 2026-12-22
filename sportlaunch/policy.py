@@ -7,6 +7,7 @@ R3 money/booking/terms (approval of the exact arguments), R4 human decision.
 import functools, hashlib, inspect, json
 from datetime import datetime, timedelta, timezone
 
+from . import mail
 from .runtime import AGENT, CALL, PROGRAMME, TASK, RT
 from .store import now
 
@@ -34,6 +35,14 @@ def execute(name, args):
     """Run an already authorised call exactly once, and audit it."""
     fn, tier = REGISTRY[name]
     key = _digest(name, args) if tier >= 2 else None
+    if tier == 2:
+        # The campaign (recipients + template + content + sender mailbox) is
+        # part of the action identity: the same tool call approved under a
+        # different campaign must actually run, not replay a cached result.
+        try:
+            key = _digest(name, args, campaign(args, name)["campaign_id"])
+        except Exception:
+            pass
     # Action ids are globally unique, so include the programme: identical calls
     # in two programmes must not collide on the same action record.
     pid = PROGRAMME.get() or "global"
@@ -108,8 +117,15 @@ def campaign(args, name):
     template_id = args.get("subject") or name
     version = _digest(name, args)
     body = args.get("body") or args.get("message") or args.get("proposal_text") or ""
+    # The sender mailbox is part of the approval digest: approving a campaign
+    # bound to mailbox A can never cover the same message sent from mailbox B.
+    sender = mail.resolve_sender(RT.store, agent=AGENT.get(),
+                                 programme_id=PROGRAMME.get()) \
+        if RT.store is not None else None
+    sender_id = (sender or {}).get("id") or "none"
     return {
-        "campaign_id": _digest("campaign", name, recipients, template_id, version),
+        "campaign_id": _digest("campaign", name, recipients, template_id, version,
+                               sender_id),
         "recipients": recipients,
         "approved_recipients": list(recipients),
         "approved_template_id": template_id,
@@ -120,6 +136,8 @@ def campaign(args, name):
         "max_messages": RT.max_campaign_messages,
         "expires_at": (datetime.now(timezone.utc) + timedelta(days=RT.campaign_days)).isoformat(timespec="seconds"),
         "approved_by": None,
+        "mail_account_id": (sender or {}).get("id"),
+        "sender_email": (sender or {}).get("email"),
     }
 
 
@@ -169,6 +187,10 @@ def _decide_scoped(a, approve):
     RT.store.update(approval_id, decision="approved" if approve else "rejected", decided=now())
     if approve and a.get("campaign"):
         RT.store.update(approval_id, campaign={**a["campaign"], "approved_by": "human"})
+        mail.record_campaign_approved(
+            RT.store, {**a["campaign"], "approved_by": "human"},
+            programme_id=a.get("programme_id") or PROGRAMME.get(),
+            task_id=a.get("task"), agent=a.get("agent"), tool=a.get("tool"))
     result = None
     if approve:
         token, ttoken = AGENT.set(a["agent"]), TASK.set(a["task"])
