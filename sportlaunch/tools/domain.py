@@ -721,7 +721,8 @@ def place_order(supplier: str, items: str, amount: float) -> dict:
     """Order goods or transport."""
     oid = f"order-{uuid.uuid4().hex[:8]}"
     with RT.store.tx():
-        order = RT.store.add("order", id=oid, supplier=supplier, items=items, amount=amount, status="ordered")
+        order = RT.store.add("order", id=oid, supplier=supplier, items=items, amount=amount,
+                             status="ordered", task=TASK.get())
         _commit(amount, f"order {supplier}", source_type="order", source_id=oid)
         return order
 
@@ -1549,8 +1550,10 @@ def calculate_impact() -> dict:
 
 @tool(1)
 def generate_report(title: str, text: str) -> dict:
-    """Store a report."""
-    return RT.store.add("report", title=title, text=text, simulated=RT.adapter.simulated)
+    """Store a report with the current calculate_impact() metrics snapshot
+    embedded, so the figures it claims are traceable to the database."""
+    return RT.store.add("report", title=title, text=text,
+                        metrics=calculate_impact()["data"], simulated=RT.adapter.simulated)
 
 
 # Registration
@@ -1694,7 +1697,8 @@ def reconcile_invoice(invoice_id: str, order_id: str) -> dict:
 @tool(1)
 def create_purchase_order(supplier: str, items: str, amount: float) -> dict:
     """Draft an order. Nothing is placed."""
-    return RT.store.add("po", supplier=supplier, items=items, amount=amount, status="draft")
+    return RT.store.add("po", supplier=supplier, items=items, amount=amount,
+                        status="draft", task=TASK.get())
 
 
 @tool(0)

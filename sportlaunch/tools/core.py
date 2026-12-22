@@ -135,15 +135,35 @@ def validate_task_completion(task_id):
             if bookings and not s.find("booking", status="confirmed"):
                 blockers.append("no booking has been confirmed")
     elif agent == "sponsorship":
-        for sp in s.find("sponsor"):
+        sponsors = s.find("sponsor")
+        for sp in sponsors:
             if sp.get("stage") in ("agreement_signed", "money_received") and not sp.get("amount"):
                 blockers.append(f"{sp['id']}: claims {sp['stage']} without a recorded amount")
+        if not sponsors:
+            blockers.append("no sponsor or grant prospects recorded")
+        else:
+            outreach = [i for i in s.find("interaction", direction="out")
+                        if i.get("task") == task_id
+                        or (s.get(i.get("contact") or "") or {}).get("category") == "sponsor"]
+            notes = [n for n in s.find("note")
+                     if (s.get(n.get("contact") or "") or {}).get("category") == "sponsor"]
+            if not outreach and not notes:
+                blockers.append("no sponsorship outreach recorded (no proposals sent or "
+                                "messages to funder contacts)")
     elif agent == "community":
-        if not s.find("organisation"):
+        orgs = s.find("organisation")
+        if not orgs:
             blockers.append("no organisation records exist to verify outreach against")
-        outreach = s.find("interaction", direction="out") + s.find("note")
-        if not outreach:
-            blockers.append("no outreach activity recorded (no messages sent or interactions logged)")
+        else:
+            org_cats = {o.get("category") for o in orgs if o.get("category")}
+            outreach = [i for i in s.find("interaction", direction="out")
+                        if i.get("task") == task_id
+                        or (s.get(i.get("contact") or "") or {}).get("category") in org_cats]
+            notes = [n for n in s.find("note")
+                     if (s.get(n.get("contact") or "") or {}).get("category") in org_cats]
+            if not outreach and not notes:
+                blockers.append("no outreach linked to the organisations or this task "
+                                "(no messages to their contacts or logged interactions)")
     elif agent == "tournament":
         if not tournaments:
             blockers.append("no tournament has teams or fixtures yet")
@@ -172,25 +192,37 @@ def validate_task_completion(task_id):
             blockers.append("invoices not reconciled to matching orders: " + ", ".join(mismatched))
     elif agent == "procurement":
         text = " ".join([task.get("objective") or ""] + list(task.get("notes") or [])).lower()
-        orders = s.find("order") + s.find("po")
+
+        def _task_scoped(rec):
+            # Orders/POs recorded under a different task do not count; records
+            # with no task are programme-level and count for any task.
+            return not rec.get("task") or rec.get("task") == task_id
+
+        orders = [o for o in (s.find("order") + s.find("po")) if _task_scoped(o)]
         quotes = [i for i in s.find("interaction", direction="out")
-                  if "quote" in (i.get("subject") or "").lower()]
+                  if "quote" in (i.get("subject") or "").lower()
+                  and (i.get("task") == task_id
+                       or (s.get(i.get("contact") or "") or {}).get("category") == "supplier")]
         suppliers = s.find("organisation", category="supplier")
         needs_purchase = any(w in text for w in ("order", "purchase", "buy", "procure", "deliver"))
         if needs_purchase and not orders:
             blockers.append("the task calls for a purchase but no order or purchase-order "
-                            "record exists")
+                            "record exists for this task")
         elif not orders and not quotes and not suppliers:
-            blockers.append("no procurement records (orders, purchase orders, supplier "
-                            "quote requests or supplier organisations)")
+            blockers.append("no procurement records for this task (orders, purchase orders, "
+                            "supplier quote requests or supplier organisations)")
     elif agent == "impact":
-        reports = [r for r in s.find("report") if (r.get("text") or "").strip()]
+        # A real impact report embeds the calculate_impact() metrics snapshot;
+        # free text containing a stray number is not evidence of calculated metrics.
+        reports = [r for r in s.find("report")
+                   if (r.get("text") or "").strip()
+                   and isinstance(r.get("metrics"), dict)
+                   and {"matches_completed", "approved_participants", "confirmed_bookings",
+                        "money_received", "budget", "committed", "remaining"}
+                       <= set(r["metrics"])]
         if not reports:
-            blockers.append("no impact report stored; calculate the metrics and save a "
-                            "report first")
-        elif not any(any(ch.isdigit() for ch in r.get("text") or "") for r in reports):
-            blockers.append("stored reports contain no calculated figures; regenerate the "
-                            "report with the computed metrics")
+            blockers.append("no impact report with a calculate_impact() metrics snapshot "
+                            "is stored; run calculate_impact and generate_report")
     elif agent == "safeguarding":
         named = set(scope)
         people = [p for p in s.find("participant")

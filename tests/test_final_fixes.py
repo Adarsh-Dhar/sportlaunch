@@ -246,6 +246,10 @@ def test_sponsorship_interest_is_not_blocked_but_funding_needs_amount(tmp_path):
     _programme(store)
     c = _contact(store, "s@x.org", category="sponsor")
     sp = domain.save_sponsor("S", c["id"], "fit")["data"]["id"]
+    # A prospect record alone is not enough: outreach must reach a funder.
+    _, task = _submit(store, "sponsorship")
+    assert task["status"] == "blocked"
+    _approve_if_needed(domain.submit_application(sp, "Please support our tournament"))
     store.update(sp, stage="interest_expressed")               # interest alone is fine
     _, task = _submit(store, "sponsorship")
     assert task["status"] == "done"
@@ -824,7 +828,13 @@ def test_community_done_requires_organisations_and_outreach(tmp_path):
     core.upsert_organisation("School", "school", "Pune")
     _, task = _submit(store, "community")
     assert task["status"] == "blocked"            # organisations alone are not outreach
-    c = _contact(store, "s@example.org")
+    # An unrelated outbound email (venue contact, different task) does not count.
+    unrelated = _contact(store, "v@example.org", category="venue")
+    _approve_if_needed(core.send_email(unrelated["id"], "hi", "there"))
+    _, task = _submit(store, "community")
+    assert task["status"] == "blocked"
+    # Outreach to the organisation's own contact category counts.
+    c = _contact(store, "s@example.org", category="school")
     _approve_if_needed(core.send_email(c["id"], "hi", "there"))
     _, task = _submit(store, "community")
     assert task["status"] == "done"
@@ -898,9 +908,86 @@ def test_impact_done_requires_report_with_metrics(tmp_path):
     _programme(store)
     _, task = _submit(store, "impact")
     assert task["status"] == "blocked"
-    domain.generate_report("impact", "participation grew strongly")
+    # Free text — even with numbers — is not a calculated metrics snapshot.
+    store.add("report", title="r", text="8 teams played 15 matches, INR 0 received")
     _, task = _submit(store, "impact")
-    assert task["status"] == "blocked"            # no calculated figures
-    domain.generate_report("impact", "8 teams, 15 matches completed, INR 0 received")
+    assert task["status"] == "blocked"
+    # generate_report embeds the real calculate_impact() snapshot.
+    domain.generate_report("impact", "first reporting pass")
+    rep = store.find("report", title="impact")[-1]
+    assert rep["metrics"]["matches_completed"] == 0
+    assert "remaining" in rep["metrics"]
     _, task = _submit(store, "impact")
     assert task["status"] == "done"
+
+
+def test_community_outreach_must_link_to_organisation_or_task(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    core.upsert_organisation("School", "school", "Pune")
+    # Outreach sent under a DIFFERENT task to an unrelated contact: not this task's work.
+    other = store.add("task", agent="venue", objective="book a ground", depends_on=[],
+                      status="running", notes=[], attempts=1, summary="")
+    unrelated = _contact(store, "v@example.org", category="venue")
+    token = TASK.set(other["id"])
+    try:
+        _approve_if_needed(core.send_email(unrelated["id"], "hi", "there"))
+    finally:
+        TASK.reset(token)
+    _, task = _submit(store, "community", objective="invite schools")
+    assert task["status"] == "blocked"
+    # Outreach sent under THIS task id counts as its own work.
+    token = TASK.set(task["id"])
+    try:
+        _approve_if_needed(core.send_email(unrelated["id"], "hi again", "there"))
+    finally:
+        TASK.reset(token)
+    token = TASK.set(task["id"])
+    try:
+        core.submit_result("done", "outreach done")
+    finally:
+        TASK.reset(token)
+    assert store.get(task["id"])["status"] == "done"
+
+
+def test_procurement_order_must_belong_to_task(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    domain.create_budget("all", 50000)
+    # An order placed under a different task does not satisfy this one.
+    other = store.add("task", agent="procurement", objective="old purchase", depends_on=[],
+                      status="done", notes=[], attempts=1, summary="")
+    token = TASK.set(other["id"])
+    try:
+        res = _approve_if_needed(domain.place_order("S", "kit", 100))
+    finally:
+        TASK.reset(token)
+    assert res["status"] == "succeeded"
+    _, task = _submit(store, "procurement", objective="order more kit")
+    assert task["status"] == "blocked"
+    # An order placed under THIS task does.
+    token = TASK.set(task["id"])
+    try:
+        _approve_if_needed(domain.place_order("S", "balls", 50))
+        core.submit_result("done", "ordered")
+    finally:
+        TASK.reset(token)
+    assert store.get(task["id"])["status"] == "done"
+
+
+def test_sponsorship_done_needs_prospect_and_outreach(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    _, task = _submit(store, "sponsorship")
+    assert task["status"] == "blocked"            # no prospects at all
+    c = _contact(store, "s@x.org", category="sponsor")
+    sp = domain.save_sponsor("S", c["id"], "fit")["data"]["id"]
+    _, task = _submit(store, "sponsorship")
+    assert task["status"] == "blocked"            # prospect but no outreach
+    _approve_if_needed(domain.submit_application(sp, "Please support us"))
+    token = TASK.set(task["id"])
+    try:
+        core.submit_result("done", "proposal sent")
+    finally:
+        TASK.reset(token)
+    assert store.get(task["id"])["status"] == "done"
