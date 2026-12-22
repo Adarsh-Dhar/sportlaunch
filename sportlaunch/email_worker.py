@@ -19,6 +19,7 @@ from .store import Store
 def run_cycle(store):
     mail.process_outbox(store)
     mail.reconcile_unknown(store)
+    mail.renew_watches(store)      # no-op unless GMAIL_PUBSUB_TOPIC is set
     mail.sync_inbound(store)
 
 

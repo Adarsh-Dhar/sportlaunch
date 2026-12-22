@@ -173,6 +173,13 @@ def main():
     mw = sub.add_parser("mail-worker", help="run the dedicated mail worker loop")
     mw.add_argument("--interval", type=int, default=15)
     mw.add_argument("--once", action="store_true")
+    mwt = sub.add_parser("mail-watch", help="register/renew Gmail Pub/Sub watches")
+    mwt.add_argument("account", nargs="?", default="", help="one account id (default: all)")
+    msp = sub.add_parser("mail-suppress", help="suppress an address (opt-out/bounce/complaint)")
+    msp.add_argument("email")
+    msp.add_argument("--reason", default="opt_out",
+                     choices=["opt_out", "hard_bounce", "complaint", "manual"])
+    msp.add_argument("--programme", dest="sup_programme", default="")
     m = sub.add_parser("migrate", help="apply Alembic migrations to DATABASE_URL")
     m.add_argument("--db", dest="migrate_db", help="SQLite file to migrate instead of DATABASE_URL")
     i = sub.add_parser("import-sqlite", help="import legacy *.db files into the database")
@@ -217,7 +224,8 @@ def main():
 
     # -- mailbox management commands (need a Store but no engine) -------------
     if args.cmd in ("mail-connect", "mail-accounts", "mail-route",
-                    "mail-disconnect", "mail-outbox", "mail-retry", "mail-worker"):
+                    "mail-disconnect", "mail-outbox", "mail-retry", "mail-worker",
+                    "mail-watch", "mail-suppress"):
         from . import mail as _mail
         store = Store(args.db)
         if args.cmd == "mail-connect":
@@ -256,6 +264,20 @@ def main():
             if row is None:
                 raise SystemExit(f"unknown outbox id {args.id!r}")
             print(json.dumps(row, indent=2, default=str))
+        elif args.cmd == "mail-watch":
+            if args.account:
+                print(json.dumps(_mail.register_watch(store, args.account),
+                                 indent=2, default=str))
+            else:
+                print(json.dumps(_mail.renew_watches(store), indent=2, default=str))
+        elif args.cmd == "mail-suppress":
+            from .runtime import PROGRAMME as _P
+            tok = _P.set(args.sup_programme or None)
+            try:
+                sid = _mail.suppress(store, args.email, reason=args.reason)
+            finally:
+                _P.reset(tok)
+            print(json.dumps({"suppressed": args.email, "id": sid}, indent=2))
         elif args.cmd == "mail-worker":
             from .email_worker import run_cycle
             if args.once:

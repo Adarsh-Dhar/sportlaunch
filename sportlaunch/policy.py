@@ -4,7 +4,7 @@ R0 read, R1 internal write, R2 outbound (approved once per OutreachCampaign:
 exact recipient + template + content version, capped and expiring),
 R3 money/booking/terms (approval of the exact arguments), R4 human decision.
 """
-import functools, hashlib, inspect, json
+import functools, hashlib, inspect, json, os
 from datetime import datetime, timedelta, timezone
 
 from . import mail
@@ -184,7 +184,9 @@ def _decide_scoped(a, approve):
     if a.get("expires_at") and a["expires_at"] <= now():
         RT.store.update(approval_id, decision="rejected", decided=now())
         raise ValueError("Approval expired; request a fresh one.")
-    RT.store.update(approval_id, decision="approved" if approve else "rejected", decided=now())
+    decided_by = os.environ.get("SPORTLAUNCH_OPERATOR", "human")
+    RT.store.update(approval_id, decision="approved" if approve else "rejected",
+                    decided=now(), decided_by=decided_by)
     if approve and a.get("campaign"):
         RT.store.update(approval_id, campaign={**a["campaign"], "approved_by": "human"})
         mail.record_campaign_approved(

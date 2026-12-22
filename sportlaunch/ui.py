@@ -6,8 +6,8 @@ Then open http://127.0.0.1:8000
 import argparse, asyncio, json, os, threading
 from contextlib import contextmanager
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel
 
 from . import mail as mailinfra
@@ -130,7 +130,8 @@ def approval_context(engine, a):
         camp = a["campaign"]
         ctx["campaign"] = {k: camp.get(k) for k in
                            ("recipients", "approved_recipients", "subject", "tool",
-                            "max_messages", "expires_at", "approved_by")}
+                            "max_messages", "expires_at", "approved_by",
+                            "mail_account_id", "sender_email")}
     try:
         if tool_name == "verify_safety_check":
             t, c = args.get("tournament"), args.get("check")
@@ -314,6 +315,34 @@ def mail_retry(body: MailRetry):
     return row
 
 
+@app.get("/api/mail/oauth/start")
+def mail_oauth_start(request: Request, programme: str = "", name: str = ""):
+    """Begin the hosted Gmail OAuth flow; returns the Google consent URL."""
+    from . import gmail
+    redirect_uri = str(request.base_url).rstrip("/") + "/api/mail/oauth/callback"
+    try:
+        url = gmail.web_authorization_url(store(), redirect_uri,
+                                          display_name=name,
+                                          programme_id=programme or None)
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+    return {"url": url}
+
+
+@app.get("/api/mail/oauth/callback")
+def mail_oauth_callback(code: str = "", state: str = "", error: str = ""):
+    if error:
+        return HTMLResponse(f"<h3>Gmail authorisation failed: {error}</h3>",
+                            status_code=400)
+    from . import gmail
+    try:
+        acct = gmail.web_exchange(store(), code, state)
+    except Exception as exc:
+        return HTMLResponse(f"<h3>Gmail authorisation failed: {exc}</h3>",
+                            status_code=400)
+    return RedirectResponse("/", status_code=303)
+
+
 @app.post("/api/event")
 def event(body: Event):
     programme_or_404(body.programme)
@@ -347,7 +376,12 @@ h2{border-bottom:1px solid #ccc}
 <section><h2>Tasks</h2><div id=tasks></div></section>
 <section><h2>Interactions</h2><div id=interactions></div></section>
 <section><h2>Audit log</h2><div id=audit></div></section>
-<section><h2>Mail</h2><div id=mail></div></section>
+<section><h2>Mail</h2>
+<div><button onclick="connectMail()">Connect Gmail mailbox</button>
+Route: agent <input id=routeagent placeholder="venue" style="width:8em">
+account <input id=routeacct placeholder="mail-..." style="width:10em">
+<button onclick="setRoute()">Set route</button></div>
+<div id=mail></div></section>
 <section><h2>Inject event</h2>
 <input id=eventtext placeholder='e.g. "Demo Coach A has cancelled"'>
 <button onclick="post('/api/event',{programme:prog.value,text:eventtext.value})">Send</button></section>
@@ -386,6 +420,13 @@ async function refresh(){
   (m.inbox||[]).slice(0,30).map(i=>`<tr><td>${esc(i.sender)}</td><td>${esc(i.subject)}</td><td>${esc(i.classification)}</td><td>${esc(i.status)}</td><td>${esc(i.correlation||'')}</td></tr>`).join('')+'</table>'+
   '<h3>Suppressions</h3><table><tr><th>email</th><th>reason</th></tr>'+
   (m.suppressions||[]).map(x=>`<tr><td>${esc(x.email)}</td><td>${esc(x.reason)}</td></tr>`).join('')+'</table>';
+}
+async function connectMail(){
+ const r=await (await fetch('/api/mail/oauth/start?programme='+prog.value+'&name=')).json();
+ if(r.url)window.location=r.url;else alert(JSON.stringify(r));
+}
+async function setRoute(){
+ await post('/api/mail/route',{programme:prog.value,agent:routeagent.value,account_id:routeacct.value});
 }
 async function init(){
  const ps=await (await fetch('/api/programmes')).json();

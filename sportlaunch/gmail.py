@@ -13,6 +13,7 @@ Two credential layouts are supported:
       python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 """
 import json, os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SCOPES = [
@@ -197,3 +198,71 @@ def revoke_account(account) -> dict:
     except OSError:
         pass
     return {"revoked": True}
+
+
+# -- web-server OAuth flow (hosted UI) -----------------------------------------
+#
+# The client secret JSON must be a *web* application client whose
+# redirect_uris include <ui-base>/api/mail/oauth/callback. State is a
+# single-use, expiring record so callbacks cannot be forged or replayed.
+
+OAUTH_STATE_TTL = timedelta(minutes=10)
+
+
+def _web_flow(redirect_uri):
+    from google_auth_oauthlib.flow import Flow
+    if not CLIENT_SECRET_PATH or not Path(CLIENT_SECRET_PATH).exists():
+        raise RuntimeError("Set GMAIL_CLIENT_SECRET_FILE to the OAuth client JSON downloaded from Google Cloud.")
+    return Flow.from_client_secrets_file(CLIENT_SECRET_PATH, SCOPES,
+                                         redirect_uri=redirect_uri)
+
+
+def web_authorization_url(store, redirect_uri: str, display_name: str = "",
+                          programme_id: str | None = None) -> str:
+    """Begin a web OAuth flow; returns the Google consent URL. The state is
+    stored server-side (single use, 10-minute expiry)."""
+    flow = _web_flow(redirect_uri)
+    url, state = flow.authorization_url(prompt="consent", access_type="offline",
+                                        include_granted_scopes=True)
+    now = datetime.now(timezone.utc)
+    store.add("oauth_state", state=state, redirect_uri=redirect_uri,
+              display_name=display_name, programme_id=programme_id,
+              used=False, created=now.isoformat(timespec="seconds"),
+              expires=(now + OAUTH_STATE_TTL).isoformat(timespec="seconds"))
+    return url
+
+
+def _pending_state(store, state):
+    for rec in store.find("oauth_state", state=state):
+        if rec.get("used"):
+            continue
+        exp = rec.get("expires") or ""
+        if exp and exp > datetime.now(timezone.utc).isoformat(timespec="seconds"):
+            return rec
+    return None
+
+
+def web_exchange(store, code: str, state: str) -> dict:
+    """Validate state, exchange the code, register the mailbox. Returns the
+    mail_accounts dict."""
+    rec = _pending_state(store, state)
+    if rec is None:
+        raise ValueError("Invalid, expired or already-used OAuth state.")
+    flow = _web_flow(rec["redirect_uri"])
+    flow.fetch_token(code=code)
+    creds = flow.credentials
+    from googleapiclient.discovery import build
+    service = build("gmail", "v1", credentials=creds, cache_discovery=False)
+    profile = service.users().getProfile(userId="me").execute()
+    email = (profile.get("emailAddress") or "").lower()
+    if not email:
+        raise RuntimeError("Google did not return a mailbox address.")
+    from . import mail as _mail
+    account_id = _mail.register_account(
+        store, email=email,
+        display_name=rec.get("display_name") or email,
+        credential_blob=creds.to_json(),
+        granted_scopes=list(creds.scopes or SCOPES),
+        programme_id=rec.get("programme_id"))
+    store.update(rec["id"], used=True)
+    return _mail.get_account(store, account_id) or {"id": account_id}

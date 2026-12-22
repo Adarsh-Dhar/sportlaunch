@@ -1,6 +1,7 @@
 """Communications infrastructure: multi-mailbox routing, durable outbox,
 crash recovery, reconciliation, inbound ingestion and correlation."""
 import base64
+import json
 from datetime import datetime, timezone
 
 import pytest
@@ -260,6 +261,10 @@ class _FakeGmail:
     def get(self, userId=None, id=None, format=None):
         return _Exec(self._messages[id])
 
+    def watch(self, userId=None, body=None):
+        ms = int((datetime.now(timezone.utc).timestamp() + 7 * 86400) * 1000)
+        return _Exec({"expiration": str(ms), "historyId": "h-watch"})
+
 
 def _gmail_account(store, email="box@example.org"):
     return mail.register_account(store, email=email, display_name=email,
@@ -430,3 +435,133 @@ def test_revoked_account_is_not_used(tmp_path):
         s.close()
     sender = mail.resolve_sender(store, agent="venue", programme_id=prog["id"])
     assert sender["id"] == live     # falls back to another connected account
+
+
+# --- account controls: allowlist, bounce suppression, watch, web OAuth ---------
+
+def test_account_recipient_allowlist(tmp_path):
+    store, engine = fresh(tmp_path)
+    _prog(store)
+    acct = mail.register_account(store, email="ops@example.org",
+                                 provider="test", granted_scopes=[],
+                                 recipient_allowlist=["good.com"])
+    mail.set_route(store, "venue", acct)
+    good = _contact(store, "a@good.com")
+    bad = _contact(store, "b@evil.com", name="Bad")
+    assert _send(store, good["id"], agent="venue")["status"] == "succeeded"
+    res = core.send_email(bad["id"], "Hello", "body")
+    token = AGENT.set("venue")
+    try:
+        if res["status"] == "needs_approval":
+            res = policy.decide(res["data"]["approval_id"], True)
+    finally:
+        AGENT.reset(token)
+    assert res["status"] == "blocked" and "allowlist" in res["error"]
+
+
+def test_hard_bounce_suppresses_recipient(tmp_path, monkeypatch):
+    store, engine = fresh(tmp_path)
+    _prog(store)
+    acct = _gmail_account(store, "box6@example.org")
+    c = _contact(store, "dead@example.org")
+    store.add("interaction", direction="out", contact=c["id"], task="t1",
+              subject="Q", body="..", gmail_thread_id="t1",
+              rfc_message_id="<o2@sportlaunch>", simulated=False)
+    bounce = _msg("bb1", "mailer-daemon@googlemail.com",
+                  subject="Delivery Status Notification (Failure)",
+                  body="Final-Recipient: rfc822; dead@example.org\n"
+                       "To: dead@example.org\nAddress not found",
+                  thread="t1", in_reply_to="<o2@sportlaunch>")
+    fake = _FakeGmail({"bb1": bounce})
+    monkeypatch.setattr(mail, "_gmail_service_for", lambda s, a: fake)
+    mail.sync_inbound(store)
+    sups = mail.list_suppressions(store)
+    assert any(x["email"] == "dead@example.org" and x["reason"] == "hard_bounce"
+               for x in sups)
+    res = core.send_email(c["id"], "Hello", "again")
+    if res["status"] == "needs_approval":
+        res = policy.decide(res["data"]["approval_id"], True)
+    assert res["status"] == "blocked" and "suppressed" in res["error"]
+
+
+def test_gmail_watch_register_and_renew(tmp_path, monkeypatch):
+    store, engine = fresh(tmp_path)
+    acct = _gmail_account(store, "box7@example.org")
+    fake = _FakeGmail({})
+    monkeypatch.setattr(mail, "_gmail_service_for", lambda s, a: fake)
+    monkeypatch.setenv("GMAIL_PUBSUB_TOPIC", "projects/p/topics/gmail")
+    result = mail.register_watch(store, acct)
+    assert result["topic"] == "projects/p/topics/gmail"
+    assert result["expiration"]
+    saved = mail.get_account(store, acct)
+    assert saved["watch_topic"] == "projects/p/topics/gmail"
+    assert saved["watch_expiration"]
+    # not yet expiring -> renew_watches leaves it alone
+    assert mail.renew_watches(store) == []
+    # force expiry -> renewed
+    s = store._sessions()
+    try:
+        from sportlaunch.models import MailAccount
+        row = s.get(MailAccount, acct)
+        row.watch_expiration = datetime(2020, 1, 1, tzinfo=timezone.utc)
+        s.commit()
+    finally:
+        s.close()
+    renewed = mail.renew_watches(store)
+    assert renewed and renewed[0]["account_id"] == acct
+
+
+def test_web_oauth_state_and_exchange(tmp_path, monkeypatch):
+    from sportlaunch import gmail
+    store, engine = fresh(tmp_path)
+    _prog(store)
+    secret = tmp_path / "client.json"
+    secret.write_text(json.dumps({"web": {
+        "client_id": "cid", "client_secret": "sec",
+        "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+        "token_uri": "https://oauth2.googleapis.com/token",
+        "redirect_uris": ["http://localhost:8000/api/mail/oauth/callback"]}}))
+    monkeypatch.setattr(gmail, "CLIENT_SECRET_PATH", str(secret))
+    monkeypatch.setattr(gmail, "MAIL_DIR", tmp_path / "mailtokens")
+
+    url = gmail.web_authorization_url(store, "http://localhost:8000/api/mail/oauth/callback",
+                                      display_name="Venue Box")
+    assert url.startswith("https://")
+    rec = store.find("oauth_state")[-1]
+    state = rec["state"]
+
+    # forged/unknown state is rejected before any token exchange
+    with pytest.raises(ValueError):
+        gmail.web_exchange(store, "code", "forged-state")
+
+    # fake the token exchange + profile lookup
+    class _Creds:
+        token = "tok"
+        scopes = list(gmail.SCOPES)
+        def to_json(self): return json.dumps({"token": "tok"})
+
+    class _FakeFlow:
+        def __init__(self, *a, **kw): self.credentials = _Creds()
+        def fetch_token(self, code=None, **kw): pass
+
+    class _Exec:
+        def execute(self): return {"emailAddress": "venue@gmail.com"}
+    class _Users:
+        def getProfile(self, userId): return _Exec()
+    class _Svc:
+        def users(self): return _Users()
+
+    monkeypatch.setattr(gmail, "_web_flow", lambda uri: _FakeFlow())
+    import googleapiclient.discovery
+    monkeypatch.setattr(googleapiclient.discovery, "build",
+                        lambda *a, **k: _Svc())
+    acct = gmail.web_exchange(store, "the-code", state)
+    assert acct["email"] == "venue@gmail.com"
+    assert acct["display_name"] == "Venue Box"
+    assert acct["status"] == "connected"
+    # state is single-use
+    with pytest.raises(ValueError):
+        gmail.web_exchange(store, "the-code", state)
+    # the account is routable (only connected account -> fallback sender)
+    sender = mail.resolve_sender(store, agent="venue")
+    assert sender and sender["id"] == acct["id"]

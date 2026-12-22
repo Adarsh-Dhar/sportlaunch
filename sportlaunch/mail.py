@@ -18,7 +18,9 @@ the provider before any retry.
 import base64
 import hashlib
 import json
+import os
 import random
+import re
 import socket
 import uuid
 from pathlib import Path
@@ -82,6 +84,10 @@ def _acct_dict(row):
             "credential_path": row.credential_path,
             "granted_scopes": list(row.granted_scopes or []),
             "daily_limit": row.daily_limit,
+            "recipient_allowlist": list(row.recipient_allowlist or []),
+            "watch_topic": row.watch_topic,
+            "watch_expiration": row.watch_expiration.isoformat()
+            if row.watch_expiration else None,
             "connected_at": row.connected_at.isoformat() if row.connected_at else None,
             "last_sync_at": row.last_sync_at.isoformat() if row.last_sync_at else None}
 
@@ -135,7 +141,8 @@ def _inbox_dict(row):
 
 def register_account(store, *, email, display_name="", credential_blob=None,
                      granted_scopes=None, programme_id=None, provider="gmail",
-                     status="connected", daily_limit=200):
+                     status="connected", daily_limit=200,
+                     recipient_allowlist=None):
     """Create (or update) a mail_accounts row. credential_blob is the OAuth
     token JSON; it is written to a 0600 file outside the repo, never to the DB."""
     from . import gmail
@@ -157,6 +164,7 @@ def register_account(store, *, email, display_name="", credential_blob=None,
                               programme_id=programme_id, credential_path=cred_path,
                               granted_scopes=list(granted_scopes or []),
                               daily_limit=daily_limit,
+                              recipient_allowlist=list(recipient_allowlist or []),
                               connected_at=now, created=now)
             s.add(row)
         else:
@@ -165,6 +173,8 @@ def register_account(store, *, email, display_name="", credential_blob=None,
             row.programme_id = programme_id or row.programme_id
             row.credential_path = cred_path or row.credential_path
             row.granted_scopes = list(granted_scopes or row.granted_scopes or [])
+            if recipient_allowlist is not None:
+                row.recipient_allowlist = list(recipient_allowlist)
             row.connected_at = now
         s.commit()
         return account_id
@@ -388,6 +398,22 @@ def suppress(store, email, reason="opt_out", programme_id=None, source=None):
         s.close()
 
 
+def _allowlist_match(allowlist, email):
+    """Entries are exact addresses or domains ('example.org' or '@example.org')."""
+    addr = (email or "").lower()
+    domain = addr.split("@", 1)[-1]
+    for entry in allowlist:
+        e = str(entry).strip().lower()
+        if not e:
+            continue
+        if e == addr:
+            return True
+        d = e.lstrip("@")
+        if "@" not in e and domain == d:
+            return True
+    return False
+
+
 def _campaign_outstanding(s, campaign_id, max_messages):
     """Outbox rows that still count against the campaign cap."""
     return s.scalar(select(sa.func.count()).select_from(EmailOutbox).where(
@@ -433,6 +459,10 @@ def enqueue(store, *, contact, subject, body, campaign, task_id="", agent="",
                 if _account_sent_today(s, acct_id) >= (acct.daily_limit or 200):
                     raise OutboundBlocked(
                         f"Mailbox {acct.email} has reached its daily sending limit.")
+                allow = list(acct.recipient_allowlist or [])
+                if allow and not _allowlist_match(allow, recipient):
+                    raise OutboundBlocked(
+                        f"{recipient} is not on mailbox {acct.email}'s recipient allowlist.")
         now = utcnow()
         _campaign_row(s, {**campaign, "agent": agent}, pid)   # FK parent first, same tx
         row = EmailOutbox(
@@ -1111,6 +1141,25 @@ def _ingest_message(store, account, service, mid):
                     task_hint="", simulated=False, mail_account_id=acct_id,
                     inbox_message_id=inbox_id, programme_id=pid)
                 quarantine_id = q["id"]
+            if parsed["classification"] == "bounce":
+                # Hard bounce: suppress the original recipients so the system
+                # never contacts them again, and audit it.
+                suppressed = []
+                for addr in _bounce_recipients(parsed["body_text"]):
+                    dup = s.scalar(select(EmailSuppression.id).where(
+                        sa.func.lower(EmailSuppression.email) == addr,
+                        EmailSuppression.programme_id == pid))
+                    if dup is None:
+                        s.add(EmailSuppression(
+                            id=_id("sup"), programme_id=pid, email=addr,
+                            reason="hard_bounce", source=f"inbox:{inbox_id}",
+                            created=utcnow()))
+                        suppressed.append(addr)
+                s.add(EmailEvent(id=_id("evt"), inbox_message_id=inbox_id,
+                                 programme_id=pid, kind="bounce",
+                                 detail={"sender": parsed["sender"],
+                                         "suppressed": suppressed},
+                                 created=utcnow()))
             row = s.get(EmailInboxMessage, inbox_id)
             row.status = "processed" if event_id else "quarantined"
             row.correlation = corr
@@ -1120,6 +1169,30 @@ def _ingest_message(store, account, service, mid):
             s.flush()
     finally:
         PROGRAMME.reset(scope_token)
+
+
+_BOUNCE_RCPT_RES = [
+    re.compile(r"Final-Recipient:\s*rfc822;\s*<?([^\s;>]+)", re.I),
+    re.compile(r"X-Failed-Recipients:\s*<?([^\s,;>]+)", re.I),
+    re.compile(r"^\s*To:\s*<?([^\s,;<>]+@[^\s,;<>]+)>", re.I | re.M),
+]
+
+
+def _bounce_recipients(text):
+    """Original recipients extracted from a delivery-status notification.
+    Conservative: only structured recipient fields, never free-text addresses."""
+    found = []
+    for rx in _BOUNCE_RCPT_RES:
+        found += rx.findall(text or "")
+    out = set()
+    for e in found:
+        e = e.strip("<>,;.").lower()
+        if "@" not in e:
+            continue
+        if e.split("@", 1)[0] in ("mailer-daemon", "postmaster"):
+            continue
+        out.add(e)
+    return sorted(out)
 
 
 def _update_inbox(store, inbox_id, **fields):
@@ -1196,6 +1269,58 @@ def sync_inbound(store):
             _sync_account(store, account)
         except Exception as exc:
             _backoff_failure(store, account, exc)
+
+
+# -- Gmail push (Pub/Sub watch) -------------------------------------------------
+
+def register_watch(store, account_id, topic_name=None):
+    """users().watch on one mailbox; stores the expiration on the account row.
+    Gmail requires renewal at least every 7 days — renew_watches() handles it."""
+    acct = get_account(store, account_id)
+    if not acct:
+        return {"error": "unknown account"}
+    topic = topic_name or os.environ.get("GMAIL_PUBSUB_TOPIC", "")
+    if not topic:
+        return {"skipped": "GMAIL_PUBSUB_TOPIC is not set"}
+    service = _gmail_service_for(store, acct)
+    resp = service.users().watch(userId="me", body={
+        "topicName": topic, "labelIds": ["INBOX"]}).execute()
+    ms = int(resp.get("expiration") or 0)
+    expiration = datetime.fromtimestamp(ms / 1000, tz=timezone.utc) if ms else None
+    s = _fresh_session(store)
+    try:
+        row = s.get(MailAccount, account_id)
+        if row is not None:
+            row.watch_topic = topic
+            row.watch_expiration = expiration
+            s.commit()
+    finally:
+        s.close()
+    return {"account_id": account_id, "topic": topic,
+            "expiration": expiration.isoformat() if expiration else None,
+            "history_id": resp.get("historyId")}
+
+
+def renew_watches(store, margin=timedelta(days=1)):
+    """Re-register watches expiring within `margin` (Gmail expires them in
+    ~7 days; daily renewal is recommended)."""
+    renewed = []
+    for acct in list_accounts(store):
+        if acct.get("provider") != "gmail" or acct.get("status") != "connected":
+            continue
+        exp = acct.get("watch_expiration")
+        exp_dt = None
+        if exp:
+            try:
+                exp_dt = datetime.fromisoformat(exp)
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                exp_dt = None
+        if exp_dt is None or exp_dt < utcnow() + margin:
+            result = register_watch(store, acct["id"])
+            renewed.append({"account_id": acct["id"], **result})
+    return renewed
 
 
 # ---------------------------------------------------------------------------

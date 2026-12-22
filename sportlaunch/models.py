@@ -103,6 +103,11 @@ class MailAccount(Base):
     credential_path = mapped_column(sa.String, nullable=True)
     granted_scopes = mapped_column(JSONType, nullable=False, default=list)
     daily_limit = mapped_column(sa.Integer, nullable=False, default=200)
+    # Optional per-account recipient allowlist: exact addresses or @domains.
+    # Empty = unrestricted (campaign approval remains the real gate).
+    recipient_allowlist = mapped_column(JSONType, nullable=False, default=list)
+    watch_topic = mapped_column(sa.String, nullable=True)
+    watch_expiration = mapped_column(sa.DateTime(timezone=True), nullable=True)
     connected_at = mapped_column(sa.DateTime(timezone=True), nullable=True)
     last_sync_at = mapped_column(sa.DateTime(timezone=True), nullable=True)
     created = mapped_column(sa.DateTime(timezone=True), nullable=False)
