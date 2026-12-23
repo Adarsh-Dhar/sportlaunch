@@ -319,6 +319,31 @@ class Engine:
                     self.store.update(i["id"], consumed=True)
                 self.store.update(t["id"], status="pending", attempts=0)
 
+    def _execute_approved_verifications(self):
+        """Run approved verify_safety_check calls whose execution never landed.
+
+        A human approval is a decision on exact arguments; executing it is
+        mechanical. Approvals decided before re-execution support (or whose
+        agent went quiet afterwards) would otherwise leave the check pending
+        forever even though a human already verified it."""
+        from . import policy
+        from .tools import domain
+        for a in self.store.find("approval", tool="verify_safety_check",
+                                 decision="approved"):
+            if a.get("superseded"):
+                continue
+            args = a.get("args") or {}
+            check = (domain._check(args.get("tournament", ""),
+                                   args.get("check", "")) or {})
+            if check.get("status") != "pending_verification":
+                continue
+            at, tt = AGENT.set(a.get("agent", "")), TASK.set(a.get("task", ""))
+            try:
+                policy.execute("verify_safety_check", args, nonce=a["id"])
+            finally:
+                AGENT.reset(at)
+                TASK.reset(tt)
+
     def _revive_decided_approvals(self):
         """A task in needs_approval with no pending approvals left is stranded:
         every decision has been made, so it must run again to continue."""
@@ -361,6 +386,7 @@ class Engine:
         self._resume_waiting()
         self._revive_idle_waiting()
         self._revive_decided_approvals()
+        self._execute_approved_verifications()
         # Stuck tasks are re-escalated once per run() call: blockers may have
         # been resolved since the last report (new approvals, replies, budget),
         # and the director may reopen or replace the task. Within one run the
@@ -373,6 +399,7 @@ class Engine:
             self._resume_waiting()
             self._revive_idle_waiting()
             self._revive_decided_approvals()
+            self._execute_approved_verifications()
             for f in self.store.find("followup", done=False):
                 task = self.store.get(f["task"])
                 if f["due"] <= date.today().isoformat() and task and task["status"] == "waiting":
