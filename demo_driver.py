@@ -90,7 +90,27 @@ def snapshot():
 async def main():
     if PID:
         print("=== RESUME ===", PID)
-        await engine.run()
+        # A crashed run may have died during director planning, before every
+        # specialist task existed. Always let the director review the plan and
+        # create anything missing (create_task dedupes identical objectives).
+        prog = (store.find("programme") or [{}])[0]
+        try:
+            await engine.ask(
+                "director",
+                "Review the current programme state and existing tasks. "
+                f"Goal: {prog.get('goal', GOAL)}\n"
+                f"Total budget INR {prog.get('budget', BUDGET)}. "
+                "Create any missing specialist tasks needed to complete the goal. "
+                "For every blocked or failed task, reopen it with update_task "
+                "(status='pending') if its blocker may now be resolved, or create "
+                "a replacement task; do not leave recoverable work blocked. "
+                "Do not duplicate tasks that already exist or are done.")
+        except Exception as exc:
+            print(f"  director planning failed: {exc}")
+        try:
+            await engine.run()
+        except Exception as exc:
+            print(f"  engine round failed: {exc}")
     else:
         print("=== START ===")
         await engine.start(GOAL, BUDGET)
@@ -102,7 +122,10 @@ async def main():
     for i in range(40):
         approve_pending()
         answer_questions()
-        await engine.run()
+        try:
+            await engine.run()
+        except Exception as exc:
+            print(f"  engine round failed: {exc}")
         approve_pending()
         answer_questions()
 
@@ -110,11 +133,15 @@ async def main():
         open_q = [q for q in store.find("question") if not q.get("answer")]
         pending_a = store.find("approval", decision="pending")
         active = [t for t in tasks if t["status"] in ("pending", "running", "needs_approval")]
+        # A 'waiting' task is only idle if no reply events are still queued;
+        # unhandled events mean the next engine pass will wake it.
+        waiting_with_mail = [t for t in tasks if t["status"] == "waiting"
+                             and engine.adapter.poll()]
         snap = snapshot()
         print(f"--- round {i}: active={len(active)} approvals={len(pending_a)} questions={len(open_q)}")
         for t in tasks:
             print(f"    {t['agent']:12} {t['status']:15} {t['summary'][:80]}")
-        if not active and not pending_a and not open_q:
+        if not active and not pending_a and not open_q and not waiting_with_mail:
             break
         if snap == last:
             stable += 1

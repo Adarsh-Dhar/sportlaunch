@@ -31,8 +31,13 @@ def _digest(*parts):
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
-def execute(name, args):
-    """Run an already authorised call exactly once, and audit it."""
+def execute(name, args, nonce=""):
+    """Run an already authorised call exactly once, and audit it.
+
+    ``nonce`` distinguishes executions authorised by different approvals: a
+    human approving the same tool args a second time (e.g. re-verifying a
+    safety check that was re-opened) must actually re-run the tool, not replay
+    the first approval's cached result."""
     fn, tier = REGISTRY[name]
     key = _digest(name, args) if tier >= 2 else None
     if tier == 2:
@@ -49,12 +54,22 @@ def execute(name, args):
     action_id = f"action-{pid}-{key}" if key else None
     if key:
         prior = RT.store.get(action_id)
-        if prior and prior["state"] == "succeeded":
-            return prior["result"]
-        if prior and prior["state"] == "started":
-            return envelope("blocked", error="Outcome of an earlier attempt is unknown. A human must check.",
-                            action_id=action_id, idempotency_key=key)
-        RT.store.add("action", id=action_id, state="started")
+        # A new human approval (different nonce) authorises re-execution even
+        # when an identical call already succeeded — e.g. a safety check that
+        # was verified, re-opened and approved for verification again. A prior
+        # run authorised by nobody (authorised_by=None, e.g. executed through
+        # an already-live approval) must also yield to a fresh approval nonce;
+        # only an empty nonce (repeat call under the same live approval)
+        # replays the stored result.
+        reapproved = bool(nonce) and prior is not None \
+            and prior.get("authorised_by") != nonce
+        if prior and not reapproved:
+            if prior["state"] == "succeeded":
+                return prior["result"]
+            if prior["state"] == "started":
+                return envelope("blocked", error="Outcome of an earlier attempt is unknown. A human must check.",
+                                action_id=action_id, idempotency_key=key)
+        RT.store.add("action", id=action_id, state="started", authorised_by=nonce or None)
     try:
         result = envelope("succeeded", fn(**args), action_id=action_id, idempotency_key=key)
     except (Blocked, KeyError, ValueError) as exc:
@@ -147,23 +162,35 @@ def _live(campaign_rec):
 
 
 def _request_approval(name, args, tier):
+    """Returns ``(held_envelope, authorising_approval_id)``.
+
+    ``held_envelope`` is a needs_approval/blocked envelope when a fresh human
+    decision is required, else None. ``authorising_approval_id`` is the id of
+    the already-approved approval that covers this exact call, so the caller
+    can execute with it as the nonce — that both attributes the action to the
+    approval and keeps repeat calls under the same approval idempotent while
+    letting a later re-approval re-execute."""
     camp = campaign(args, name) if tier == 2 else None
     scope = f"campaign:{camp['campaign_id']}" if camp else f"exact:{_digest(name, args)}"
     found = RT.store.find("approval", scope=scope)
     if tier == 2:
-        if any(_live(a) for a in found):
-            return None
-    elif any(a["decision"] == "approved" and not a.get("superseded") for a in found):
-        return None
+        live = [a for a in found if _live(a)]
+        if live:
+            return None, live[-1]["id"]
+    else:
+        approved = [a for a in found
+                    if a["decision"] == "approved" and not a.get("superseded")]
+        if approved:
+            return None, approved[-1]["id"]
     if any(a["decision"] == "rejected" and not a.get("superseded") for a in found):
-        return envelope("blocked", error="A human rejected this action.")
+        return envelope("blocked", error="A human rejected this action."), None
     pending = [a for a in found if a["decision"] == "pending"
                and not a.get("superseded") and a["args"] == args]
     extra = {"expires_at": camp["expires_at"], "campaign": camp} if camp else {}
     approval = pending[0] if pending else RT.store.add(
         "approval", scope=scope, tool=name, args=args, tier=tier,
         agent=AGENT.get(), task=TASK.get(), decision="pending", **extra)
-    return envelope("needs_approval", data={"approval_id": approval["id"]})
+    return envelope("needs_approval", data={"approval_id": approval["id"]}), None
 
 
 def decide(approval_id, approve):
@@ -199,7 +226,7 @@ def _decide_scoped(a, approve):
         token, ttoken = AGENT.set(a["agent"]), TASK.set(a["task"])
         ctoken = CALL.set((a["tool"], a["args"]))
         try:
-            result = execute(a["tool"], a["args"])   # the system runs the exact approved call
+            result = execute(a["tool"], a["args"], nonce=approval_id)   # run the exact approved call
         finally:
             CALL.reset(ctoken)
             AGENT.reset(token)
@@ -238,6 +265,7 @@ def tool(tier, check=None):
             RT.calls[task] = RT.calls.get(task, 0) + 1
             if RT.calls[task] > RT.max_tool_calls:
                 return envelope("blocked", error="Tool call limit reached for this task.")
+            authorised_by = ""
             if tier >= 2:
                 if tier == 2 and len(RT.store.find("interaction", direction="out")) >= RT.max_messages:
                     return envelope("blocked", error="Programme message limit reached.")
@@ -246,10 +274,10 @@ def tool(tier, check=None):
                         check(**args)
                     except (Blocked, KeyError, ValueError) as exc:
                         return envelope("blocked", error=str(exc))
-                held = _request_approval(name, args, tier)
+                held, authorised_by = _request_approval(name, args, tier)
                 if held:
                     return held
-            return execute(name, args)
+            return execute(name, args, nonce=authorised_by or "")
 
         guarded.__annotations__ = {**fn.__annotations__, "return": dict}
         return guarded

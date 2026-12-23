@@ -32,7 +32,11 @@ SPECS = {
     "workforce": ("Workforce and Volunteer agent",
         "Find coaches, umpires and volunteers, ask availability, assign, replace cancellations. "
         "Use staffing_matrix for the tournament and do not finish while any match/role is missing; "
-        "report the exact blocker if coverage is impossible. For every official, record_staff_credential "
+        "report the exact blocker if coverage is impossible. assign_shift without match_id covers "
+        "every match on that date, so one date-level assignment per role per date is enough — do "
+        "not assign match by match. The same verified official may cover the same role on many "
+        "dates; request availability per person per role per date and keep assigning each turn "
+        "until the matrix is clean. For every official, record_staff_credential "
         "and get the human verify_staff_qualification before assign_shift counts. Ask each person for "
         "one role per date and use different people for referee and assistant roles. Never vouch for "
         "anyone's suitability with children.",
@@ -64,8 +68,13 @@ SPECS = {
         "verified, fresh weather, emergency plan and contacts. Use update_safety_check to move "
         "each check to pending_verification; the system raises the human verify_safety_check "
         "approvals, so keep the task needs_approval until they are decided. Only a human can "
-        "verify evidence or sign off. Report incidents immediately; never declare an emergency "
-        "resolved yourself.",
+        "verify evidence or sign off. Never move an already-verified check back to "
+        "pending_verification unless its evidence genuinely changed. Do not wait on email "
+        "replies for evidence you can record yourself (weather, emergency plan, emergency "
+        "contacts); a generic quote reply is not documents or credentials. If a check cannot "
+        "be evidenced, mark it failed with the reason or report blocked — do not submit "
+        "'waiting' when nothing is genuinely outstanding. Report incidents immediately; never "
+        "declare an emergency resolved yourself.",
         c.OUTREACH + [d.search_medical_providers, d.request_medical_quote, d.record_medical_quote,
                       d.record_medical_booking, d.record_medical_credentials, d.verify_medical_credentials,
                       d.check_medical_coverage, d.create_event_risk_assessment, d.update_safety_check,

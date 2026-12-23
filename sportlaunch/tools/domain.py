@@ -890,18 +890,21 @@ def _set_check(tournament, check, status, **extra):
         data["verified_by"], data["verified_at"] = None, None
     saved = RT.store.add("safety", id=rid, **data)
     if status == "pending_verification" and check in CHECKS:
-        # Pending human verification is itself an approval gate: raise the R4
-        # decision now so the owning task stays needs_approval instead of
-        # waiting for an unrelated email reply. If a previously verified check
-        # re-opens, its old approval is superseded so a fresh human decision is
-        # required for the new evidence.
+        # Pending human verification is itself an approval gate: a live pending
+        # approval must always exist for it. If a previously verified check
+        # re-opens, or an earlier approval was already decided, those approvals
+        # are superseded so a fresh human decision is required for the new
+        # evidence — without this the check can sit pending forever.
         args = {"tournament": tname, "check": check}
-        if old and old.get("status") == "verified":
-            scope = f"exact:{_digest('verify_safety_check', args)}"
-            for a in RT.store.find("approval", scope=scope):
+        scope = f"exact:{_digest('verify_safety_check', args)}"
+        found = RT.store.find("approval", scope=scope)
+        live_pending = [a for a in found
+                        if a["decision"] == "pending" and not a.get("superseded")]
+        if not live_pending:
+            for a in found:
                 if a["decision"] in ("approved", "rejected") and not a.get("superseded"):
                     RT.store.update(a["id"], superseded=True)
-        _request_approval("verify_safety_check", args, 4)
+            _request_approval("verify_safety_check", args, 4)
     return saved
 
 

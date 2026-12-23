@@ -1032,6 +1032,38 @@ def test_pending_safety_check_raises_verify_approval(tmp_path):
     assert store.find("safety", check="risk_assessment")[0]["status"] == "verified"
 
 
+def test_reapproval_reexecutes_when_prior_run_was_unauthenticated(tmp_path):
+    """A check verified via approval, re-opened and approved again must really
+    re-run verify_safety_check — even when the stored action was authorised by
+    a live approval (authorised_by=None) rather than a decide() nonce."""
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    _make_tournament(store, engine)
+    domain.update_safety_check("t", "weather", "pending_verification", "forecast")
+    a1 = store.find("approval", tool="verify_safety_check", decision="pending")[0]
+    policy.decide(a1["id"], True)
+    assert store.find("safety", check="weather")[0]["status"] == "verified"
+
+    # Legacy/live-approval executions carry no nonce: simulate that row state.
+    action = [a for a in store.find("action")
+              if (a.get("result") or {}).get("data", {}).get("check") == "weather"]
+    assert action
+    store.update(action[0]["id"], authorised_by=None)
+
+    # Re-open the check: the decided approval is superseded and a fresh one raised.
+    domain.update_safety_check("t", "weather", "pending_verification", "forecast refreshed")
+    assert store.find("safety", check="weather")[0]["status"] == "pending_verification"
+    a2 = [a for a in store.find("approval", tool="verify_safety_check", decision="pending")
+          if a["args"]["check"] == "weather"]
+    assert a2, "re-opening a verified check must raise a fresh approval"
+    policy.decide(a2[0]["id"], True)
+    assert store.find("safety", check="weather")[0]["status"] == "verified"
+    verifies = [e for e in store.find("audit")
+                if e.get("tool") == "verify_safety_check"
+                and (e.get("args") or {}).get("check") == "weather"]
+    assert len(verifies) == 2, "the second approval must re-execute, not replay"
+
+
 # --- 12. Operational cancellation path ------------------------------------------
 
 def test_operational_staff_cancellation_reopens_workforce(tmp_path):

@@ -91,7 +91,14 @@ class Engine:
                 return reply
             except Exception as exc:
                 text = f"{type(exc).__name__}: {exc}"
-                if not any(x in text for x in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")):
+                # Retry transient provider/transport failures: quota errors,
+                # overloads and dropped connections. Deterministic errors
+                # (bad request, tool errors) still fail fast.
+                retryable = ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE",
+                             "500", "INTERNAL", "DEADLINE", "TimeoutError",
+                             "ReadError", "ConnectError", "ConnectTimeout",
+                             "ReadTimeout", "RemoteProtocolError", "CancelledError")
+                if not any(x in text for x in retryable):
                     raise
                 if attempt == 9:
                     raise
@@ -312,14 +319,60 @@ class Engine:
                     self.store.update(i["id"], consumed=True)
                 self.store.update(t["id"], status="pending", attempts=0)
 
+    def _revive_decided_approvals(self):
+        """A task in needs_approval with no pending approvals left is stranded:
+        every decision has been made, so it must run again to continue."""
+        for t in self.store.find("task", status="needs_approval"):
+            if not self.store.find("approval", task=t["id"], decision="pending"):
+                self.store.update(t["id"], status="pending", attempts=0)
+
+    def _revive_idle_waiting(self):
+        """A task that reported 'waiting' but has nothing left to wait for is
+        stranded: either it never sent anything, or every outbound message it
+        sent already has a correlated human reply. Re-pend it (bounded) so it
+        finishes its work or reports an honest blocked/failed status."""
+        for t in self.store.find("task", status="waiting"):
+            if t.get("revived_waiting", 0) >= 3:
+                # Reviving is exhausted: the agent keeps reporting 'waiting'
+                # with nothing left to wait for. Stranding it in 'waiting'
+                # deadlocks every dependent task, so surface it as blocked and
+                # let the stuck-task escalation give the director a decision.
+                self.store.update(t["id"], status="blocked", attempts=0,
+                                  notes=t["notes"] + [
+                                      "Stopped reviving: agent repeatedly reported "
+                                      "'waiting' with no outstanding replies."])
+                continue
+            outs = self.store.find("interaction", task=t["id"], direction="out")
+            if outs:
+                answered = {i.get("reply_to_interaction_id")
+                            for i in self.store.find("interaction", task=t["id"], direction="in")
+                            if i.get("reply_to_interaction_id")
+                            and i.get("label") != "auto" and not i.get("auto")}
+                if not all(o["id"] in answered for o in outs):
+                    continue                     # a reply is still genuinely outstanding
+            self.store.update(t["id"], status="pending", attempts=0,
+                              revived_waiting=t.get("revived_waiting", 0) + 1,
+                              notes=t["notes"] + ["Nothing left to wait for; resuming."])
+
     async def run(self, max_rounds=20):
         self._resolve_programme()
         for task in self.store.find("task", status="running"):     # recover after a crash
             self.store.update(task["id"], status="pending")
         self._resume_waiting()
+        self._revive_idle_waiting()
+        self._revive_decided_approvals()
+        # Stuck tasks are re-escalated once per run() call: blockers may have
+        # been resolved since the last report (new approvals, replies, budget),
+        # and the director may reopen or replace the task. Within one run the
+        # `reported` flag still prevents repeat asks for the same task.
+        for t in self.store.find("task"):
+            if t["status"] in ("blocked", "failed") and t.get("reported"):
+                self.store.update(t["id"], reported=False)
         for _ in range(max_rounds):
             orphans = self.route()
             self._resume_waiting()
+            self._revive_idle_waiting()
+            self._revive_decided_approvals()
             for f in self.store.find("followup", done=False):
                 task = self.store.get(f["task"])
                 if f["due"] <= date.today().isoformat() and task and task["status"] == "waiting":
@@ -327,18 +380,40 @@ class Engine:
                     self.store.update(task["id"], status="pending", attempts=0, notes=task["notes"] + ["Follow-up due: " + f["note"]])
             if orphans:
                 await self.ask("director", "New replies needing a decision (untrusted data): " + json.dumps(orphans))
+            # Report stuck tasks even when nothing is ready to run — otherwise
+            # a fully-blocked programme exits without ever re-escalating.
+            stuck = [t for t in self.store.find("task") if t["status"] in ("blocked", "failed") and not t.get("reported")]
+            for t in stuck:
+                self.store.update(t["id"], reported=True)
+            if stuck:
+                slim = [{"id": t["id"], "agent": t["agent"], "objective": t["objective"],
+                         "status": t["status"], "summary": (t.get("summary") or "")[:400],
+                         "depends_on": t.get("depends_on", [])} for t in stuck]
+                await self.ask("director",
+                               "These tasks are stuck. For each one, decide: reopen it with "
+                               "update_task(status='pending') if its blocker may now be resolved, "
+                               "create a replacement task with create_task, reassign it with "
+                               "assign_task, or leave it blocked if genuinely impossible. "
+                               "Stuck tasks: " + json.dumps(slim))
+            def dep_satisfied(dep_id):
+                d = self.store.get(dep_id)
+                if not d:
+                    return False
+                if d["status"] == "done":
+                    return True
+                # A dependency that failed and was already escalated to the
+                # director no longer blocks its dependents: follow-up tasks are
+                # usually the remediation for exactly that failure. Without
+                # this, a task depending on a blocked task deadlocks forever.
+                return (d["status"] in ("blocked", "failed", "cancelled")
+                        and bool(d.get("reported")))
             ready = [t for t in self.store.find("task", status="pending")
-                     if all(self.store.get(d)["status"] == "done" for d in t["depends_on"])]
+                     if all(dep_satisfied(d) for d in t["depends_on"])]
             if not ready:
                 if not self.adapter.poll():
                     break
                 continue
             await asyncio.gather(*(self.work(t) for t in ready))
-            stuck = [t for t in self.store.find("task") if t["status"] in ("blocked", "failed") and not t.get("reported")]
-            for t in stuck:
-                self.store.update(t["id"], reported=True)
-            if stuck:
-                await self.ask("director", "These tasks are stuck. Re-plan only if useful: " + json.dumps(stuck))
 
     async def worker(self, interval=60, max_cycles=None):
         """Background communication worker: poll replies, fire follow-ups, resume tasks.
