@@ -103,6 +103,45 @@ export SPORTLAUNCH_TURN_TIMEOUT=900
 
 Note: during one resume, the Director hung before finishing planning, so the missing finance/community/sponsorship/impact/operations task rows were added manually to that DB to keep the run moving.
 
+## Second traced run (2026-12-23, evening)
+
+A fresh traced run (`trace_driver.py`, trace in `AGENT-TRACE-2026-12-23.md`,
+DB `/tmp/trace-run2.db`, programme `programme-597d509f`) was executed after
+additional fixes:
+
+- `create_task`/`assign_task` now normalise specialist display titles to agent
+  ids (`tools/core.py::_agent_id`), and the Director prompt lists the exact ids.
+  The director's first turn created all 11 specialist tasks with zero rejected
+  calls (run 1 had burned its whole turn on `agent must be one of ...` errors).
+- The tournament prompt now schedules the event within ~10 days so venue,
+  weather and safety evidence stays inside the 14-day freshness window. Run 2
+  scheduled 2026-12-28 → 2027-01-04 (run 1 picked 2027-01-10+, which made
+  safety sign-off genuinely impossible).
+- The workforce prompt now requires recruiting additional officials when the
+  staffing matrix has gaps instead of reporting blocked early.
+- The Director prompt (and resume prompts) now forbid cancelling a task just to
+  close it — run 1's workforce task was cancelled with ~24 staffing gaps still
+  open after the agent claimed staffing was "complete and sufficient".
+- `RT.max_messages` raised 60 → 150: availability evidence needs one outbound
+  request per official/role/date, which exceeded the old cap before coverage
+  could complete.
+
+Verified on the live run before the quota wall:
+
+- Canonical `tournament_id` propagates to teams, matches and (pending) bookings.
+- Tier-2/tier-3/tier-4 approvals flow and auto-execute correctly.
+- The authenticated operational `staff_cancellation` path was exercised against
+  run-1 data: the assignment was cancelled, nothing was quarantined as a fake
+  email reply, and a replacement workforce task was opened.
+
+The run then hit the Gemini free-tier daily quota (429, ~18h reset) with
+workforce/safety/operations still in flight. Resume command once quota returns:
+
+```bash
+set -a; . ./.env; set +a
+./.venv/bin/python trace_driver.py /tmp/trace-run2.db programme-597d509f
+```
+
 ## Remaining risks
 
 - Free-tier Gemini quota remains the main blocker for long multi-agent runs.

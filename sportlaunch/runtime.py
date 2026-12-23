@@ -10,7 +10,9 @@ PROGRAMME: ContextVar[str | None] = ContextVar("programme", default=None)
 class RT:
     store = None
     adapter = None
-    max_messages = 60       # per programme
+    max_messages = 150      # per programme: officials alone need one availability
+                            # request per person/role/date, so 60 is too low for
+                            # a real tournament schedule
     max_tool_calls = 40     # per task run
     max_campaign_messages = 25   # per approved outreach campaign
     campaign_days = 7             # campaign approval lifetime

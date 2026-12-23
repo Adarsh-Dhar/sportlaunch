@@ -10,6 +10,42 @@ from ..store import now
 SPECIALISTS = ["community", "venue", "sponsorship", "tournament", "workforce", "safeguarding",
                "procurement", "finance", "operations", "impact", "safety"]
 
+# Models sometimes pass a display title ("Procurement Officer") instead of the
+# specialist id. Normalise obvious aliases rather than failing the call.
+_AGENT_ALIASES = [
+    ("safeguard", "safeguarding"), ("regist", "safeguarding"), ("guardian", "safeguarding"),
+    ("consent", "safeguarding"), ("eligib", "safeguarding"),
+    ("safety", "safety"), ("medical", "safety"), ("emergency", "safety"),
+    ("first aid", "safety"), ("first-aid", "safety"),
+    ("communit", "community"), ("school", "community"), ("ngo", "community"),
+    ("liaison", "community"),
+    ("venue", "venue"), ("ground", "venue"),
+    ("sponsor", "sponsorship"), ("grant", "sponsorship"), ("fund", "sponsorship"),
+    ("tournament", "tournament"), ("fixture", "tournament"), ("match", "tournament"),
+    ("bracket", "tournament"),
+    ("workforce", "workforce"), ("staff", "workforce"), ("volunteer", "workforce"),
+    ("official", "workforce"), ("umpire", "workforce"), ("referee", "workforce"),
+    ("coach", "workforce"),
+    ("procure", "procurement"), ("equip", "procurement"), ("supplier", "procurement"),
+    ("transport", "procurement"), ("kit", "procurement"), ("logistic", "procurement"),
+    ("financ", "finance"), ("budget", "finance"), ("account", "finance"),
+    ("invoice", "finance"), ("payment", "finance"),
+    ("operat", "operations"), ("run sheet", "operations"), ("check-in", "operations"),
+    ("checkin", "operations"), ("schedule", "operations"),
+    ("impact", "impact"), ("report", "impact"), ("metric", "impact"),
+]
+
+
+def _agent_id(agent):
+    """Map a specialist id or display title to the canonical agent id."""
+    a = (agent or "").strip().lower()
+    if a in SPECIALISTS:
+        return a
+    for needle, canon in _AGENT_ALIASES:
+        if needle in a:
+            return canon
+    raise Blocked(f"agent must be one of {SPECIALISTS}")
+
 
 @tool(0)
 def get_programme_state() -> dict:
@@ -27,8 +63,7 @@ def get_programme_state() -> dict:
 @tool(1)
 def create_task(agent: str, objective: str, depends_on: list[str]) -> dict:
     """Create work for one specialist. depends_on lists task ids that must be done first."""
-    if agent not in SPECIALISTS:
-        raise Blocked(f"agent must be one of {SPECIALISTS}")
+    agent = _agent_id(agent)
     for d in depends_on:
         if not RT.store.get(d):
             raise Blocked(f"unknown dependency {d}")
@@ -417,8 +452,7 @@ OUTREACH = [search_organisations, find_contacts, find_contact_email, upsert_cont
 @tool(1)
 def assign_task(task_id: str, agent: str) -> dict:
     """Move a task to a different specialist."""
-    if agent not in SPECIALISTS:
-        raise Blocked(f"agent must be one of {SPECIALISTS}")
+    agent = _agent_id(agent)
     return RT.store.update(task_id, agent=agent, status="pending", attempts=0)
 
 

@@ -104,6 +104,9 @@ async def main():
                 "For every blocked or failed task, reopen it with update_task "
                 "(status='pending') if its blocker may now be resolved, or create "
                 "a replacement task; do not leave recoverable work blocked. "
+                "Never cancel a task to close it out: cancellation is only for work that is "
+                "genuinely impossible or superseded, and a cancelled task's completion is never "
+                "verified. Check get_programme_state before deciding a task's work is complete. "
                 "Do not duplicate tasks that already exist or are done.")
         except Exception as exc:
             print(f"  director planning failed: {exc}")

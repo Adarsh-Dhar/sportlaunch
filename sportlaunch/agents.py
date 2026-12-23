@@ -27,7 +27,10 @@ SPECS = {
         "Find funders, send tailored honest proposals, track stages. Interest is not money.",
         c.OUTREACH + [d.save_sponsor, d.submit_application, d.record_interest, d.record_pledge]),
     "tournament": ("Tournament Director",
-        "Create teams (eight placeholder names unless told otherwise), fixtures, results and standings.",
+        "Create teams (eight placeholder names unless told otherwise), fixtures, results and standings. "
+        "Schedule the tournament to start within the next 10 days: venue, weather and safety "
+        "evidence must be fresh close to match day, and a start date beyond two weeks makes "
+        "sign-off impossible.",
         [d.create_teams, d.generate_fixtures, d.record_score, d.calculate_standings, d.generate_bracket]),
     "workforce": ("Workforce and Volunteer agent",
         "Find coaches, umpires and volunteers, ask availability, assign, replace cancellations. "
@@ -36,7 +39,10 @@ SPECS = {
         "every match on that date, so one date-level assignment per role per date is enough — do "
         "not assign match by match. The same verified official may cover the same role on many "
         "dates; request availability per person per role per date and keep assigning each turn "
-        "until the matrix is clean. For every official, record_staff_credential "
+        "until the matrix is clean. If verified staff are insufficient for the matrix, recruit "
+        "more adults: search_organisations/find_contacts for additional officials, upsert_contact "
+        "them, request_availability, record and verify credentials, then assign. A gap is not a "
+        "blocker until you have tried recruiting beyond the first few names. For every official, record_staff_credential "
         "and get the human verify_staff_qualification before assign_shift counts. Ask each person for "
         "one role per date and use different people for referee and assistant roles. Never vouch for "
         "anyone's suitability with children.",
@@ -102,12 +108,18 @@ EXTRA = {
 EXTRA["community"] = c.DISCOVERY
 
 DIRECTOR_JOB = ("Turn the goal into tasks with create_task, using depends_on for order. "
+                "The agent argument must be exactly one of: community, venue, sponsorship, "
+                "tournament, workforce, safeguarding, procurement, finance, operations, "
+                "impact, safety — never a job title. "
                 "Tournament structure and fixtures must not wait for venue, community or sponsorship: "
                 "create teams (placeholder names if needed) and the match schedule first. Venue "
                 "booking needs those match dates, and safety needs the confirmed venue booking, so "
                 "order venue after tournament and safety after tournament+venue. Workforce, "
                 "safeguarding, procurement and impact depend on tournament; operations depends on "
                 "tournament and safety. Finance, community and sponsorship may run independently. "
+                "Never cancel a task to close it out: cancellation is only for work that is "
+                "genuinely impossible or superseded, and a cancelled task's completion is never "
+                "verified — check get_programme_state before deciding work is complete. "
                 "On later events, create or re-open only the affected tasks.")
 
 
