@@ -59,7 +59,8 @@ class Simulator:
         else:
             text = "Yes, we are available and interested."
         self.store.add("event", source=to, text=text, task=context.get("task", ""),
-                       contact=context.get("contact", ""), handled=False, simulated=True)
+                       contact=context.get("contact", ""), handled=False, simulated=True,
+                       request_subject=subject, request_body=body)
         return {}
 
     def poll(self):

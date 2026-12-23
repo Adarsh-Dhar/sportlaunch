@@ -58,6 +58,8 @@ def _tournaments():
     names = {m.get("tournament") for m in s.find("match") if m.get("tournament")}
     names |= {p.get("tournament") for p in s.find("participant") if p.get("tournament")}
     names |= {t.get("tournament") for t in s.find("team") if t.get("tournament")}
+    names |= {t.get("name") or t.get("canonical_name") for t in s.find("tournament")
+              if t.get("name") or t.get("canonical_name")}
     return sorted(names)
 
 
@@ -110,14 +112,19 @@ def validate_task_completion(task_id):
                 relevant = [b for b in s.find("booking")
                             if b.get("tournament") == t
                             or (not b.get("tournament") and b.get("date") in dates)]
-                outstanding = [b["id"] for b in relevant
+                usable = [b for b in relevant
+                          if not dates or b.get("date") in dates
+                          or any(d in dates for d in (b.get("dates") or []))]
+                outstanding = [b["id"] for b in usable
                                if b.get("status") in ("requested", "hold_requested")]
                 if outstanding:
                     blockers.append(f"{t}: bookings still awaiting confirmation: "
                                     + ", ".join(outstanding))
-                if not relevant:
+                if relevant and not usable:
+                    blockers.append(f"{t}: bookings exist but none cover a scheduled match date")
+                elif not relevant:
                     blockers.append(f"{t}: no booking exists for this tournament")
-                elif not any(b.get("status") == "confirmed" for b in relevant):
+                elif not any(b.get("status") == "confirmed" for b in usable):
                     blockers.append(f"{t}: no confirmed booking for this tournament")
         else:
             bookings = s.find("booking")

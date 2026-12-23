@@ -991,3 +991,86 @@ def test_sponsorship_done_needs_prospect_and_outreach(tmp_path):
     finally:
         TASK.reset(token)
     assert store.get(task["id"])["status"] == "done"
+
+
+# --- 10. Canonical tournament identity -----------------------------------------
+
+def test_tournament_scoped_records_use_canonical_identity(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    domain.create_teams("Canonical Cup", ["A", "B", "C", "D"])
+    matches = domain.generate_fixtures("Canonical Cup", "2027-02-01", 2)["data"]
+    match_date = sorted({m["date"] for m in matches})[0]
+    venue = _contact(store, "venue@example.org")
+    vid = domain.save_venue("Ground", venue["id"])["data"]["id"]
+    _send_and_reply(store, engine, venue["id"], domain.request_quote,
+                    {"venue_id": vid, "on_date": match_date})
+    domain.record_venue_quote(vid, 5000, _reply(store, venue["id"]))
+    domain.create_budget("all", 50000)
+    booking = _approve_if_needed(domain.confirm_booking(
+        vid, match_date, 5000, tournament="wrong free-text label"))
+    assert booking["status"] == "succeeded", booking
+    rec = booking["data"]
+    tournament = store.find("tournament", name="Canonical Cup")[0]
+    assert rec["tournament"] == "Canonical Cup"
+    assert rec["tournament_id"] == tournament["id"]
+    assert not store.find("booking", tournament="wrong free-text label")
+
+
+# --- 11. Safety pending verification raises the human gate ---------------------
+
+def test_pending_safety_check_raises_verify_approval(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    _make_tournament(store, engine)
+    res = domain.update_safety_check("t", "risk_assessment", "pending_verification", "draft ready")
+    assert res["status"] == "succeeded", res
+    approvals = store.find("approval", tool="verify_safety_check", decision="pending")
+    assert approvals and approvals[0]["args"]["check"] == "risk_assessment"
+    decided = policy.decide(approvals[0]["id"], True)
+    assert decided["status"] == "succeeded", decided
+    assert store.find("safety", check="risk_assessment")[0]["status"] == "verified"
+
+
+# --- 12. Operational cancellation path ------------------------------------------
+
+def test_operational_staff_cancellation_reopens_workforce(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    matches, _, _ = _make_tournament(store, engine)
+    d = sorted({m["date"] for m in matches})[0]
+    ref = store.find("contact", email="off0@example.org")[0]
+    assignment = store.find("assignment", contact=ref["id"], date=d, role="referee")[0]
+    workforce = store.add("task", agent="workforce", objective="staff the tournament",
+                          depends_on=[], status="waiting", notes=[], attempts=1, summary="")
+    store.add("event", source="operator", event_type="operational",
+              action="staff_cancellation",
+              payload={"contact_id": ref["id"], "role": "referee", "date": d,
+                       "tournament": "t", "reason": "official unavailable"},
+              text="Official cancelled", task="", handled=False, simulated=True)
+    engine.route()
+    assert store.get(assignment["id"])["status"] == "cancelled"
+    task = store.get(workforce["id"])
+    assert task["status"] == "pending"
+    assert any("Operational cancellation" in n for n in task["notes"])
+    matrix = domain.staffing_matrix("t")
+    assert matrix["status"] == "succeeded"
+    assert any(d in g for g in matrix["data"]["gaps"])
+    assert not store.find("event", handled=False)
+
+
+def test_simulated_replies_correlate_to_exact_request(tmp_path):
+    store, engine = fresh(tmp_path)
+    _programme(store)
+    _teams_fixtures(store)
+    c = _contact(store, "multi@example.org", category="umpire")
+    d1 = sorted({m["date"] for m in store.find("match", tournament="t")})[0]
+    ref = _approve_if_needed(domain.request_availability(
+        c["id"], d1, "referee", tournament="t"))
+    ar = _approve_if_needed(domain.request_availability(
+        c["id"], d1, "assistant_referee", tournament="t"))
+    assert ref["status"] == ar["status"] == "succeeded"
+    engine.route()
+    replies = store.find("interaction", direction="in", contact=c["id"])
+    assert {r["reply_to_interaction_id"] for r in replies} == {
+        ref["data"]["id"], ar["data"]["id"]}

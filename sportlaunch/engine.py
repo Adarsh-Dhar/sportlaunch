@@ -30,6 +30,9 @@ def _as_model_list(model):
 _PACE = {}                     # model name -> earliest next-call monotonic time
 _PACE_LOCK = asyncio.Lock()
 PACE_INTERVAL = float(os.environ.get("SPORTLAUNCH_MIN_INTERVAL", "4.2"))
+# A single agent turn is bounded: free-tier calls can hang or stall, and an
+# unbounded wait would freeze the whole programme.
+TURN_TIMEOUT = float(os.environ.get("SPORTLAUNCH_TURN_TIMEOUT", "360"))
 
 
 class PacedGemini(Gemini):
@@ -78,12 +81,13 @@ class Engine:
             runner = InMemoryRunner(agent=agents.build(name, llm), app_name="sportlaunch")
             session = await runner.session_service.create_session(app_name="sportlaunch", user_id="local")
             try:
-                async for event in runner.run_async(user_id="local", session_id=session.id, new_message=message,
-                                                     run_config=RunConfig(max_llm_calls=20)):
-                    if event.content and event.content.parts:
-                        text = "".join(p.text for p in event.content.parts if getattr(p, "text", None))
-                        if text:
-                            reply = text
+                async with asyncio.timeout(TURN_TIMEOUT):
+                    async for event in runner.run_async(user_id="local", session_id=session.id, new_message=message,
+                                                         run_config=RunConfig(max_llm_calls=20)):
+                        if event.content and event.content.parts:
+                            text = "".join(p.text for p in event.content.parts if getattr(p, "text", None))
+                            if text:
+                                reply = text
                 return reply
             except Exception as exc:
                 text = f"{type(exc).__name__}: {exc}"
@@ -92,7 +96,8 @@ class Engine:
                 if attempt == 9:
                     raise
                 m = re.search(r"retryDelay': '(\d+)s'", text) or re.search(r"retry in ([\d.]+)s", text)
-                delay = float(m.group(1)) + 2 if m else min(90, 5 * 2 ** attempt)
+                raw = float(m.group(1)) + 2 if m else 5 * 2 ** attempt
+                delay = min(90, raw)
                 print(f"  [{name}] rate limited, retrying in {delay:.0f}s")
                 await asyncio.sleep(delay)
 
@@ -190,6 +195,11 @@ class Engine:
             cands = self.store.find("interaction", direction="out", contact=e["contact"])
             if e.get("task"):
                 cands = [c for c in cands if c.get("task") == e["task"]] or cands
+            if e.get("simulated") and e.get("request_subject") is not None:
+                exact = [c for c in cands if c.get("subject") == e.get("request_subject")
+                         and c.get("body") == e.get("request_body")]
+                if exact:
+                    cands = exact
             out = cands[-1] if cands else None
         if out is None:
             return None, "no matching outgoing message"
@@ -198,11 +208,71 @@ class Engine:
             return None, "sender does not match the expected contact"
         return out, ""
 
+    def _operational_event(self, e):
+        """Authenticated operator/system events that are NOT email replies.
+
+        These update operational records directly and wake the responsible
+        specialist; they must never be correlated as inbound mail.
+        """
+        from .tools import domain
+        payload = dict(e.get("payload") or {})
+        action = e.get("action") or payload.get("type") or payload.get("action") or ""
+        text = e.get("text") or ""
+        if action == "staff_cancellation" or "cancel" in text.lower():
+            contact = None
+            cid = payload.get("contact_id") or payload.get("contact") or ""
+            if cid:
+                contact = self.store.get(cid)
+            if not contact and payload.get("email"):
+                contact = next((c for c in self.store.find("contact")
+                                if (c.get("email") or "").lower() == payload["email"].lower()), None)
+            if not contact and payload.get("name"):
+                contact = next((c for c in self.store.find("contact")
+                                if c.get("name") == payload["name"]), None)
+            role = payload.get("role") or ""
+            on_date = payload.get("date") or payload.get("on_date") or ""
+            tournament = payload.get("tournament") or ""
+            match_id = payload.get("match_id") or payload.get("match") or ""
+            cancelled = []
+            for a in self.store.find("assignment", status="assigned"):
+                if contact and a.get("contact") != contact["id"]:
+                    continue
+                if role and a.get("role") != role:
+                    continue
+                if on_date and a.get("date") != on_date:
+                    continue
+                if match_id and a.get("match") != match_id:
+                    continue
+                if tournament and domain._tname(a.get("tournament", "")) != domain._tname(tournament):
+                    continue
+                self.store.update(a["id"], status="cancelled",
+                                  reason=text or payload.get("reason") or "operator cancellation")
+                cancelled.append(a["id"])
+            workforce = [t for t in self.store.find("task", agent="workforce")
+                         if t["status"] not in ("done", "cancelled")]
+            task = workforce[-1] if workforce else None
+            if task:
+                self.store.update(task["id"], status="pending", attempts=0,
+                                  notes=task["notes"] + [
+                                      "Operational cancellation: " + text,
+                                      f"Cancelled assignments: {', '.join(cancelled) or 'none matched'}"])
+            else:
+                task = self.store.add("task", agent="workforce",
+                                      objective="Replace staff cancelled by an operational event",
+                                      depends_on=[], status="pending", notes=[text], attempts=0, summary="")
+            self.store.add("note", text=f"Operational event {e['id']}: {action}; cancelled {len(cancelled)} assignment(s)",
+                           task=task["id"] if task else "")
+            return {"handled": "staff_cancellation", "cancelled": cancelled, "task": task["id"] if task else ""}
+        return {"handled": "ignored", "reason": f"unknown operational action {action!r}"}
+
     def route(self):
         """Attach verified replies to their task, quarantine the rest, reopen waiting tasks."""
         orphans, quarantined = [], []
         for e in self.adapter.poll():
             self.store.update(e["id"], handled=True)
+            if e.get("event_type") == "operational" or e.get("kind") == "operational":
+                self._operational_event(e)
+                continue
             out, why = self._correlate(e)
             if out is None:
                 quarantined.append(self.store.add(

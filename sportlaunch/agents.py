@@ -13,9 +13,14 @@ needs_approval, blocked or failed."""
 
 SPECS = {
     "community": ("Community Development agent",
-        "Find schools and NGOs, save their adult representatives, invite them, record who is interested.", c.OUTREACH),
+        "Find schools and NGOs, call upsert_organisation for each one, save their adult "
+        "representatives with upsert_contact, invite them, record who is interested.",
+        c.OUTREACH),
     "venue": ("Venue agent",
-        "Find grounds, save them, request quotes, record quotes from replies, then request booking of the best.",
+        "Find grounds, save them, request quotes, record quotes from replies. Book every "
+        "scheduled match date for the tournament (or the venue's stated multi-day package), "
+        "confirm each booking, and pass the canonical tournament name/id. If fixtures are not "
+        "scheduled yet, gather quotes and wait.",
         c.OUTREACH + [d.save_venue, d.request_quote, d.record_venue_quote, d.compare_quotes,
                       d.confirm_booking, d.mark_booking_confirmed, d.cancel_booking]),
     "sponsorship": ("Sponsorship and Grants agent",
@@ -25,29 +30,42 @@ SPECS = {
         "Create teams (eight placeholder names unless told otherwise), fixtures, results and standings.",
         [d.create_teams, d.generate_fixtures, d.record_score, d.calculate_standings, d.generate_bracket]),
     "workforce": ("Workforce and Volunteer agent",
-        "Find coaches, umpires and volunteers, ask availability, assign, replace cancellations. Never vouch for anyone's suitability with children.",
-        c.OUTREACH + [d.request_availability, d.assign_shift, d.cancel_assignment]),
+        "Find coaches, umpires and volunteers, ask availability, assign, replace cancellations. "
+        "Use staffing_matrix for the tournament and do not finish while any match/role is missing; "
+        "report the exact blocker if coverage is impossible. For every official, record_staff_credential "
+        "and get the human verify_staff_qualification before assign_shift counts. Ask each person for "
+        "one role per date and use different people for referee and assistant roles. Never vouch for "
+        "anyone's suitability with children.",
+        c.OUTREACH + [d.request_availability, d.assign_shift, d.cancel_assignment, d.staffing_matrix]),
     "safeguarding": ("Registration and Safeguarding agent",
-        "Handle guardians, consent and eligibility. A human makes every approval and safeguarding decision.",
+        "Handle guardians, consent and eligibility. If teams exist but no participants are "
+        "registered, create guardian contacts and register a small synthetic roster per team, "
+        "then run check_age, send_guardian_form, record_consent and wait for the human "
+        "verification/approval steps. A human makes every approval and safeguarding decision.",
         [c.upsert_contact, c.read_inbox, c.search_crm, d.register_participant, d.check_age,
          d.send_guardian_form, d.record_consent, d.approve_participant,
          d.verify_participant_age, d.verify_guardian_consent, d.flag_record]),
     "procurement": ("Procurement and Transport agent", "Work out needs, get quotes, order with approval.",
         c.OUTREACH + [d.calculate_equipment, d.request_supplier_quote, d.get_budget_balance, d.place_order]),
     "finance": ("Finance agent",
-        "Keep budgets, commitments and invoices straight and warn of overspend. "
-        "Always report allocated, committed and remaining amounts exactly as returned by "
-        "get_budget_balance; never compute, estimate or invent financial totals.",
+        "First create budget lines for venue, medical, staffing, equipment and contingency within "
+        "the programme budget so other agents can spend. Then keep budgets, commitments and invoices "
+        "straight and warn of overspend. Always report allocated, committed and remaining amounts "
+        "exactly as returned by get_budget_balance; never compute, estimate or invent financial totals.",
         [d.create_budget, d.get_budget_balance, d.record_invoice, d.execute_payment]),
     "operations": ("Event Operations agent", "Run sheets, check-ins, scores and schedule changes.",
         [d.create_run_sheet, d.record_checkin, d.record_score, d.broadcast_update, d.escalate_safety_incident, c.search_crm]),
     "impact": ("Impact and Reporting agent", "Report confirmed outcomes, clearly labelled if simulated.",
         [d.calculate_impact, d.calculate_standings, d.generate_report]),
     "safety": ("Event Safety and Medical Readiness agent",
-        "Assemble the event safety package: structured risk assessment, verified first-aid "
-        "coverage (a booking, not a quote), venue documents, fresh weather, emergency plan "
-        "and contacts. Only a human can verify evidence or sign off. Report incidents "
-        "immediately; never declare an emergency resolved yourself.",
+        "Assemble the event safety package completely: structured risk assessment, first-aid "
+        "coverage for EVERY match date (request quote, record quote, human booking, attach "
+        "credentials and verify them), venue documents collected from the booked venue and "
+        "verified, fresh weather, emergency plan and contacts. Use update_safety_check to move "
+        "each check to pending_verification; the system raises the human verify_safety_check "
+        "approvals, so keep the task needs_approval until they are decided. Only a human can "
+        "verify evidence or sign off. Report incidents immediately; never declare an emergency "
+        "resolved yourself.",
         c.OUTREACH + [d.search_medical_providers, d.request_medical_quote, d.record_medical_quote,
                       d.record_medical_booking, d.record_medical_credentials, d.verify_medical_credentials,
                       d.check_medical_coverage, d.create_event_risk_assessment, d.update_safety_check,
@@ -74,9 +92,14 @@ EXTRA = {
 }
 EXTRA["community"] = c.DISCOVERY
 
-DIRECTOR_JOB = ("Turn the goal into tasks with create_task, using depends_on for order. Independent research "
-                "(community, venue, sponsorship, finance budget) has no dependencies. Specialists: "
-                + ", ".join(SPECS) + ". On later events, create or re-open only the affected tasks.")
+DIRECTOR_JOB = ("Turn the goal into tasks with create_task, using depends_on for order. "
+                "Tournament structure and fixtures must not wait for venue, community or sponsorship: "
+                "create teams (placeholder names if needed) and the match schedule first. Venue "
+                "booking needs those match dates, and safety needs the confirmed venue booking, so "
+                "order venue after tournament and safety after tournament+venue. Workforce, "
+                "safeguarding, procurement and impact depend on tournament; operations depends on "
+                "tournament and safety. Finance, community and sponsorship may run independently. "
+                "On later events, create or re-open only the affected tasks.")
 
 
 def build(name, model):

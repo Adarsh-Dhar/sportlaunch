@@ -171,7 +171,17 @@ def main():
     for field in ("name", "category", "email"):
         a.add_argument(field)
     e = sub.add_parser("event", help="inject a demo event, e.g. a cancellation")
-    e.add_argument("text")
+    e.add_argument("text", nargs="?", default="")
+    e.add_argument("--type", dest="event_type", default="email",
+                   choices=["email", "operational"],
+                   help="email reply simulation (default) or authenticated operational event")
+    e.add_argument("--action", default="", help="operational action, e.g. staff_cancellation")
+    e.add_argument("--contact", default="", help="contact id, email or name for staff_cancellation")
+    e.add_argument("--role", default="")
+    e.add_argument("--date", default="", help="YYYY-MM-DD")
+    e.add_argument("--tournament", default="")
+    e.add_argument("--match", dest="match_id", default="")
+    e.add_argument("--reason", default="")
     for name in ("gmail-auth", "gmail-status", "gmail-disconnect"):
         sub.add_parser(name)
     mc = sub.add_parser("mail-connect", help="connect an additional Gmail mailbox")
@@ -396,7 +406,18 @@ def main():
         print(store.add("contact", name=args.name, category=args.category, email=args.email,
                         role="representative", opted_out=False))
     elif args.cmd == "event":
-        store.add("event", source="human", text=args.text, task="", handled=False, simulated=True)
+        if args.event_type == "operational":
+            payload = {k: v for k, v in {
+                "contact_id": args.contact, "role": args.role, "date": args.date,
+                "tournament": args.tournament, "match_id": args.match_id,
+                "reason": args.reason}.items() if v}
+            store.add("event", source="operator", text=args.text,
+                      event_type="operational", action=args.action or "staff_cancellation",
+                      payload=payload, task="", handled=False,
+                      simulated=engine.adapter.simulated)
+        else:
+            store.add("event", source="human", text=args.text, task="", handled=False,
+                      simulated=True)
     elif args.cmd == "worker":
         cycles = args.cycles or None
         asyncio.run(engine.worker(interval=args.interval, max_cycles=cycles))

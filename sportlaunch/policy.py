@@ -153,11 +153,12 @@ def _request_approval(name, args, tier):
     if tier == 2:
         if any(_live(a) for a in found):
             return None
-    elif any(a["decision"] == "approved" for a in found):
+    elif any(a["decision"] == "approved" and not a.get("superseded") for a in found):
         return None
-    if any(a["decision"] == "rejected" for a in found):
+    if any(a["decision"] == "rejected" and not a.get("superseded") for a in found):
         return envelope("blocked", error="A human rejected this action.")
-    pending = [a for a in found if a["decision"] == "pending" and a["args"] == args]
+    pending = [a for a in found if a["decision"] == "pending"
+               and not a.get("superseded") and a["args"] == args]
     extra = {"expires_at": camp["expires_at"], "campaign": camp} if camp else {}
     approval = pending[0] if pending else RT.store.add(
         "approval", scope=scope, tool=name, args=args, tier=tier,
@@ -227,6 +228,12 @@ def tool(tier, check=None):
                 CALL.reset(token)
 
         def _guarded(fn, name, args, tier, check):
+            if name not in ("create_teams", "request_availability") and args.get("tournament"):
+                try:
+                    from .tools.domain import _tname
+                    args["tournament"] = _tname(args["tournament"])
+                except Exception:
+                    pass
             task = TASK.get()
             RT.calls[task] = RT.calls.get(task, 0) + 1
             if RT.calls[task] > RT.max_tool_calls:

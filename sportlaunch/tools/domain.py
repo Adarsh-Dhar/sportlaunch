@@ -4,7 +4,7 @@ import uuid
 from datetime import date, timedelta
 from itertools import combinations
 
-from ..policy import tool, Blocked, _digest
+from ..policy import tool, Blocked, _digest, _request_approval
 from ..runtime import TASK, RT
 from ..store import DuplicateKey, now
 from .core import dispatch
@@ -71,6 +71,86 @@ def _sport():
     """Sport for this programme, inferred from the goal (default football)."""
     goal = (RT.store.find("programme") or [{}])[0].get("goal", "").lower()
     return "cricket" if "cricket" in goal else "football"
+
+
+# Tournament identity. Agents may still pass a display name, but records are
+# linked through the tournament record's stable id; the name is only a label.
+TOURNAMENT_SCOPED_KINDS = (
+    "team", "match", "participant", "booking", "medical_quote", "medical_booking",
+    "assignment", "safety", "risk_assessment", "venue_doc", "weather_check",
+    "weather_decision", "emergency_plan", "emergency_contacts", "incident",
+    "run_sheet", "signoff", "checkin",
+)
+
+
+def _exact_tournament(ref):
+    if not ref:
+        return None
+    for rec in RT.store.find("tournament"):
+        if ref in (rec.get("id"), rec.get("name"), rec.get("canonical_name")) \
+                or ref in (rec.get("aliases") or []):
+            return rec
+    return None
+
+
+def _canonical_tournament(ref):
+    """Resolve an id/name/alias. In a single-tournament programme an unknown
+    label is treated as an alias of the canonical tournament; with several
+    tournaments only an exact id/name matches."""
+    if not ref:
+        return None
+    rec = _exact_tournament(ref)
+    if rec:
+        return rec
+    recs = RT.store.find("tournament")
+    return recs[0] if len(recs) == 1 else None
+
+
+def _tname(ref):
+    rec = _canonical_tournament(ref)
+    return (rec.get("name") or rec.get("canonical_name") or rec["id"]) if rec else ref
+
+
+def _tid(ref):
+    rec = _canonical_tournament(ref)
+    return rec["id"] if rec else ""
+
+
+def _tfields(ref):
+    rec = _canonical_tournament(ref)
+    if not rec:
+        return {"tournament": ref, "tournament_id": ""}
+    return {"tournament": rec.get("name") or rec.get("canonical_name") or rec["id"],
+            "tournament_id": rec["id"]}
+
+
+def _adopt_legacy_tournaments(rec, first=False):
+    """Attach records written before the tournament record existed. The first
+    tournament in a programme adopts every unlinked tournament-scoped record;
+    later tournaments adopt only records already labelled with that name."""
+    names = {rec.get("name"), rec.get("canonical_name"), rec["id"], *(rec.get("aliases") or [])}
+    for kind in TOURNAMENT_SCOPED_KINDS:
+        for row in RT.store.find(kind):
+            label = row.get("tournament")
+            if not label or row.get("tournament_id"):
+                continue
+            if first or label in names:
+                RT.store.update(row["id"], tournament=rec.get("name") or rec["id"],
+                                tournament_id=rec["id"])
+
+
+def _ensure_tournament(ref):
+    """Exact id/name wins; otherwise create a new tournament record. Unlike
+    _canonical_tournament this never collapses an unknown name into an existing
+    tournament, so genuinely separate events can coexist."""
+    rec = _exact_tournament(ref)
+    if rec:
+        return rec
+    recs = RT.store.find("tournament")
+    rec = RT.store.add("tournament", name=ref, canonical_name=ref, status="active",
+                       start_date="", end_date="", aliases=[])
+    _adopt_legacy_tournaments(rec, first=not recs)
+    return rec
 
 
 def _money():
@@ -193,7 +273,8 @@ def confirm_booking(venue_id: str, on_date: str, amount: float, tournament: str 
         # Booking and its financial commitment commit atomically: a crash
         # between the two writes leaves neither behind, so a retry is clean.
         booking = RT.store.add("booking", id=bid, venue=venue_id, date=on_date, amount=amount,
-                               tournament=tournament, request_interaction=out["id"], status="requested")
+                               tournament=_tname(tournament), tournament_id=_tid(tournament),
+                               request_interaction=out["id"], status="requested")
         _commit(amount, f"venue {v['name']} {on_date}", source_type="booking", source_id=bid)
         return booking
 
@@ -264,9 +345,12 @@ def create_teams(tournament: str, team_names: list[str]) -> list:
     """Register teams (4 to 16) for a tournament."""
     if not 4 <= len(set(team_names)) <= 16 or len(set(team_names)) != len(team_names):
         raise Blocked("Need 4 to 16 distinct team names.")
-    if RT.store.find("team", tournament=tournament):
+    rec = _ensure_tournament(tournament)
+    tname = rec.get("name") or rec.get("canonical_name") or rec["id"]
+    if RT.store.find("team", tournament=tname):
         raise Blocked("Teams already exist for this tournament.")
-    return [RT.store.add("team", tournament=tournament, name=n) for n in team_names]
+    return [RT.store.add("team", tournament=tname, tournament_id=rec["id"], name=n)
+            for n in team_names]
 
 
 def schedule(teams, start, per_day):
@@ -307,17 +391,24 @@ STAFFING = {
 @tool(1)
 def generate_fixtures(tournament: str, start_date: str, matches_per_day: int) -> list:
     """Create the match schedule (one ground, up to 2 games per team per day)."""
-    teams = [t["name"] for t in RT.store.find("team", tournament=tournament)]
+    tname, tid = _tname(tournament), _tid(tournament)
+    teams = [t["name"] for t in RT.store.find("team", tournament=tname)]
     if not teams or matches_per_day < 1:
         raise Blocked("Create teams first and use at least 1 match per day.")
-    if RT.store.find("match", tournament=tournament):
+    if RT.store.find("match", tournament=tname):
         raise Blocked("Fixtures already exist.")
     cfg = STAFFING.get(_sport(), STAFFING["football"])
-    return [RT.store.add("match", tournament=tournament, status="scheduled",
-                         officials_needed=sum(cfg["roles"].values()),
-                         required_roles=dict(cfg["roles"]),
-                         qualified_roles=list(cfg["qualified_roles"]), **m)
-            for m in schedule(teams, start_date, matches_per_day)]
+    created = [RT.store.add("match", tournament=tname, tournament_id=tid, status="scheduled",
+                            officials_needed=sum(cfg["roles"].values()),
+                            required_roles=dict(cfg["roles"]),
+                            qualified_roles=list(cfg["qualified_roles"]), **m)
+               for m in schedule(teams, start_date, matches_per_day)]
+    rec = _exact_tournament(tname) or _canonical_tournament(tournament)
+    if rec:
+        dates = sorted(m["date"] for m in created)
+        RT.store.update(rec["id"], start_date=dates[0], end_date=dates[-1],
+                        status="scheduled")
+    return created
 
 
 def _score(m):
@@ -445,7 +536,7 @@ def calculate_standings(tournament: str) -> list:
     """Sport-specific points, then score difference, then score scored; group matches only."""
     rules = SCORING.get(_sport(), SCORING["football"])
     table = {}
-    for m in RT.store.find("match", tournament=tournament):
+    for m in RT.store.find("match", tournament=_tname(tournament)):
         if _score(m)[0] is None or not m["stage"].startswith("Group"):
             continue
         for me, mine, theirs in ((m["team_a"], *_score(m)), (m["team_b"], _score(m)[1], _score(m)[0])):
@@ -461,7 +552,7 @@ def calculate_standings(tournament: str) -> list:
 @tool(1)
 def generate_bracket(tournament: str) -> list:
     """Fill semi-finals and the final from standings and recorded scores."""
-    matches = RT.store.find("match", tournament=tournament)
+    matches = RT.store.find("match", tournament=_tname(tournament))
     groups = [m for m in matches if m["stage"].startswith("Group")]
     if not groups or any(_score(m)[0] is None for m in groups):
         raise Blocked("All group matches need scores first.")
@@ -539,8 +630,39 @@ def assign_shift(contact_id: str, on_date: str, role: str, evidence_id: str,
     out = RT.store.get(reply.get("reply_to_interaction_id") or "")
     _availability_request_ok(out, contact_id, on_date, role, tournament)
     return RT.store.add("assignment", contact=contact_id, date=on_date, role=role,
-                        tournament=tournament, match=match_id, status="assigned",
-                        evidence=evidence_id)
+                        tournament=_tname(tournament), tournament_id=_tid(tournament),
+                        match=match_id, status="assigned", evidence=evidence_id)
+
+
+@tool(0)
+def staffing_matrix(tournament: str) -> dict:
+    """Deterministic per-match staffing matrix for this tournament. Call it
+    before submitting done and keep assigning until missing is empty."""
+    tname = _tname(tournament)
+    matches = sorted(RT.store.find("match", tournament=tname),
+                     key=lambda m: (m.get("date", ""), m.get("slot", 0), m["id"]))
+    match_ids = {m["id"] for m in matches}
+    active = [a for a in RT.store.find("assignment") if a["status"] == "assigned"
+              and (a.get("tournament") == tname or a.get("match") in match_ids)]
+    gaps = _staffing_gaps(tname, matches, match_ids)
+    rows = []
+    for m in matches:
+        covering = [a for a in active
+                    if (a.get("match") == m["id"]
+                        or (not a.get("match") and a.get("tournament") == tname
+                            and a.get("date") == m.get("date")))]
+        assigned = {}
+        for a in covering:
+            assigned.setdefault(a.get("role", ""), []).append(a.get("contact", ""))
+        missing = [g for g in gaps if g.startswith(m["id"] + " ")]
+        rows.append({"match_id": m["id"], "date": m.get("date"), "slot": m.get("slot"),
+                     "stage": m.get("stage"), "team_a": m.get("team_a"),
+                     "team_b": m.get("team_b"), "required_roles": m.get("required_roles") or {},
+                     "assigned": {r: sorted(set(v)) for r, v in assigned.items()},
+                     "missing": missing})
+    return {"tournament": tname, "tournament_id": _tid(tournament), "matches": rows,
+            "uncovered": sum(1 for r in rows if r["missing"]),
+            "gaps": gaps}
 
 
 @tool(1)
@@ -557,19 +679,19 @@ def register_participant(synthetic_name: str, dob: str, team: str, guardian_cont
     """Add a participant record for a tournament. Minimal data; synthetic names in demo mode.
     The team must belong to the tournament and the guardian must be an adult guardian contact."""
     date.fromisoformat(dob)
-    teams = RT.store.find("team", tournament=tournament, name=team)
+    teams = RT.store.find("team", tournament=_tname(tournament), name=team)
     if not teams:
         raise Blocked(f"Team {team!r} does not belong to tournament {tournament!r}.")
     guardian = _need(guardian_contact_id, "contact")
     if guardian.get("role") != "guardian":
         raise Blocked("guardian_contact_id must be an adult guardian contact (role 'guardian').")
     return RT.store.add("participant", name=synthetic_name, dob=dob, team=team,
-                        tournament=tournament, guardian=guardian_contact_id,
-                        consent="missing", approved=False)
+                        tournament=_tname(tournament), tournament_id=_tid(tournament),
+                        guardian=guardian_contact_id, consent="missing", approved=False)
 
 
 def _first_match_date(tournament):
-    dates = sorted(m["date"] for m in RT.store.find("match", tournament=tournament))
+    dates = sorted(m["date"] for m in RT.store.find("match", tournament=_tname(tournament)))
     return dates[0] if dates else None
 
 
@@ -743,26 +865,48 @@ SEVERITIES = ("minor", "serious", "critical")
 FRESH_DAYS = 14          # weather forecast is only trusted this close to the event
 
 
+def _check_key(tournament):
+    return _tid(tournament) or re.sub(r"[^A-Za-z0-9_-]+", "-", _tname(tournament))
+
+
 def _check(tournament, check):
-    return RT.store.get(f"safety-{tournament}-{check}")
+    return RT.store.get(f"safety-{_check_key(tournament)}-{check}")
 
 
 def _set_check(tournament, check, status, **extra):
     if status not in STATUSES:
         raise Blocked(f"status must be one of {STATUSES}")
-    rid = f"safety-{tournament}-{check}"
+    rid = f"safety-{_check_key(tournament)}-{check}"
     old = RT.store.get(rid)
-    data = dict(tournament=tournament, check=check, status=status, details=old.get("details", "") if old else "",
-                evidence=old.get("evidence", "") if old else "", verified_by=old.get("verified_by") if old else None,
-                verified_at=old.get("verified_at") if old else None, expires_at=old.get("expires_at") if old else None)
+    tname, tid = _tname(tournament), _tid(tournament)
+    data = dict(tournament=tname, tournament_id=tid, check=check, status=status,
+                details=old.get("details", "") if old else "",
+                evidence=old.get("evidence", "") if old else "",
+                verified_by=old.get("verified_by") if old else None,
+                verified_at=old.get("verified_at") if old else None,
+                expires_at=old.get("expires_at") if old else None)
     data.update(extra)
     if status != "verified":
         data["verified_by"], data["verified_at"] = None, None
-    return RT.store.add("safety", id=rid, **data)
+    saved = RT.store.add("safety", id=rid, **data)
+    if status == "pending_verification" and check in CHECKS:
+        # Pending human verification is itself an approval gate: raise the R4
+        # decision now so the owning task stays needs_approval instead of
+        # waiting for an unrelated email reply. If a previously verified check
+        # re-opens, its old approval is superseded so a fresh human decision is
+        # required for the new evidence.
+        args = {"tournament": tname, "check": check}
+        if old and old.get("status") == "verified":
+            scope = f"exact:{_digest('verify_safety_check', args)}"
+            for a in RT.store.find("approval", scope=scope):
+                if a["decision"] in ("approved", "rejected") and not a.get("superseded"):
+                    RT.store.update(a["id"], superseded=True)
+        _request_approval("verify_safety_check", args, 4)
+    return saved
 
 
 def _event_date(tournament):
-    dates = sorted(m["date"] for m in RT.store.find("match", tournament=tournament))
+    dates = sorted(m["date"] for m in RT.store.find("match", tournament=_tname(tournament)))
     return dates[0] if dates else None
 
 
@@ -854,10 +998,10 @@ def _staffing_gaps(tournament, matches, match_ids):
 
 def _derived_checks(tournament):
     """Checks computed from other agents' records; they cannot be hand-verified."""
-    kids = RT.store.find("participant", tournament=tournament)
+    kids = RT.store.find("participant", tournament=_tname(tournament))
     safeguarding = ("not_applicable" if not kids else
                     "verified" if all(_participant_cleared(p, tournament) for p in kids) else "failed")
-    matches = RT.store.find("match", tournament=tournament)
+    matches = RT.store.find("match", tournament=_tname(tournament))
     match_ids = {m["id"] for m in matches}
     gaps = _staffing_gaps(tournament, matches, match_ids)
     active = [a for a in RT.store.find("assignment") if a["status"] == "assigned"
@@ -880,7 +1024,8 @@ def create_event_risk_assessment(tournament: str, hazards: list) -> dict:
         missing = [k for k in required if k not in h]
         if missing:
             raise Blocked(f"each hazard needs {required}; missing {missing}")
-    record = RT.store.add("risk_assessment", tournament=tournament, hazards=hazards,
+    record = RT.store.add("risk_assessment", tournament=_tname(tournament),
+                          tournament_id=_tid(tournament), hazards=hazards,
                           review_status="pending_human_review")
     _set_check(tournament, "risk_assessment", "pending_verification",
                details=f"{len(hazards)} hazards recorded", evidence=record["id"])
@@ -912,7 +1057,8 @@ def record_medical_quote(contact_id: str, on_date: str, amount: float, evidence_
     provider = _need(contact_id, "contact")
     req = _medical_request(contact_id, on_date)
     return RT.store.add("medical_quote", provider=provider["name"], provider_contact=contact_id,
-                        on_date=on_date, amount=amount, tournament=tournament, details=details,
+                        on_date=on_date, amount=amount, tournament=_tname(tournament),
+                        tournament_id=_tid(tournament), details=details,
                         evidence=_evidence(evidence_id, contact_id, request=req), status="received")
 
 
@@ -937,13 +1083,14 @@ def record_medical_booking(contact_id: str, on_date: str, coverage: str, evidenc
     provider's reply to the exact medical cover request for that date, plus a prior quote."""
     provider = _need(contact_id, "contact")
     quote = RT.store.find("medical_quote", provider_contact=contact_id, on_date=on_date,
-                          tournament=tournament)
+                          tournament=_tname(tournament))
     if not quote:
         raise Blocked("No recorded quote from this provider for that date and tournament; "
                       "request and record one first.")
     req = _medical_request(contact_id, on_date)
     return RT.store.add("medical_booking", provider=provider["name"], provider_contact=contact_id,
-                        on_date=on_date, coverage=coverage, tournament=tournament,
+                        on_date=on_date, coverage=coverage, tournament=_tname(tournament),
+                        tournament_id=_tid(tournament),
                         reference=reference,
                         evidence=_evidence(evidence_id, contact_id, request=req),
                         status="confirmed", human_confirmed=True, credentials_verified=False)
@@ -1001,7 +1148,7 @@ def _booking_covers(booking, tournament, on_date):
 @tool(0)
 def check_medical_coverage(tournament: str) -> dict:
     """Does this tournament have confirmed cover for every match date? Quotes do not count."""
-    dates = sorted({m["date"] for m in RT.store.find("match", tournament=tournament)})
+    dates = sorted({m["date"] for m in RT.store.find("match", tournament=_tname(tournament))})
     bookings = RT.store.find("medical_booking")
     covered, gaps = [], []
     for d in dates:
@@ -1020,9 +1167,9 @@ def check_medical_coverage(tournament: str) -> dict:
 
 def _first_aid_ok(tournament):
     """(ok, reason): confirmed, credential-verified cover for every match date."""
-    dates = sorted({m["date"] for m in RT.store.find("match", tournament=tournament)})
+    dates = sorted({m["date"] for m in RT.store.find("match", tournament=_tname(tournament))})
     if not dates:
-        return bool(RT.store.find("medical_booking", tournament=tournament,
+        return bool(RT.store.find("medical_booking", tournament=_tname(tournament),
                                  status="confirmed")), "no match dates"
     for d in dates:
         reasons = []
@@ -1040,7 +1187,7 @@ def _first_aid_ok(tournament):
 
 def _venue_contact_for(tournament):
     """Contact of the venue booked for this tournament, if known."""
-    match_dates = {m["date"] for m in RT.store.find("match", tournament=tournament)}
+    match_dates = {m["date"] for m in RT.store.find("match", tournament=_tname(tournament))}
     for b in RT.store.find("booking", status="confirmed"):
         if b.get("tournament") == tournament and b.get("date") in match_dates:
             v = RT.store.get(b.get("venue") or "")
@@ -1063,7 +1210,8 @@ def record_venue_documents_received(tournament: str, documents: list, evidence_i
     reply = _evidence(evidence_id, venue_contact)
     ids = []
     for d in documents:
-        ids.append(RT.store.add("venue_doc", tournament=tournament, name=d.get("name", "document"),
+        ids.append(RT.store.add("venue_doc", tournament=_tname(tournament),
+                                tournament_id=_tid(tournament), name=d.get("name", "document"),
                                 doc_type=d.get("kind", "safety"), expires_at=d.get("expires_at", ""),
                                 evidence=reply, verified=False)["id"])
     _set_check(tournament, "venue_documents", "pending_verification",
@@ -1087,7 +1235,7 @@ def verify_venue_documents(tournament: str, document_ids: list, note: str = "") 
 
 # Weather — one stored check per event date; each day needs a fresh forecast
 def _match_dates(tournament):
-    dates = sorted({m["date"] for m in RT.store.find("match", tournament=tournament)})
+    dates = sorted({m["date"] for m in RT.store.find("match", tournament=_tname(tournament))})
     if not dates and _event_date(tournament):
         dates = [_event_date(tournament)]
     return dates
@@ -1105,7 +1253,8 @@ def record_weather_check(tournament: str, city: str, on_date: str = "") -> dict:
         date.fromisoformat(d)
         forecast = RT.adapter.weather(city, d)
         horizon = (date.fromisoformat(d) - date.today()).days
-        rec = RT.store.add("weather_check", tournament=tournament, city=city, on_date=d,
+        rec = RT.store.add("weather_check", tournament=_tname(tournament),
+                           tournament_id=_tid(tournament), city=city, on_date=d,
                            retrieved_at=now(), forecast=forecast, simulated=RT.adapter.simulated,
                            beyond_forecast=horizon > FRESH_DAYS)
         records.append(rec)
@@ -1127,7 +1276,7 @@ def _weather_ok(tournament):
     """Every event day needs its own fresh, live, in-window forecast with data,
     plus a human-reviewed decision when the forecast carries material alerts."""
     dates = _match_dates(tournament)
-    checks = RT.store.find("weather_check", tournament=tournament)
+    checks = RT.store.find("weather_check", tournament=_tname(tournament))
     if not checks:
         return False, "no weather check recorded"
     if not dates:
@@ -1153,7 +1302,7 @@ def _weather_ok(tournament):
             return False, f"weather data for {d} is simulated but this is a live programme"
         material = [a for a in (forecast.get("alerts") or []) if a != "lightning_data_unavailable"]
         if material:
-            decided = [x for x in RT.store.find("weather_decision", tournament=tournament, on_date=d)
+            decided = [x for x in RT.store.find("weather_decision", tournament=_tname(tournament), on_date=d)
                        if x.get("decision") in ("proceed", "mitigate")]
             if not decided:
                 return False, (f"weather alert {material} on {d} needs a human-reviewed "
@@ -1167,7 +1316,8 @@ def record_weather_decision(tournament: str, on_date: str, decision: str, note: 
     Required before sign-off when a forecast carries material alerts."""
     if decision not in ("proceed", "mitigate", "postpone"):
         raise Blocked("decision must be proceed, mitigate or postpone")
-    return RT.store.add("weather_decision", tournament=tournament, on_date=on_date,
+    return RT.store.add("weather_decision", tournament=_tname(tournament),
+                        tournament_id=_tid(tournament), on_date=on_date,
                         decision=decision, note=note, decided_by="human", decided_at=now())
 
 
@@ -1181,7 +1331,8 @@ def create_emergency_response_plan(tournament: str, plan: dict) -> dict:
     missing = [k for k in required if not plan.get(k)]
     if missing:
         raise Blocked(f"emergency plan missing: {missing}")
-    rec = RT.store.add("emergency_plan", tournament=tournament, **{k: plan[k] for k in required})
+    rec = RT.store.add("emergency_plan", tournament=_tname(tournament),
+                       tournament_id=_tid(tournament), **{k: plan[k] for k in required})
     _set_check(tournament, "emergency_plan", "pending_verification",
                details=f"plan for {plan['location']}", evidence=rec["id"])
     return rec
@@ -1220,7 +1371,8 @@ def record_emergency_contacts(tournament: str, contacts: list) -> dict:
     if not aid.get("contact_id"):
         raise Blocked("The first_aid contact must resolve to a CRM contact (medical provider "
                       "or responsible person) with an email address.")
-    rec = RT.store.add("emergency_contacts", tournament=tournament, contacts=normalised,
+    rec = RT.store.add("emergency_contacts", tournament=_tname(tournament),
+                       tournament_id=_tid(tournament), contacts=normalised,
                        event_lead=lead["contact_id"])
     _set_check(tournament, "emergency_contacts", "pending_verification",
                details=f"{len(contacts)} contacts", evidence=rec["id"])
@@ -1232,7 +1384,7 @@ def _lead_contacts(tournament):
     the recorded event_lead plus any contact a human designated for this tournament.
     No global fallback — a lead for another event is never notified."""
     out = {}
-    for rec in RT.store.find("emergency_contacts", tournament=tournament):
+    for rec in RT.store.find("emergency_contacts", tournament=_tname(tournament)):
         refs = [rec.get("event_lead")] + list(rec.get("designated_leads") or [])
         refs += [c.get("contact_id") for c in rec.get("contacts", []) if c.get("role") == "event_lead"]
         for ref in refs:
@@ -1249,7 +1401,8 @@ def escalate_safety_incident(tournament: str, severity: str, location: str, desc
     The AI supports the response; a human acknowledges and takes over."""
     if severity not in SEVERITIES:
         raise Blocked(f"severity must be one of {SEVERITIES}")
-    incident = RT.store.add("incident", tournament=tournament, severity=severity, location=location,
+    incident = RT.store.add("incident", tournament=_tname(tournament),
+                            tournament_id=_tid(tournament), severity=severity, location=location,
                             description=description, task=TASK.get(), status="open",
                             acknowledged_by=None, resolved=False, created=now())
     _notify_lead(incident)
@@ -1290,15 +1443,17 @@ def designate_event_lead(contact_id: str, tournament: str) -> dict:
         raise Blocked("Event lead must be an adult CRM contact (representative or guardian).")
     if not c.get("email"):
         raise Blocked("Event lead needs a usable notification address (email).")
-    recs = RT.store.find("emergency_contacts", tournament=tournament)
+    recs = RT.store.find("emergency_contacts", tournament=_tname(tournament))
     if recs:
         rec = recs[-1]
         leads = list(rec.get("designated_leads") or [])
         if contact_id not in leads:
             leads.append(contact_id)
         return RT.store.update(rec["id"], designated_leads=leads,
-                               event_lead=rec.get("event_lead") or contact_id)
-    return RT.store.add("emergency_contacts", tournament=tournament, contacts=[],
+                               event_lead=rec.get("event_lead") or contact_id,
+                               tournament_id=rec.get("tournament_id") or _tid(tournament))
+    return RT.store.add("emergency_contacts", tournament=_tname(tournament),
+                        tournament_id=_tid(tournament), contacts=[],
                         event_lead=contact_id, designated_leads=[contact_id])
 
 
@@ -1365,8 +1520,8 @@ def _assessment_version(tournament):
     document, forecast, plan, contact, staffing or safeguarding record - produces
     a different version and invalidates the sign-off."""
     s = RT.store
-    match_ids = {m["id"] for m in s.find("match", tournament=tournament)}
-    match_dates = {m["date"] for m in s.find("match", tournament=tournament)}
+    match_ids = {m["id"] for m in s.find("match", tournament=_tname(tournament))}
+    match_dates = {m["date"] for m in s.find("match", tournament=_tname(tournament))}
     med_bookings = _sorted_records([b for b in s.find("medical_booking")
                                     if b.get("tournament") == tournament])
     med_booking_ids = {b["id"] for b in med_bookings}
@@ -1375,25 +1530,25 @@ def _assessment_version(tournament):
                                       (not b.get("tournament") and b.get("date") in match_dates)])
     venue_ids = {b.get("venue") for b in venue_bookings if b.get("venue")}
     parts = {
-        "matches": _sorted_records(s.find("match", tournament=tournament)),
+        "matches": _sorted_records(s.find("match", tournament=_tname(tournament))),
         "venues": _sorted_records([v for v in s.find("venue") if v["id"] in venue_ids]),
         "venue_bookings": venue_bookings,
-        "risk_assessments": _sorted_records(s.find("risk_assessment", tournament=tournament)),
-        "safety_checks": _sorted_records(s.find("safety", tournament=tournament)),
+        "risk_assessments": _sorted_records(s.find("risk_assessment", tournament=_tname(tournament))),
+        "safety_checks": _sorted_records(s.find("safety", tournament=_tname(tournament))),
         "medical_quotes": _sorted_records([q for q in s.find("medical_quote")
                                            if q.get("tournament") == tournament]),
         "medical_bookings": med_bookings,
         "medical_credentials": _sorted_records([c for c in s.find("medical_credential")
                                                 if c.get("booking") in med_booking_ids]),
-        "venue_documents": _sorted_records(s.find("venue_doc", tournament=tournament)),
-        "weather": _sorted_records(s.find("weather_check", tournament=tournament)),
-        "weather_decisions": _sorted_records(s.find("weather_decision", tournament=tournament)),
-        "emergency_plans": _sorted_records(s.find("emergency_plan", tournament=tournament)),
-        "emergency_contacts": _sorted_records(s.find("emergency_contacts", tournament=tournament)),
-        "incidents": _sorted_records(s.find("incident", tournament=tournament)),
+        "venue_documents": _sorted_records(s.find("venue_doc", tournament=_tname(tournament))),
+        "weather": _sorted_records(s.find("weather_check", tournament=_tname(tournament))),
+        "weather_decisions": _sorted_records(s.find("weather_decision", tournament=_tname(tournament))),
+        "emergency_plans": _sorted_records(s.find("emergency_plan", tournament=_tname(tournament))),
+        "emergency_contacts": _sorted_records(s.find("emergency_contacts", tournament=_tname(tournament))),
+        "incidents": _sorted_records(s.find("incident", tournament=_tname(tournament))),
         "staffing": _sorted_records([a for a in s.find("assignment")
                                      if a.get("tournament") == tournament or a.get("match") in match_ids]),
-        "participants": _sorted_records(s.find("participant", tournament=tournament)),
+        "participants": _sorted_records(s.find("participant", tournament=_tname(tournament))),
     }
     return _digest("assessment", tournament, parts)
 
@@ -1402,8 +1557,8 @@ def _fingerprint(tournament):
     """Material conditions the sign-off depends on, scoped to THIS tournament:
     its matches, the venues it booked and those bookings."""
     matches = sorted((m["id"], m["date"], m["stage"], m.get("team_a"), m.get("team_b"))
-                     for m in RT.store.find("match", tournament=tournament))
-    match_dates = {m["date"] for m in RT.store.find("match", tournament=tournament)}
+                     for m in RT.store.find("match", tournament=_tname(tournament)))
+    match_dates = {m["date"] for m in RT.store.find("match", tournament=_tname(tournament))}
     bookings = sorted((b["id"], b.get("venue"), b["date"], b["status"], b.get("amount"))
                       for b in RT.store.find("booking")
                       if b.get("tournament") == tournament or
@@ -1415,7 +1570,7 @@ def _fingerprint(tournament):
 
 
 def _open_critical_incidents(tournament):
-    return [i for i in RT.store.find("incident", tournament=tournament)
+    return [i for i in RT.store.find("incident", tournament=_tname(tournament))
             if i.get("severity") == "critical" and not i.get("resolved")]
 
 
@@ -1430,14 +1585,14 @@ def _check_ready(tournament, check):
     if status != "verified":
         return False, f"{check} is {status}"
     kind = CHECK_EVIDENCE.get(check)
-    if kind and not RT.store.find(kind, tournament=tournament):
+    if kind and not RT.store.find(kind, tournament=_tname(tournament)):
         return False, f"{check} is verified but has no supporting record"
     if check == "first_aid_cover":
         ok, why = _first_aid_ok(tournament)
         if not ok:
             return False, f"first_aid_cover verified but cover is incomplete: {why}"
     if check == "venue_documents":
-        docs = RT.store.find("venue_doc", tournament=tournament)
+        docs = RT.store.find("venue_doc", tournament=_tname(tournament))
         today = date.today().isoformat()
         if not docs or not all(d.get("verified") for d in docs):
             return False, "venue documents missing or unverified"
@@ -1476,7 +1631,8 @@ def request_safety_signoff(tournament: str, event_date: str = "") -> dict:
     """A human signs off event safety. Requires every check verified with valid evidence,
     no unresolved critical incidents, and a current weather review."""
     _safety_ready(tournament)
-    return RT.store.add("signoff", tournament=tournament, event_date=event_date or _event_date(tournament),
+    return RT.store.add("signoff", tournament=_tname(tournament), tournament_id=_tid(tournament),
+                        event_date=event_date or _event_date(tournament),
                         assessment_version=_assessment_version(tournament),
                         fingerprint=_fingerprint(tournament), evidence_reviewed=True,
                         approved_by="human", approved_at=now())
@@ -1485,7 +1641,7 @@ def request_safety_signoff(tournament: str, event_date: str = "") -> dict:
 @tool(1)
 def invalidate_safety_signoff(tournament: str, reason: str) -> dict:
     """Mark the current sign-off stale after a material change (venue, date, conditions)."""
-    for s in RT.store.find("signoff", tournament=tournament):
+    for s in RT.store.find("signoff", tournament=_tname(tournament)):
         if not s.get("invalidated"):
             RT.store.update(s["id"], invalidated=True, invalidated_reason=reason, invalidated_at=now())
     return {"invalidated": True, "reason": reason}
@@ -1493,7 +1649,7 @@ def invalidate_safety_signoff(tournament: str, reason: str) -> dict:
 
 def _current_signoff(tournament):
     version = _assessment_version(tournament)
-    for s in reversed(RT.store.find("signoff", tournament=tournament)):
+    for s in reversed(RT.store.find("signoff", tournament=_tname(tournament))):
         if (not s.get("invalidated") and s.get("fingerprint") == _fingerprint(tournament)
                 and s.get("assessment_version") == version):
             return s
@@ -1509,11 +1665,11 @@ def create_run_sheet(tournament: str) -> dict:
     _safety_ready(tournament)
     signoff = _current_signoff(tournament)
     if not signoff:
-        stale = [s for s in RT.store.find("signoff", tournament=tournament) if not s.get("invalidated")]
+        stale = [s for s in RT.store.find("signoff", tournament=_tname(tournament)) if not s.get("invalidated")]
         raise Blocked("Safety sign-off is missing or stale; a fresh human sign-off is required."
                       if stale else "No safety sign-off for this tournament.")
-    matches = RT.store.find("match", tournament=tournament)
-    sheet = RT.store.add("run_sheet", tournament=tournament,
+    matches = RT.store.find("match", tournament=_tname(tournament))
+    sheet = RT.store.add("run_sheet", tournament=_tname(tournament), tournament_id=_tid(tournament),
                          match_ids=[m["id"] for m in matches],
                          signoff_id=signoff["id"],
                          assessment_version=signoff.get("assessment_version"))
@@ -1523,7 +1679,8 @@ def create_run_sheet(tournament: str) -> dict:
 @tool(1)
 def record_checkin(person: str, tournament: str) -> dict:
     """Record a team or staff arrival."""
-    return RT.store.add("checkin", person=person, tournament=tournament)
+    return RT.store.add("checkin", person=person, tournament=_tname(tournament),
+                        tournament_id=_tid(tournament))
 
 
 @tool(2)
@@ -1594,7 +1751,8 @@ def hold_booking(venue_id: str, on_date: str, tournament: str = "") -> dict:
     v = _need(venue_id, "venue")
     dispatch(v["contact"], "Hold request", f"Please hold {on_date} for us provisionally.")
     return RT.store.add("booking", venue=venue_id, date=on_date, amount=0,
-                        tournament=tournament, status="hold_requested")
+                        tournament=_tname(tournament), tournament_id=_tid(tournament),
+                        status="hold_requested")
 
 
 @tool(1)
@@ -1647,7 +1805,7 @@ def recommend_format(teams: int) -> dict:
 def check_conflicts(tournament: str) -> list:
     """Teams with more than two matches on a day."""
     count = {}
-    for m in RT.store.find("match", tournament=tournament):
+    for m in RT.store.find("match", tournament=_tname(tournament)):
         for team in (m["team_a"], m["team_b"]):
             count[(team, m["date"])] = count.get((team, m["date"]), 0) + 1
     return [{"team": t, "date": d} for (t, d), n in count.items() if n > 2]
@@ -1656,7 +1814,7 @@ def check_conflicts(tournament: str) -> list:
 @tool(0)
 def generate_certificates(tournament: str) -> list:
     """Certificate text for every team."""
-    return [f"Certificate of participation: {t['name']}, {tournament}" for t in RT.store.find("team", tournament=tournament)]
+    return [f"Certificate of participation: {t['name']}, {tournament}" for t in RT.store.find("team", tournament=_tname(tournament))]
 
 
 # Money and orders
@@ -1711,8 +1869,8 @@ def track_delivery(order_id: str) -> dict:
 @tool(1)
 def record_incident(description: str, tournament: str = "") -> dict:
     """Log a minor incident. Use escalate_safety_incident for anything serious."""
-    return RT.store.add("incident", tournament=tournament, description=description,
-                        task=TASK.get(), status="logged", resolved=False)
+    return RT.store.add("incident", tournament=_tname(tournament), tournament_id=_tid(tournament),
+                        description=description, task=TASK.get(), status="logged", resolved=False)
 
 
 # Workforce extras

@@ -87,6 +87,7 @@ def test_every_tool_on_every_agent(tmp_path):
     start = (date.today() + timedelta(days=5)).isoformat()
     run("tournament", "create_teams", tournament="t", team_names=list("ABCDEFGH"))
     matches = run("tournament", "generate_fixtures", tournament="t", start_date=start, matches_per_day=4)
+    run("workforce", "staffing_matrix", tournament="t")
     for m in matches[:12]:
         run("tournament", "record_score", match_id=m["id"], runs_a=80, runs_b=60, simulated=True)
     run("tournament", "calculate_standings", tournament="t")
