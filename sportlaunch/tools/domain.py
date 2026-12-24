@@ -215,11 +215,39 @@ def _commit(amount, label, source_type="", source_id=""):
 
 # Venues
 @tool(1)
-def save_venue(name: str, contact_id: str) -> dict:
+def save_venue(name: str, contact_id: str, city: str = "", capacity: int = None) -> dict:
     """Start tracking a venue (stage: identified)."""
     old = RT.store.find("venue", name=name)
-    return old[0] if old else RT.store.add("venue", name=name, contact=contact_id,
-                                           stage="identified", task=TASK.get())
+    if old:
+        return old[0]
+    data = {"name": name, "contact": contact_id, "stage": "identified", "task": TASK.get()}
+    if city:
+        data["city"] = city
+    if capacity is not None:
+        if capacity < 0:
+            raise Blocked("capacity cannot be negative")
+        data["capacity"] = capacity
+    return RT.store.add("venue", **data)
+
+
+@tool(1)
+def update_venue_details(venue_id: str, name: str = None, contact_id: str = None,
+                         city: str = None, capacity: int = None) -> dict:
+    """Update editable venue details without changing pipeline state."""
+    v = _need(venue_id, "venue")
+    patch = {k: val for k, val in (("name", name), ("contact", contact_id),
+                                   ("city", city), ("capacity", capacity))
+             if val is not None}
+    if not patch:
+        return v
+    if patch.get("contact"):
+        _need(patch["contact"], "contact")
+    if patch.get("capacity") is not None and patch["capacity"] < 0:
+        raise Blocked("capacity cannot be negative")
+    if patch.get("name") and any(o["id"] != venue_id and o.get("name") == patch["name"]
+                                 for o in RT.store.find("venue")):
+        raise Blocked("Another venue already uses that name.")
+    return RT.store.update(venue_id, **patch)
 
 
 @tool(2)
@@ -938,10 +966,18 @@ def _first_match_date(tournament):
     return dates[0] if dates else None
 
 
+def _participant_age_check(p, on_date):
+    for check in (p.get("age_checks") or []):
+        if isinstance(check, dict) and check.get("on_date") == on_date:
+            return check
+    check = p.get("age_check") or {}
+    return check if check.get("on_date") == on_date else {}
+
+
 @tool(0)
 def check_age(participant_id: str, on_date: str = "", under: int = 16) -> dict:
-    """Age eligibility on the tournament's first match date (or on_date if given).
-    The result is saved on the participant record."""
+    """Age eligibility on one match date (default: the tournament's first).
+    Results are retained per date on the participant record."""
     p = _need(participant_id, "participant")
     tournament = p.get("tournament", "")
     on = on_date or _first_match_date(tournament)
@@ -951,7 +987,10 @@ def check_age(participant_id: str, on_date: str = "", under: int = 16) -> dict:
     age = day.year - born.year - ((day.month, day.day) < (born.month, born.day))
     result = {"on_date": on, "age": age, "under": under, "eligible": age < under,
               "checked_at": now()}
-    RT.store.update(participant_id, age_check=result)
+    checks = [c for c in (p.get("age_checks") or [])
+              if isinstance(c, dict) and c.get("on_date") != on]
+    checks.append(result)
+    RT.store.update(participant_id, age_check=result, age_checks=checks)
     return {"participant": participant_id, **result}
 
 
@@ -1004,10 +1043,14 @@ def approve_participant(participant_id: str, tournament: str = "") -> dict:
         raise Blocked("Participant does not belong to the specified tournament.")
     if not p.get("dob_verified_at"):
         raise Blocked("Date of birth has not been human-verified (verify_participant_age).")
-    check = p.get("age_check") or {}
-    first = _first_match_date(t)
-    if not check.get("eligible") or (first and check.get("on_date") != first):
-        raise Blocked("No current eligibility check on the tournament's first match date; run check_age.")
+    dates = sorted({m["date"] for m in RT.store.find("match", tournament=t)
+                    if m.get("date")}) or ([_first_match_date(t)] if _first_match_date(t) else [])
+    if not dates:
+        raise Blocked("No match date for this tournament; create fixtures first.")
+    for on in dates:
+        check = _participant_age_check(p, on)
+        if not check.get("eligible"):
+            raise Blocked(f"No current eligibility check on {on}; run check_age for every match date.")
     if p.get("consent") != "verified" or not p.get("consent_verified_at"):
         raise Blocked("Guardian consent has not been human-verified (verify_guardian_consent).")
     return RT.store.update(participant_id, approved=True, approved_by="human", approved_at=now())
@@ -1082,14 +1125,43 @@ def request_supplier_quote(contact_id: str, items: str) -> dict:
 
 
 @tool(3)
-def place_order(supplier: str, items: str, amount: float) -> dict:
-    """Order goods or transport."""
+def place_order(supplier: str, items: str, amount: float, tournament: str = "",
+                match_ids: list = None, expected_delivery: str = "") -> dict:
+    """Order goods or transport. Link the order to the tournament/matches it
+    supports and the expected delivery date so readiness can verify coverage."""
+    if expected_delivery:
+        date.fromisoformat(expected_delivery)
     oid = f"order-{uuid.uuid4().hex[:8]}"
     with RT.store.tx():
         order = RT.store.add("order", id=oid, supplier=supplier, items=items, amount=amount,
+                             tournament=_tname(tournament) if tournament else "",
+                             tournament_id=_tid(tournament) if tournament else "",
+                             match_ids=list(match_ids or []),
+                             expected_delivery=expected_delivery,
                              status="ordered", task=TASK.get())
         _commit(amount, f"order {supplier}", source_type="order", source_id=oid)
         return order
+
+
+@tool(1)
+def update_order_status(order_id: str, status: str, note: str = "",
+                         expected_delivery: str = "") -> dict:
+    """Track procurement status: ordered, confirmed, in_transit, delivered,
+    partial, delayed or failed. Delivery evidence belongs in the note/order
+    records; readiness only counts linked orders delivered by match day."""
+    allowed = ("draft", "quoted", "ordered", "confirmed", "in_transit", "delivered",
+               "partial", "delayed", "failed", "cancelled")
+    if status not in allowed:
+        raise Blocked(f"status must be one of {allowed}")
+    if expected_delivery:
+        date.fromisoformat(expected_delivery)
+    o = _need(order_id, "order")
+    patch = {"status": status, "delivery_note": note, "updated_at": now()}
+    if expected_delivery:
+        patch["expected_delivery"] = expected_delivery
+    if status == "delivered":
+        patch["delivered_at"] = now()
+    return RT.store.update(order_id, **patch)
 
 
 # Event safety — evidence-based readiness
@@ -1184,13 +1256,26 @@ def create_safety_checklist(tournament: str) -> dict:
 
 
 def _participant_cleared(p, tournament):
-    """Fully cleared: human-approved, verified consent, verified DOB, eligible on day one."""
+    """Fully cleared for every match date: human-approved, verified consent,
+    verified DOB and a current eligible age check on each fixture date."""
     if not (p.get("approved") and p.get("consent") == "verified" and p.get("consent_verified_at")
             and p.get("dob_verified_at")):
         return False
-    check = p.get("age_check") or {}
-    first = _first_match_date(tournament)
-    return bool(check.get("eligible")) and (not first or check.get("on_date") == first)
+    dates = _match_dates(tournament) or ([_first_match_date(tournament)] if _first_match_date(tournament) else [])
+    if not dates:
+        return False
+    for on in dates:
+        check = _participant_age_check(p, on)
+        if not check.get("eligible"):
+            return False
+        try:
+            born, day = date.fromisoformat(p["dob"]), date.fromisoformat(on)
+            age = day.year - born.year - ((day.month, day.day) < (born.month, born.day))
+            if age >= (check.get("under") or 16):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
 
 
 def _staffing_gaps(tournament, matches, match_ids):

@@ -1,8 +1,11 @@
 """Command Centre v1 endpoints: agents, tasks, approvals, questions, activity."""
 from fastapi import APIRouter, Depends, HTTPException
 
+from pydantic import BaseModel
+
 from ..deps import (approval_context, current_user, engine_for,
                     get_store, programme_for_user, scoped)
+from ... import auth as authn
 from ..schemas import (ActivityItem, AgentStatus, AnswerIn, ApprovalOut,
                        DecideIn, QuestionOut, TaskDetail, TaskOut)
 from ...tools.core import SPECIALISTS
@@ -134,6 +137,56 @@ def task_detail(pid: str, task_id: str, user=Depends(current_user)):
             "blockers": unmet_names}
 
 
+class TaskActionIn(BaseModel):
+    action: str
+    reason: str = ""
+
+
+@router.post("/programmes/{pid}/tasks/{task_id}/action")
+def task_action(pid: str, task_id: str, body: TaskActionIn,
+                user=Depends(current_user)):
+    """Safe operator interventions that do not bypass durable-task controls."""
+    programme_for_user(pid, user)
+    st = get_store()
+    with scoped(pid):
+        task = st.get(task_id)
+        if not task or st.kind_of(task_id) != "task":
+            raise HTTPException(404, f"unknown task {task_id!r}")
+        status = task.get("status")
+        actor = getattr(user, "email", "human")
+        if body.action == "retry":
+            if status not in ("failed", "retry_wait"):
+                raise HTTPException(409, "only failed or retry_wait tasks can be retried")
+            updated = st.update(task_id, status="pending", attempts=0,
+                                next_attempt_at="", claimed_by="", lease_until="",
+                                last_error="",
+                                notes=list(task.get("notes") or []) +
+                                [f"Operator retry by {actor}: {body.reason}"])
+        elif body.action == "resume":
+            if status not in ("blocked", "waiting"):
+                raise HTTPException(409, "only blocked or waiting tasks can be resumed")
+            hard_deps = [d for d in (task.get("depends_on") or [])
+                         if (st.get(d) or {}).get("status") != "done"]
+            if hard_deps:
+                raise HTTPException(409, "hard dependencies are not complete")
+            updated = st.update(task_id, status="pending", attempts=0,
+                                dep_blocked=False,
+                                notes=list(task.get("notes") or []) +
+                                [f"Operator resume by {actor}: {body.reason}"])
+        elif body.action == "cancel":
+            if status in ("running",):
+                raise HTTPException(409, "running tasks must finish or lose their lease first")
+            updated = st.update(task_id, status="cancelled",
+                                claimed_by="", lease_until="",
+                                notes=list(task.get("notes") or []) +
+                                [f"Operator cancellation by {actor}: {body.reason}"])
+        else:
+            raise HTTPException(400, "action must be retry, resume or cancel")
+        st.add("audit", agent="operator", task=task_id, tool=f"task_{body.action}",
+               result={"status": "done", "operator": actor, "reason": body.reason})
+    return updated
+
+
 @router.get("/programmes/{pid}/approvals", response_model=list[ApprovalOut])
 def approvals(pid: str, user=Depends(current_user),
               tier: int | None = None, decision: str | None = None):
@@ -153,6 +206,44 @@ def approvals(pid: str, user=Depends(current_user),
     return rows
 
 
+def _approval_capability(a):
+    """Granular capability required to decide this approval, when the action is
+    consequential enough to need more than generic programme access."""
+    tool = a.get("tool") or ""
+    agent = a.get("agent") or ""
+    tier = a.get("tier")
+    # Tier-2 approvals are outbound-message campaigns: deciding them is a
+    # communications act regardless of which domain tool wraps the send.
+    if tier == 2:
+        return "communications"
+    if tool == "request_safety_signoff":
+        return "safety_signoff"
+    if agent == "safety" or tool in (
+            "verify_safety_check", "verify_medical_credentials",
+            "record_medical_booking", "book_medical_coverage",
+            "verify_venue_documents", "record_weather_decision",
+            "designate_event_lead", "acknowledge_incident",
+            "verify_staff_qualification"):
+        return "safety_evidence"
+    if agent == "safeguarding" or tool in (
+            "verify_participant_age", "verify_guardian_consent",
+            "approve_participant"):
+        return "safeguarding"
+    if tool in ("execute_payment", "record_commitment") or (
+            agent == "finance" and tier == 3):
+        return "finance_approvals"
+    if tool == "record_pledge":
+        return "sponsorship"
+    if tool == "place_order" or agent == "procurement":
+        return "procurement"
+    if tool in ("confirm_booking", "mark_booking_confirmed",
+                "cancel_booking", "hold_booking") or agent == "venue":
+        return "venues"
+    if tool == "verify_match_result":
+        return "tournament"
+    return None
+
+
 @router.post("/approvals/{approval_id}/decide", response_model=dict)
 def decide(approval_id: str, body: DecideIn, user=Depends(current_user)):
     from ...policy import decide as policy_decide
@@ -164,6 +255,13 @@ def decide(approval_id: str, body: DecideIn, user=Depends(current_user)):
     if pid != body.programme:
         raise HTTPException(400, "programme mismatch")
     programme_for_user(pid, user)
+    # Approving is consequential: it authorises the exact stored call, so it
+    # requires the domain capability. Rejecting is always allowed for any
+    # programme member — it only blocks the action and can never cause harm.
+    if body.approve:
+        required = _approval_capability(a)
+        if required and not authn.has_capability(user, required):
+            raise HTTPException(403, f"missing capability: {required}")
     engine_for(pid)                     # binds RT.store/adapter for decide()
     try:
         result = policy_decide(approval_id, body.approve)

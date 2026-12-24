@@ -4,9 +4,15 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from ..deps import current_user, engine_for, get_store, programme_for_user, scoped
+from ... import auth as authn
 from ...matchday import disruptions, evidence, portal, readiness, recovery, rehearsal
 
 router = APIRouter()
+
+
+def _require(user, capability):
+    if not authn.has_capability(user, capability):
+        raise HTTPException(403, f"missing capability: {capability}")
 
 
 def _live_mode(engine):
@@ -104,6 +110,7 @@ def list_disruptions(pid: str, user=Depends(current_user), status: str = "",
 @router.post("/programmes/{pid}/disruptions")
 def report_disruption(pid: str, body: DisruptionIn, user=Depends(current_user)):
     programme_for_user(pid, user)
+    _require(user, "operations")
     engine_for(pid)
     st = get_store()
     with scoped(pid):
@@ -132,6 +139,7 @@ def get_disruption(pid: str, disruption_id: str, user=Depends(current_user)):
 @router.post("/programmes/{pid}/disruptions/{disruption_id}/plan")
 def disruption_plan(pid: str, disruption_id: str, user=Depends(current_user)):
     programme_for_user(pid, user)
+    _require(user, "operations")
     engine_for(pid)
     st = get_store()
     with scoped(pid):
@@ -173,6 +181,7 @@ class RecoveryApprovalIn(BaseModel):
 def request_recovery_approval(pid: str, plan_id: str, body: RecoveryApprovalIn,
                               user=Depends(current_user)):
     programme_for_user(pid, user)
+    _require(user, "operations")
     engine_for(pid)
     st = get_store()
     with scoped(pid):
@@ -192,6 +201,7 @@ class RecoveryDecideIn(BaseModel):
 def decide_recovery(pid: str, approval_id: str, body: RecoveryDecideIn,
                     user=Depends(current_user)):
     programme_for_user(pid, user)
+    _require(user, "recovery_approvals")
     engine_for(pid)
     st = get_store()
     with scoped(pid):
@@ -229,6 +239,7 @@ class RehearsalDisruptionIn(BaseModel):
 @router.post("/programmes/{pid}/rehearsals")
 def create_rehearsal(pid: str, body: RehearsalIn, user=Depends(current_user)):
     programme_for_user(pid, user)
+    _require(user, "operations")
     engine_for(pid)
     st = get_store()
     with scoped(pid):
@@ -263,6 +274,7 @@ def get_rehearsal(pid: str, rehearsal_id: str, user=Depends(current_user)):
 @router.post("/programmes/{pid}/rehearsals/{rehearsal_id}/discard")
 def discard_rehearsal(pid: str, rehearsal_id: str, user=Depends(current_user)):
     programme_for_user(pid, user)
+    _require(user, "operations")
     engine_for(pid)
     st = get_store()
     with scoped(pid):
@@ -276,6 +288,7 @@ def discard_rehearsal(pid: str, rehearsal_id: str, user=Depends(current_user)):
 def rehearsal_disruption(pid: str, rehearsal_id: str, body: RehearsalDisruptionIn,
                          user=Depends(current_user)):
     programme_for_user(pid, user)
+    _require(user, "operations")
     engine_for(pid)
     st = get_store()
     with scoped(pid):
@@ -296,6 +309,7 @@ def rehearsal_disruption(pid: str, rehearsal_id: str, body: RehearsalDisruptionI
 def rehearsal_recover(pid: str, rehearsal_id: str, disruption_id: str,
                       user=Depends(current_user), approve: bool = True):
     programme_for_user(pid, user)
+    _require(user, "operations")
     engine_for(pid)
     st = get_store()
     with scoped(pid):
@@ -312,6 +326,7 @@ def rehearsal_recover(pid: str, rehearsal_id: str, disruption_id: str,
 def rehearsal_compare(pid: str, rehearsal_id: str, user=Depends(current_user),
                       tournament: str = ""):
     programme_for_user(pid, user)
+    _require(user, "operations")
     engine_for(pid)
     st = get_store()
     with scoped(pid):
@@ -327,6 +342,7 @@ def rehearsal_compare(pid: str, rehearsal_id: str, user=Depends(current_user),
 @router.get("/programmes/{pid}/evidence-pack")
 def evidence_pack(pid: str, user=Depends(current_user), tournament: str = ""):
     programme_for_user(pid, user)
+    _require(user, "evidence_export")
     engine_for(pid)
     st = get_store()
     with scoped(pid):
@@ -342,6 +358,7 @@ def evidence_pack(pid: str, user=Depends(current_user), tournament: str = ""):
 def portal_token(pid: str, tref: str, user=Depends(current_user)):
     """Enable (or return) the shareable public link for a tournament."""
     programme_for_user(pid, user)
+    _require(user, "operations")
     engine_for(pid)
     st = get_store()
     with scoped(pid):
@@ -356,6 +373,7 @@ def portal_token(pid: str, tref: str, user=Depends(current_user)):
 @router.delete("/programmes/{pid}/tournaments/{tref}/portal-token")
 def portal_revoke(pid: str, tref: str, user=Depends(current_user)):
     programme_for_user(pid, user)
+    _require(user, "operations")
     engine_for(pid)
     st = get_store()
     with scoped(pid):

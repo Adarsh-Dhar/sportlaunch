@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from ..deps import current_user, engine_for, get_store, programme_for_user, scoped
+from ... import auth as authn
 
 router = APIRouter()
 
@@ -149,6 +150,8 @@ def generate_run_sheet(pid: str, body: RunSheetIn, user=Depends(current_user)):
     """Generate a run sheet through the domain tool — it enforces safety
     sign-off itself and returns the reason when blocked."""
     programme_for_user(pid, user)
+    if not authn.has_capability(user, "operations"):
+        raise HTTPException(403, "missing capability: operations")
     from ...tools import domain as d
     st = get_store()
     with scoped(pid):

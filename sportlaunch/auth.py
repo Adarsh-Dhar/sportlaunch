@@ -98,7 +98,33 @@ def get_tenant(store, tenant_id):
 
 # -- users -------------------------------------------------------------------
 
-KNOWN_CAPABILITIES = frozenset({"safeguarding"})
+KNOWN_CAPABILITIES = frozenset({
+    # Programme administration is implicit for tenant members with programme access.
+    "community", "sponsorship", "participants", "safeguarding", "workforce",
+    "tournament", "venues", "finance", "finance_approvals", "procurement",
+    "safety_evidence", "safety_signoff", "incidents", "communications",
+    "operations", "recovery_approvals", "evidence_export",
+})
+
+CAPABILITY_LABELS = {
+    "community": "Community and outreach management",
+    "sponsorship": "Sponsorship and grant management",
+    "participants": "Participant registration management",
+    "safeguarding": "Restricted safeguarding data and decisions",
+    "workforce": "Workforce and volunteer management",
+    "tournament": "Tournament and fixture management",
+    "venues": "Venue discovery and booking management",
+    "finance": "Budget, obligation and procurement finance operations",
+    "finance_approvals": "Financial approvals and payment decisions",
+    "procurement": "Supplier, quote, order and delivery management",
+    "safety_evidence": "Safety and medical evidence verification",
+    "safety_signoff": "Event safety sign-off decisions",
+    "incidents": "Incident acknowledgement and resolution",
+    "communications": "Mailbox routing and delivery administration",
+    "operations": "Matchday operations, check-ins and broadcasts",
+    "recovery_approvals": "Disruption recovery approval decisions",
+    "evidence_export": "Evidence pack and public-result export",
+}
 
 
 def _user_dict(row):

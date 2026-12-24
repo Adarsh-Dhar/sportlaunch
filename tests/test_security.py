@@ -166,3 +166,94 @@ def test_cross_tenant_sensitive_data_isolated(client):
     progs = c.get("/api/v1/programmes").json()
     assert [p["id"] for p in progs] == [mine]
     assert c.get(f"/api/v1/programmes/{progs[0]['id']}/participants").status_code == 200
+
+
+def _seed_approval(store, pid, tool="execute_payment", tier=3, agent="finance"):
+    tok = PROGRAMME.set(pid)
+    try:
+        task = store.add("task", agent=agent, objective="pay", depends_on=[],
+                         status="running", notes=[], attempts=0, summary="")
+        return store.add("approval", scope=f"exact:{tool}", tool=tool,
+                         args={"invoice_id": "inv-x", "amount": 1}, tier=tier,
+                         agent=agent, task=task["id"], decision="pending")["id"]
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def test_management_writes_require_capabilities(client):
+    c, store = client
+    tenant = authn.create_tenant(store, "Club A")
+    user = _member(store, tenant["id"])
+    pid = _seed_sensitive(store, tenant["id"])
+    _login(c, user["email"])
+
+    # No capabilities: every management write is refused server-side.
+    assert c.post(f"/api/v1/programmes/{pid}/organisations",
+                  json={"name": "Club", "category": "club"}).status_code == 403
+    assert c.post(f"/api/v1/programmes/{pid}/participants",
+                  json={"synthetic_name": "P", "dob": "2015-01-01",
+                        "team": "U12", "guardian_contact_id": "c"}).status_code == 403
+    assert c.post(f"/api/v1/programmes/{pid}/safety-checks",
+                  json={"check": "first_aid_cover", "status": "done"}).status_code == 403
+    assert c.post(f"/api/v1/programmes/{pid}/broadcasts",
+                  json={"contact_ids": [], "message": "hi"}).status_code == 403
+
+    # Granting the matching capability opens exactly that domain.
+    _admin_login(c, store, email="root2@example.com")
+    r = c.post(f"/api/v1/admin/users/{user['id']}/capabilities",
+               json={"capabilities": ["community"]})
+    assert r.status_code == 200, r.text
+
+    c.post("/api/logout")
+    _login(c, user["email"])
+    assert c.post(f"/api/v1/programmes/{pid}/organisations",
+                  json={"name": "Club", "category": "club"}).status_code != 403
+    # ...but unrelated domains stay closed.
+    assert c.post(f"/api/v1/programmes/{pid}/safety-checks",
+                  json={"check": "first_aid_cover", "status": "done"}).status_code == 403
+
+
+def test_matchday_mutations_require_operations(client):
+    c, store = client
+    tenant = authn.create_tenant(store, "Club A")
+    user = _member(store, tenant["id"])
+    pid = _seed_sensitive(store, tenant["id"])
+    _login(c, user["email"])
+
+    assert c.post(f"/api/v1/programmes/{pid}/disruptions",
+                  json={"kind": "weather_warning", "on_date": "2027-01-01",
+                        "description": "storm"}).status_code == 403
+    assert c.post(f"/api/v1/programmes/{pid}/rehearsals",
+                  json={"name": "drill"}).status_code == 403
+    assert c.get(f"/api/v1/programmes/{pid}/evidence-pack").status_code == 403
+
+
+def test_approval_decision_requires_domain_capability(client):
+    c, store = client
+    tenant = authn.create_tenant(store, "Club A")
+    user = _member(store, tenant["id"])
+    pid = _seed_sensitive(store, tenant["id"])
+    approval_id = _seed_approval(store, pid)
+    _login(c, user["email"])
+
+    # Approving a finance action without finance_approvals is refused.
+    r = c.post(f"/api/v1/approvals/{approval_id}/decide",
+               json={"programme": pid, "approve": True})
+    assert r.status_code == 403
+    assert store.get(approval_id)["decision"] == "pending"
+
+    # Rejecting is always allowed — it can only block the action.
+    r = c.post(f"/api/v1/approvals/{approval_id}/decide",
+               json={"programme": pid, "approve": False})
+    assert r.status_code == 200, r.text
+    assert store.get(approval_id)["decision"] == "rejected"
+
+    # With the capability, approval is permitted (tool outcome aside).
+    approval2 = _seed_approval(store, pid)
+    authn.set_user_capabilities(store, user["id"], ["finance_approvals"])
+    c.post("/api/logout")
+    _login(c, user["email"])
+    r = c.post(f"/api/v1/approvals/{approval2}/decide",
+               json={"programme": pid, "approve": True})
+    assert r.status_code != 403, r.text
+    assert store.get(approval2)["decision"] == "approved"

@@ -86,13 +86,36 @@ def _first_match_date(store, tname):
     return dates[0] if dates else None
 
 
-def _participant_cleared(store, p, tname):
+def _age_check_for(p, on_date):
+    """Return the stored eligibility check for one exact match date."""
+    for check in (p.get("age_checks") or []):
+        if isinstance(check, dict) and check.get("on_date") == on_date:
+            return check
+    check = p.get("age_check") or {}
+    return check if check.get("on_date") == on_date else {}
+
+
+def _age_eligible_on(p, on_date):
+    check = _age_check_for(p, on_date)
+    if not check.get("eligible"):
+        return False
+    if not (p.get("dob") and on_date):
+        return bool(check.get("eligible"))
+    try:
+        born = date.fromisoformat(str(p["dob"]))
+        day = date.fromisoformat(str(on_date))
+    except (TypeError, ValueError):
+        return False
+    age = day.year - born.year - ((day.month, day.day) < (born.month, born.day))
+    return age < 16
+
+
+def _participant_cleared(store, p, tname, on_date=None):
     if not (p.get("approved") and p.get("consent") == "verified"
             and p.get("consent_verified_at") and p.get("dob_verified_at")):
         return False
-    check = p.get("age_check") or {}
-    first = _first_match_date(store, tname)
-    return bool(check.get("eligible")) and (not first or check.get("on_date") == first)
+    day = on_date or _first_match_date(store, tname)
+    return bool(day) and _age_eligible_on(p, day)
 
 
 # -- evidence helpers ---------------------------------------------------------
@@ -179,15 +202,50 @@ def _ctx(store, tname):
 
 # -- individual requirement evaluations ---------------------------------------
 
+def _booking_dates(b):
+    return {d for d in {b.get("date"), *(b.get("dates") or [])} if d}
+
+
+def _bookings_covering_date(ctx, on_date):
+    return [b for b in ctx["bookings"]
+            if b.get("status") == "confirmed" and on_date in _booking_dates(b)]
+
+
+def _booking_conflicts(ctx, booking, on_date):
+    """Confirmed bookings for the same venue covering the same match date."""
+    venue = booking.get("venue")
+    return [b["id"] for b in _bookings_covering_date(ctx, on_date)
+            if b["id"] != booking.get("id") and b.get("venue") == venue]
+
+
+def _select_venue_booking(ctx, m):
+    """Choose the confirmed booking for this match. A match may pin a venue;
+    otherwise the tournament's confirmed booking for the date is used. Returns
+    (booking, problems)."""
+    covering = _bookings_covering_date(ctx, m.get("date"))
+    wanted = m.get("venue")
+    candidates = [b for b in covering if not wanted or b.get("venue") == wanted]
+    if not candidates:
+        return None, []
+    booking = candidates[0]
+    problems = []
+    venue = ctx["venues"].get(booking.get("venue")) or _get(ctx["store"], booking.get("venue"))
+    if not venue:
+        problems.append("booking references an unknown venue")
+    elif venue.get("stage") in ("cancelled", "lost", "blocked"):
+        problems.append(f"venue stage is {venue.get('stage')}")
+    conflicts = _booking_conflicts(ctx, booking, m.get("date"))
+    if conflicts:
+        problems.append(f"conflicting confirmed booking(s): {', '.join(conflicts)}")
+    if not (booking.get("confirmed_at") and booking.get("confirmed_by")):
+        problems.append("booking lacks human confirmation evidence")
+    return booking, problems
+
+
 def _booking_covers_date(ctx, on_date):
-    """Confirmed venue booking covering this match date."""
-    for b in ctx["bookings"]:
-        if b.get("status") != "confirmed":
-            continue
-        dates = {b.get("date"), *(b.get("dates") or [])} - {None}
-        if on_date in dates:
-            return b
-    return None
+    """First confirmed venue booking covering this match date (compat helper)."""
+    rows = _bookings_covering_date(ctx, on_date)
+    return rows[0] if rows else None
 
 
 def _check_teams_schedule(ctx, m):
@@ -209,29 +267,47 @@ def _check_teams_schedule(ctx, m):
 
 
 def _check_venue(ctx, m):
-    b = _booking_covers_date(ctx, m.get("date"))
+    b, problems = _select_venue_booking(ctx, m)
     if b:
-        return _chk("venue_confirmed", True, f"Booking {b['id']} confirmed",
+        return _chk("venue_confirmed", not problems,
+                    f"Booking {b['id']} confirmed" if not problems
+                    else f"Booking {b['id']}: " + "; ".join(problems),
                     evidence=b["id"], evidence_at=b.get("created"),
-                    freshness=_freshness(b.get("confirmed_at"), b.get("created"))[0])
+                    freshness=_freshness(b.get("confirmed_at"), b.get("created"))[0],
+                    action="Resolve the venue booking problem before match day.")
+    covering = _bookings_covering_date(ctx, m.get("date"))
+    wanted = m.get("venue")
+    if wanted and covering:
+        reason = f"Confirmed booking(s) exist for {m.get('date')} but not for match venue {wanted}"
+    elif wanted:
+        reason = f"No confirmed booking for match venue {wanted} on {m.get('date')}"
+    else:
+        reason = f"No confirmed venue booking covers {m.get('date')}"
     outstanding = [x["id"] for x in ctx["bookings"]
                    if x.get("status") in ("requested", "hold_requested")
-                   and m.get("date") in ({x.get("date"), *(x.get("dates") or [])} - {None})]
-    reason = (f"Booking still awaiting confirmation ({', '.join(outstanding)})"
-              if outstanding else "No confirmed venue booking covers this date")
+                   and m.get("date") in _booking_dates(x)]
+    if outstanding:
+        reason += f"; outstanding request(s): {', '.join(outstanding)}"
     return _chk("venue_confirmed", False, reason,
-                action="Confirm a venue booking for this match date.")
+                action="Confirm a venue booking for this match date and venue.")
 
 
 def _check_venue_docs(ctx, m):
-    docs = ctx["venue_docs"]
+    booking, booking_problems = _select_venue_booking(ctx, m)
+    venue_id = (booking or {}).get("venue")
+    if not venue_id:
+        return _chk("venue_documents", False,
+                    "No confirmed venue booking identifies the venue for these documents",
+                    action="Confirm the venue booking before verifying venue documents.")
+    docs = [d for d in ctx["venue_docs"] if d.get("venue") == venue_id]
     today = date.today().isoformat()
-    verified = [d for d in docs if d.get("verified")]
+    verified = [d for d in docs if d.get("verified") and d.get("verified_by")
+                and (not d.get("expires_at") or d["expires_at"] >= today)]
     if not docs:
-        return _chk("venue_documents", False, "No venue safety documents on file",
-                    action="Obtain and verify venue safety documents.")
+        return _chk("venue_documents", False, "No venue safety documents for this venue",
+                    action="Obtain and verify venue safety documents for this venue.")
     expired = [d["id"] for d in docs if d.get("expires_at") and d["expires_at"] < today]
-    unverified = [d["id"] for d in docs if not d.get("verified")]
+    unverified = [d["id"] for d in docs if not d.get("verified") or not d.get("verified_by")]
     problems = []
     if unverified:
         problems.append(f"{len(unverified)} document(s) unverified")
@@ -249,13 +325,16 @@ def _check_participants(ctx, m):
     kids = [p for p in ctx["participants"]
             if p.get("team") in teams or p.get("team_id") in teams]
     if not kids:
-        return _chk("participant_eligibility", True, "No participants rostered",
-                    freshness="not_applicable")
-    uncleared = [p["id"] for p in kids if not _participant_cleared(ctx["store"], p, ctx["tname"])]
+        return _chk("participant_eligibility", False,
+                    "No verified participant roster for this match",
+                    action="Complete participant registration, age verification and safeguarding clearance.")
+    uncleared = [p["id"] for p in kids
+                 if not _participant_cleared(ctx["store"], p, ctx["tname"], m.get("date"))]
     return _chk("participant_eligibility", not uncleared,
-                f"{len(uncleared)} participant(s) not cleared" if uncleared else "All rostered participants cleared",
+                f"{len(uncleared)} participant(s) not cleared for {m.get('date')}" if uncleared
+                else "All rostered participants cleared for this match date",
                 evidence=",".join(p["id"] for p in kids[:5]) or None,
-                action="Complete guardian consent, age verification and approval.")
+                action="Complete guardian consent, age verification and approval for this match date.")
 
 
 def _reply_covers(store, out_id, contact_id, on_date, role, tname):
@@ -280,7 +359,7 @@ def _usable_assignment(store, ctx, a, m):
     """Assignment counts only with a real availability reply and, for
     qualified roles, verified human qualification + credential."""
     if a.get("match"):
-        if a["match"] != m["id"]:
+        if a["match"] != m["id"] or a.get("date") != m.get("date"):
             return False
     elif not (a.get("tournament") == ctx["tname"] and a.get("date") == m.get("date")):
         return False
@@ -450,13 +529,16 @@ def _check_weather(store, ctx, m, live_mode):
     if live_mode and latest.get("simulated"):
         problems.append("weather data is simulated on a live programme")
     material = [a for a in (forecast.get("alerts") or []) if a != "lightning_data_unavailable"]
-    decision = None
     if material:
         decision = next((x for x in ctx["weather_decisions"]
                          if x.get("on_date") == d
-                         and x.get("decision") in ("proceed", "mitigate")), None)
+                         and x.get("decision") in ("proceed", "mitigate", "postpone")), None)
         if not decision:
             problems.append(f"weather alert {material} needs a human safety decision")
+        elif decision.get("decision") == "postpone":
+            problems.append("human safety decision is to postpone this match date")
+        elif (decision.get("decided_at") or "") < (latest.get("retrieved_at") or ""):
+            problems.append("human weather decision predates the latest forecast; review again")
     fresh, _ = _freshness(latest.get("retrieved_at"))
     return _chk("weather", not problems, "; ".join(problems) or "Weather verified",
                 evidence=latest["id"], evidence_at=latest.get("retrieved_at"),
@@ -464,15 +546,42 @@ def _check_weather(store, ctx, m, live_mode):
                 action="Re-check weather and record a human safety decision.")
 
 
+def _equipment_linked(ctx, o, m):
+    """An order counts only when it is explicitly scoped to this tournament or
+    this match — a generic procurement record cannot satisfy every fixture."""
+    match_ids = o.get("match_ids") or []
+    if match_ids and m["id"] not in match_ids:
+        return False
+    if o.get("tournament"):
+        return o.get("tournament") == ctx["tname"]
+    return bool(match_ids)
+
+
 def _check_equipment(ctx, m):
-    usable = [o for o in ctx["orders"]
-              if o.get("status") in ("confirmed", "ordered", "in_transit", "delivered")]
-    return _chk("equipment", bool(usable),
-                f"{len(usable)} procurement order(s) on file" if usable
-                else "No confirmed equipment orders on file",
-                evidence=",".join(o["id"] for o in usable[:5]) or None,
-                evidence_at=max((o.get("created") or "" for o in usable), default="") or None,
-                action="Confirm equipment orders and delivery for match day.")
+    ready_status = ("confirmed", "ordered", "in_transit", "delivered")
+    orders = [o for o in ctx["orders"]
+              if o.get("status") in ready_status
+              and _equipment_linked(ctx, o, m)
+              and o.get("items")
+              and o.get("expected_delivery")
+              and o["expected_delivery"] <= (m.get("date") or "")]
+    problems = []
+    for o in ctx["orders"]:
+        if o.get("status") not in ready_status:
+            problems.append(f"{o['id']} status {o.get('status')}")
+        elif not _equipment_linked(ctx, o, m):
+            problems.append(f"{o['id']} not linked to this match/tournament")
+        elif not o.get("expected_delivery"):
+            problems.append(f"{o['id']} has no expected delivery date")
+        elif o["expected_delivery"] > (m.get("date") or ""):
+            problems.append(f"{o['id']} expected {o['expected_delivery']} after {m.get('date')}")
+    return _chk("equipment", bool(orders),
+                f"{len(orders)} linked procurement order(s) ready" if orders
+                else "No compatible equipment order ready" +
+                     (f"; issues: {'; '.join(problems[:4])}" if problems else "; no orders on file"),
+                evidence=",".join(o["id"] for o in orders[:5]) or None,
+                evidence_at=max((o.get("created") or "" for o in orders), default="") or None,
+                action="Link a compatible order to this match with a delivery date on or before match day.")
 
 
 def _check_spending(ctx, m):
@@ -483,8 +592,12 @@ def _check_spending(ctx, m):
                if a.get("decision") == "pending" and not a.get("superseded")
                and (a.get("tier") or 0) >= 3]
     problems = []
-    if total and remaining < 0:
+    if not total:
+        problems.append("no programme budget recorded")
+    elif remaining < 0:
         problems.append(f"committed {committed} exceeds budget {total}")
+    if committed and not total:
+        problems.append("commitments exist without a recorded budget")
     ok = not problems
     reason = "; ".join(problems) if problems else (
         f"Budget healthy (remaining {remaining:.0f})" if total else "No budget recorded")
@@ -492,42 +605,102 @@ def _check_spending(ctx, m):
         reason += f"; {len(pending)} approval(s) still pending"
     return _chk("spending_approval", ok, reason,
                 evidence=",".join(a["id"] for a in pending[:5]) or None,
-                action="Resolve pending financial approvals and budget pressure.")
+                action="Record the budget, resolve pending financial approvals and reduce overspending.")
+
+
+EMERGENCY_PLAN_FIELDS = ("location", "entrance", "coordinator", "first_aid_contact",
+                         "medical_facility", "access", "evacuation", "comms",
+                         "escalation", "recording")
+
+
+def _safety_check_verified(ctx, check):
+    today = date.today().isoformat()
+    rows = [r for r in _find(ctx["store"], "safety", tournament=ctx["tname"], check=check)
+            if r.get("status") == "verified"
+            and (not r.get("expires_at") or r["expires_at"] >= today)]
+    return rows[-1] if rows else None
 
 
 def _check_emergency(ctx, m):
     plans = ctx["emergency_plans"]
     contacts = ctx["emergency_contacts"]
     problems = []
+    plan = None
+    for p in plans:
+        nested = p.get("plan") or {}
+        missing = [k for k in EMERGENCY_PLAN_FIELDS
+                   if not (p.get(k) or nested.get(k))]
+        if not missing:
+            plan = p
+            break
+        problems.append(f"plan {p['id']} missing {', '.join(missing)}")
     if not plans:
         problems.append("no emergency response plan")
+    contact_rec = None
+    for c in contacts:
+        entries = c.get("contacts") or []
+        roles = {e.get("role") for e in entries if isinstance(e, dict)}
+        reachable = [e for e in entries
+                     if isinstance(e, dict) and (e.get("contact_id") or e.get("phone_or_email") or e.get("email"))]
+        if {"event_lead", "first_aid"} <= roles and reachable:
+            contact_rec = c
+            break
+        problems.append(f"contacts {c['id']} lack authorised event_lead/first_aid reachability")
     if not contacts:
         problems.append("no emergency contacts recorded")
-    latest = max((p.get("created") or "" for p in plans + contacts), default="")
-    return _chk("emergency_plan", not problems, "; ".join(problems) or "Plan and contacts on file",
-                evidence=",".join([p["id"] for p in plans[:3]] + [c["id"] for c in contacts[:3]]) or None,
+    evidence_rows = []
+    for check in ("emergency_plan", "emergency_contacts"):
+        rec = _safety_check_verified(ctx, check)
+        if not rec:
+            problems.append(f"{check} is not human-verified")
+        else:
+            evidence_rows.append(rec)
+    latest = max([*(p.get("verified_at") or p.get("created") or "" for p in plans),
+                  *(c.get("verified_at") or c.get("created") or "" for c in contacts),
+                  *(r.get("verified_at") or r.get("created") or "" for r in evidence_rows)],
+                 default="")
+    ok = plan is not None and contact_rec is not None and not problems
+    return _chk("emergency_plan", ok, "; ".join(problems) or "Plan and contacts verified",
+                evidence=",".join([x["id"] for x in ([plan] if plan else []) +
+                                          ([contact_rec] if contact_rec else []) +
+                                          evidence_rows[:2]]) or None,
                 evidence_at=latest or None,
-                action="Record the emergency plan and contacts.")
+                action="Complete and human-verify the emergency plan and contacts.")
+
+
+def _run_sheet_covers(sheet, m):
+    ids = sheet.get("match_ids") or []
+    if ids:
+        return m["id"] in ids
+    return sheet.get("match_id") == m["id"]
 
 
 def _check_run_sheet(ctx, m):
     sheets = [s for s in ctx["run_sheets"] if not s.get("invalidated")]
+    fingerprint = _fingerprint(store=ctx["store"], ctx=ctx)
     current = [s for s in ctx["signoffs"]
-               if not s.get("invalidated")
-               and s.get("fingerprint") == _fingerprint(store=ctx["store"], ctx=ctx)]
-    valid = [s for s in sheets if s.get("signoff_id") in {x["id"] for x in current}]
+               if not s.get("invalidated") and s.get("fingerprint") == fingerprint]
+    current_ids = {x["id"]: x for x in current}
+    valid = [s for s in sheets
+             if s.get("signoff_id") in current_ids
+             and _run_sheet_covers(s, m)
+             and (not s.get("assessment_version")
+                  or s.get("assessment_version") == current_ids[s["signoff_id"]].get("assessment_version"))]
     if valid:
         s = valid[-1]
-        return _chk("run_sheet", True, f"Run sheet {s['id']} linked to current sign-off",
+        return _chk("run_sheet", True, f"Run sheet {s['id']} covers this match and current sign-off",
                     evidence=s["id"], evidence_at=s.get("created"),
                     action="")
-    reason = ("Run sheet missing or invalidated" if sheets or ctx["run_sheets"]
-              else "No run sheet created")
+    covering = [s for s in sheets if _run_sheet_covers(s, m)]
+    evidence_id = (covering or sheets or ctx["run_sheets"] or [{}])[-1].get("id")
     if ctx["run_sheets"] and not sheets:
         reason = "All run sheets invalidated by a material change"
-    return _chk("run_sheet", False, reason,
-                evidence=(sheets or ctx["run_sheets"] or [{}])[-1].get("id"),
-                action="Re-validate safety and generate a fresh run sheet.")
+    elif covering:
+        reason = "Run sheet is not linked to the current safety sign-off"
+    else:
+        reason = "No run sheet covers this match"
+    return _chk("run_sheet", False, reason, evidence=evidence_id,
+                action="Re-validate safety and generate a fresh run sheet for this match.")
 
 
 def _fingerprint(store=None, ctx=None):

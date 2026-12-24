@@ -1,9 +1,12 @@
 "use client";
 
-import { v1 } from "@/lib/api";
+import { v1, type Rec } from "@/lib/api";
 import { RecordTable, Tabs } from "@/components/records";
-import { Card, CardContent, EmptyState, ErrorState, PageHeader, Skeleton } from "@/components/ui";
-import { useQuery } from "@tanstack/react-query";
+import { ActionDrawer, type RowAction } from "@/components/actions";
+import {
+  Button, Card, CardContent, EmptyState, ErrorState, Input, PageHeader, Select, Skeleton,
+} from "@/components/ui";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams } from "next/navigation";
 import { useState } from "react";
 
@@ -12,14 +15,58 @@ const STAGES = ["prospected", "research", "qualified", "proposal", "submitted", 
 export default function SponsorshipPage() {
   const { programmeId: pid } = useParams<{ programmeId: string }>();
   const [tab, setTab] = useState("pipeline");
+  const [selected, setSelected] = useState<Rec | null>(null);
+  const qc = useQueryClient();
   const sponsors = useQuery({ queryKey: ["sponsors", pid], queryFn: () => v1.sponsors(pid), refetchInterval: 15_000 });
   const outreach = useQuery({ queryKey: ["outreach", pid], queryFn: () => v1.outreach(pid), refetchInterval: 15_000 });
+  const contacts = useQuery({ queryKey: ["contacts", pid], queryFn: () => v1.contacts(pid), refetchInterval: 30_000 });
+
+  const [form, setForm] = useState({ name: "", contact_id: "", fit_reason: "" });
+  const createSponsor = useMutation({
+    mutationFn: () => v1.createSponsor(pid, { name: form.name, contact_id: form.contact_id, fit_reason: form.fit_reason }),
+    onSuccess: () => {
+      setForm({ name: "", contact_id: "", fit_reason: "" });
+      qc.invalidateQueries({ queryKey: ["sponsors", pid] });
+    },
+  });
 
   if (sponsors.isLoading) return <Skeleton className="h-72" />;
   if (sponsors.isError) return <ErrorState error={sponsors.error} />;
 
   const rows = sponsors.data ?? [];
   const byStage = STAGES.map((s) => ({ stage: s, rows: rows.filter((r) => String(r.stage ?? "prospected") === s) }));
+  const sponsorContacts = contacts.data ?? [];
+
+  const actions: RowAction[] = [
+    {
+      key: "proposal", label: "Submit proposal",
+      fields: [{ name: "proposal_text", label: "Proposal text", type: "textarea", required: true }],
+      run: (v, r) => v1.sponsorProposal(pid, String(r.id), v.proposal_text ?? ""),
+      hint: "Moves the sponsor to proposal stage (approval-gated outbound).",
+    },
+    {
+      key: "interest", label: "Record interest",
+      fields: [{ name: "evidence_id", label: "Inbound reply / evidence id", required: true }],
+      run: (v, r) => v1.sponsorInterest(pid, String(r.id), v.evidence_id ?? ""),
+    },
+    {
+      key: "pledge", label: "Record pledge",
+      fields: [
+        { name: "amount", label: "Amount", type: "number", required: true },
+        { name: "money_received", label: "Money received?", type: "select", options: ["no", "yes"], defaultValue: "no" },
+      ],
+      run: (v, r) => v1.sponsorPledge(pid, String(r.id), Number(v.amount), v.money_received === "yes"),
+      hint: "Human decision — records a funding commitment.",
+    },
+    {
+      key: "deliverable", label: "Track deliverable",
+      fields: [
+        { name: "item", label: "Deliverable item", required: true },
+        { name: "delivered", label: "Delivered?", type: "select", options: ["no", "yes"], defaultValue: "no" },
+      ],
+      run: (v, r) => v1.sponsorDeliverable(pid, String(r.id), v.item ?? "", v.delivered === "yes"),
+    },
+  ];
 
   return (
     <div>
@@ -35,6 +82,19 @@ export default function SponsorshipPage() {
 
       {tab === "pipeline" && (
         <div className="space-y-4">
+          <Card><CardContent className="flex flex-wrap items-end gap-2 p-3">
+            <Input className="w-48" placeholder="Sponsor name" value={form.name}
+              onChange={(e) => setForm({ ...form, name: e.target.value })} />
+            <Select value={form.contact_id} onChange={(e) => setForm({ ...form, contact_id: e.target.value })} aria-label="Sponsor contact">
+              <option value="">Contact…</option>
+              {sponsorContacts.map((c) => <option key={String(c.id)} value={String(c.id)}>{String(c.name ?? c.id)}</option>)}
+            </Select>
+            <Input className="w-64" placeholder="Fit reason" value={form.fit_reason}
+              onChange={(e) => setForm({ ...form, fit_reason: e.target.value })} />
+            <Button size="sm" disabled={!form.name.trim() || !form.contact_id || createSponsor.isPending}
+              onClick={() => createSponsor.mutate()}>Add sponsor</Button>
+            {createSponsor.isError && <span className="text-xs text-red-600">{(createSponsor.error as Error).message}</span>}
+          </CardContent></Card>
           {byStage.filter((g) => g.rows.length).map((g) => (
             <Card key={g.stage}>
               <CardContent className="p-0">
@@ -44,7 +104,8 @@ export default function SponsorshipPage() {
                 <table className="w-full text-sm">
                   <tbody>
                     {g.rows.map((r, i) => (
-                      <tr key={String(r.id ?? i)} className="border-b border-slate-50 last:border-0">
+                      <tr key={String(r.id ?? i)} onClick={() => setSelected(r)}
+                        className="cursor-pointer border-b border-slate-50 last:border-0 hover:bg-slate-50">
                         <td className="px-4 py-2 font-medium text-slate-800">{String(r.name ?? r.id)}</td>
                         <td className="px-4 py-2 text-slate-600">{String(r.amount ?? r.asked ?? "—")}</td>
                         <td className="px-4 py-2 text-xs text-slate-400">{String(r.fit_reason ?? r.notes ?? "")}</td>
@@ -55,7 +116,7 @@ export default function SponsorshipPage() {
               </CardContent>
             </Card>
           ))}
-          {!rows.length && <Card><EmptyState title="No sponsors yet" hint="The Sponsorship agent discovers and qualifies funders." /></Card>}
+          {!rows.length && <Card><EmptyState title="No sponsors yet" hint="Add a sponsor above or let the Sponsorship agent discover and qualify funders." /></Card>}
         </div>
       )}
 
@@ -65,6 +126,15 @@ export default function SponsorshipPage() {
           <RecordTable rows={outreach.data.inbound} columns={["text", "source"]} emptyTitle="No replies" />
         </div>
       )}
+
+      <ActionDrawer
+        key={String(selected?.id ?? "none")}
+        row={selected}
+        title={selected ? `Sponsor · ${String(selected.name ?? selected.id)}` : undefined}
+        actions={actions}
+        onClose={() => setSelected(null)}
+        onDone={() => qc.invalidateQueries({ queryKey: ["sponsors", pid] })}
+      />
     </div>
   );
 }

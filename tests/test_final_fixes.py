@@ -189,7 +189,11 @@ def _guardian(store, email="guardian@example.org"):
 
 def _clear_participant(store, engine, p_id, guardian_id):
     """Drive a participant through every safeguarding gate to approved."""
-    domain.check_age(p_id)
+    tournament = store.get(p_id).get("tournament", "")
+    dates = sorted({m["date"] for m in store.find("match", tournament=tournament)
+                    if m.get("date")})
+    for day in dates or [""]:
+        domain.check_age(p_id, on_date=day)
     _approve_if_needed(domain.verify_participant_age(p_id, "birth certificate sighted"))
     token = AGENT.set("safeguarding")
     try:

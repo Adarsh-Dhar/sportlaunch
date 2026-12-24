@@ -108,7 +108,8 @@ def test_every_tool_on_every_agent(tmp_path):
                 team="A", guardian_contact_id=guardian, tournament="t")["id"]
     run("safeguarding", "read_inbox")
     run("safeguarding", "search_crm", category="guardian")
-    run("safeguarding", "check_age", participant_id=child)
+    for day in sorted({m["date"] for m in matches}):
+        run("safeguarding", "check_age", participant_id=child, on_date=day)
     run("safeguarding", "verify_participant_age", participant_id=child,
         source_checked="birth certificate sighted")
     run("safeguarding", "send_guardian_form", guardian_contact_id=guardian, message="Consent form")
@@ -241,6 +242,7 @@ def test_every_tool_on_every_agent(tmp_path):
         run(agent, "classify_reply", interaction_id=reply(cid), label="other")
         run(agent, "schedule_follow_up", contact_id=cid, due_date="2027-01-01", note="n")
         org = run(agent, "upsert_organisation", name=agent, category="school", city="Pune")["id"]
+        run(agent, "update_organisation", organisation_id=org, category="club", city="Mumbai")
         run(agent, "log_interaction", contact_id=cid, note="n")
         run(agent, "set_pipeline_stage", organisation_id=org, stage="interested", evidence_id=reply(cid))
     for agent in ("community", "venue"):
@@ -275,6 +277,8 @@ def test_every_tool_on_every_agent(tmp_path):
     order = store.find("order")[0]["id"]
     run("procurement", "create_purchase_order", supplier="S", items="kit", amount=100)
     run("procurement", "track_delivery", order_id=order)
+    run("procurement", "update_order_status", order_id=order, status="in_transit",
+        note="dispatched", expected_delivery="2027-01-12")
     obligation = run("finance", "create_obligation", label="x", amount=100)["id"]
     run("finance", "record_commitment", label="x", amount=100,
         source_type="obligation", source_id=obligation)

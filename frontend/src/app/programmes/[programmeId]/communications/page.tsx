@@ -21,6 +21,7 @@ export default function CommunicationsPage() {
   const invalidate = () => qc.invalidateQueries({ queryKey: ["comms", pid] });
   const disconnect = useMutation({ mutationFn: (id: string) => v1.disconnectMail(pid, id), onSuccess: invalidate });
   const retry = useMutation({ mutationFn: (id: string) => v1.retryMail(id), onSuccess: invalidate });
+  const reconcile = useMutation({ mutationFn: (id: string) => v1.reconcileMail(id), onSuccess: invalidate });
   const reprocess = useMutation({ mutationFn: (id: string) => v1.reprocessMail(id), onSuccess: invalidate });
   const [routeAgent, setRouteAgent] = useState("venue");
   const [routeAcct, setRouteAcct] = useState("");
@@ -109,7 +110,13 @@ export default function CommunicationsPage() {
       )}
 
       {tab === "outbox" && (
-        <OutboxTable rows={d.outbox} accounts={accountsById} onRetry={(id) => retry.mutate(id)} retryBusy={retry.isPending} />
+        <OutboxTable
+          rows={d.outbox}
+          accounts={accountsById}
+          onRetry={(id) => retry.mutate(id)}
+          onReconcile={(id) => reconcile.mutate(id)}
+          retryBusy={retry.isPending || reconcile.isPending}
+        />
       )}
       {tab === "inbox" && (
         <div className="space-y-2">
@@ -142,36 +149,59 @@ export default function CommunicationsPage() {
   );
 }
 
-function OutboxTable({ rows, accounts, onRetry, retryBusy }: {
-  rows: Rec[]; accounts: Map<unknown, Rec>; onRetry: (id: string) => void; retryBusy: boolean;
+function OutboxTable({ rows, accounts, onRetry, onReconcile, retryBusy }: {
+  rows: Rec[];
+  accounts: Map<unknown, Rec>;
+  onRetry: (id: string) => void;
+  onReconcile: (id: string) => void;
+  retryBusy: boolean;
 }) {
   const [open, setOpen] = useState<string | null>(null);
   return (
     <div className="space-y-2">
       {rows.map((o) => {
-        const retryable = ["delivery_failed", "unknown"].includes(String(o.status));
+        const retryable = String(o.status) === "delivery_failed";
+        const reconcilable = String(o.status) === "unknown";
         const expanded = open === o.id;
         return (
           <Card key={String(o.id)}>
             <CardContent className="p-3">
-              <button className="flex w-full flex-wrap items-center gap-3 text-left" onClick={() => setOpen(expanded ? null : String(o.id))}>
-                <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm font-medium text-slate-800">{String(o.subject || "(no subject)")}</p>
-                  <p className="text-xs text-slate-500">
-                    to {String(o.recipient)} · from {String(accounts.get(o.mail_account_id)?.email ?? "?")} · {String(o.attempts ?? 0)} attempts
-                  </p>
-                </div>
-                <StatusBadge status={String(o.status)} />
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  className="flex min-w-0 flex-1 flex-wrap items-center gap-3 text-left"
+                  onClick={() => setOpen(expanded ? null : String(o.id))}
+                  aria-expanded={expanded}
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-medium text-slate-800">{String(o.subject || "(no subject)")}</p>
+                    <p className="text-xs text-slate-500">
+                      to {String(o.recipient)} · from {String(accounts.get(o.mail_account_id)?.email ?? "?")} · {String(o.attempts ?? 0)} attempts
+                    </p>
+                  </div>
+                  <StatusBadge status={String(o.status)} />
+                </button>
+                {reconcilable && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => onReconcile(String(o.id))}
+                    disabled={retryBusy}
+                  >
+                    Reconcile
+                  </Button>
+                )}
                 {retryable && (
                   <Button
-                    size="sm" variant="secondary"
-                    onClick={(e) => { e.stopPropagation(); onRetry(String(o.id)); }}
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => onRetry(String(o.id))}
                     disabled={retryBusy}
                   >
                     Retry
                   </Button>
                 )}
-              </button>
+              </div>
               {expanded && (
                 <div className="mt-3 space-y-2 border-t border-slate-100 pt-3 text-xs text-slate-600">
                   {o.last_error != null && <p className="text-red-600">Error: {String(o.last_error)}</p>}

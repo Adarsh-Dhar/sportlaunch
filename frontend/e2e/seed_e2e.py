@@ -37,11 +37,18 @@ def main():
     tid = tenant["id"] if tenant else auth.create_tenant(st, "E2E Club")["id"]
 
     email = "e2e@sportlaunch.local"
+    # The member drives every operator journey, so it holds all capabilities
+    # except 'safeguarding' — the redaction spec asserts restricted data stays
+    # hidden for non-privileged members.
+    caps = sorted(c for c in auth.KNOWN_CAPABILITIES if c != "safeguarding")
     try:
         auth.create_user(st, email=email, password="e2e-password-123",
-                         display_name="E2E User", tenant_id=tid, role="member")
+                         display_name="E2E User", tenant_id=tid, role="member",
+                         capabilities=caps)
     except ValueError:
-        pass  # already exists
+        existing = next((u for u in auth.list_users(st) if u["email"] == email), None)
+        if existing:
+            auth.set_user_capabilities(st, existing["id"], caps)
 
     # Tag the programme with the most tasks so the member login lands on
     # the richest workspace. Admins still see every programme.

@@ -5,12 +5,12 @@ import { Button, ErrorState, Select, Skeleton, StatusBadge } from "@/components/
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity, Bot, CalendarRange, CircleDollarSign, ClipboardCheck, FileText,
-  Globe, HeartPulse, LayoutDashboard, LogOut, Mail, Package, Radio, ShieldCheck,
-  Trophy, Users, Wallet, Wrench, type LucideIcon,
+  Globe, HeartPulse, LayoutDashboard, LogOut, Mail, Menu, Package, Radio,
+  ShieldCheck, Trophy, Users, Wallet, Wrench, X, type LucideIcon,
 } from "lucide-react";
 import Link from "next/link";
 import { useParams, usePathname, useRouter } from "next/navigation";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 
 type NavItem = { href: string; label: string; icon: LucideIcon; soon?: boolean };
 
@@ -71,6 +71,8 @@ export default function ProgrammeLayout({ children }: { children: React.ReactNod
   const router = useRouter();
   const pathname = usePathname();
   const qc = useQueryClient();
+  const [navOpen, setNavOpen] = useState(false);
+  const [navPath, setNavPath] = useState(pathname);
 
   const me = useQuery({ queryKey: ["me"], queryFn: authApi.me });
   const programmes = useQuery({ queryKey: ["programmes"], queryFn: v1.programmes });
@@ -89,6 +91,20 @@ export default function ProgrammeLayout({ children }: { children: React.ReactNod
     if (me.isError) router.replace("/login");
   }, [me.isError, router]);
 
+  if (navPath !== pathname) {
+    setNavPath(pathname);
+    setNavOpen(false);
+  }
+
+  useEffect(() => {
+    if (!navOpen) return;
+    const close = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setNavOpen(false);
+    };
+    document.addEventListener("keydown", close);
+    return () => document.removeEventListener("keydown", close);
+  }, [navOpen]);
+
   if (me.isLoading || programmes.isLoading) {
     return (
       <div className="flex min-h-screen">
@@ -103,13 +119,33 @@ export default function ProgrammeLayout({ children }: { children: React.ReactNod
 
   return (
     <div className="flex min-h-screen">
+      {navOpen && (
+        <button
+          type="button"
+          aria-label="Close navigation"
+          className="fixed inset-0 z-30 bg-black/50 lg:hidden"
+          onClick={() => setNavOpen(false)}
+        />
+      )}
       {/* Sidebar */}
-      <aside className="flex w-60 shrink-0 flex-col bg-navy-900 text-slate-300">
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 flex w-64 shrink-0 flex-col bg-navy-900 text-slate-300 transition-transform lg:static lg:translate-x-0 ${
+          navOpen ? "translate-x-0" : "-translate-x-full"
+        }`}
+      >
         <div className="border-b border-navy-700 px-4 py-4">
           <Link href="/programmes" className="text-lg font-semibold text-white">
             SportLaunch
           </Link>
           <p className="mt-0.5 truncate text-xs text-slate-400">{me.data?.email}</p>
+          <button
+            type="button"
+            aria-label="Close navigation"
+            className="absolute right-3 top-4 rounded p-1 text-slate-400 hover:bg-navy-800 hover:text-white lg:hidden"
+            onClick={() => setNavOpen(false)}
+          >
+            <X className="h-4 w-4" />
+          </button>
         </div>
         <nav className="flex-1 overflow-y-auto px-2 py-3">
           {NAV.map((section) => (
@@ -168,7 +204,15 @@ export default function ProgrammeLayout({ children }: { children: React.ReactNod
 
       {/* Main */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-10 flex flex-wrap items-center gap-3 border-b border-slate-200 bg-white px-6 py-3">
+        <header className="sticky top-0 z-10 flex flex-wrap items-center gap-3 border-b border-slate-200 bg-white px-4 py-3 sm:px-6">
+          <button
+            type="button"
+            aria-label="Open navigation"
+            className="rounded-md border border-slate-200 p-2 text-slate-600 hover:bg-slate-50 lg:hidden"
+            onClick={() => setNavOpen(true)}
+          >
+            <Menu className="h-5 w-5" />
+          </button>
           <Select
             className="max-w-xs"
             value={pid}

@@ -675,6 +675,23 @@ def upsert_organisation(name: str, category: str, city: str) -> dict:
 
 
 @tool(1)
+def update_organisation(organisation_id: str, name: str = None, category: str = None,
+                        city: str = None) -> dict:
+    """Update editable CRM fields on an existing organisation."""
+    rec = RT.store.get(organisation_id)
+    if not rec or RT.store.kind_of(organisation_id) != "organisation":
+        raise Blocked("unknown organisation")
+    patch = {k: v for k, v in (("name", name), ("category", category), ("city", city))
+             if v is not None}
+    if not patch:
+        return rec
+    if patch.get("name") and any(o["id"] != organisation_id and o.get("name") == patch["name"]
+                                 for o in RT.store.find("organisation")):
+        raise Blocked("Another organisation already uses that name.")
+    return RT.store.update(organisation_id, **patch)
+
+
+@tool(1)
 def log_interaction(contact_id: str, note: str) -> dict:
     """Note a meeting or call."""
     return RT.store.add("note", contact=contact_id, text=note, task=TASK.get())
@@ -694,4 +711,5 @@ PLANNING = [get_programme_state, create_task, update_task, assign_task,
             set_task_dependencies, waive_dependency, request_user_input,
             request_approval]
 DISCOVERY = [web_search, search_places, get_place_details, calculate_distance, get_weather]
-OUTREACH += [draft_message, classify_reply, schedule_follow_up, upsert_organisation, log_interaction, set_pipeline_stage]
+OUTREACH += [draft_message, classify_reply, schedule_follow_up, upsert_organisation,
+             update_organisation, log_interaction, set_pipeline_stage]

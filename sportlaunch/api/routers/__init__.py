@@ -1,8 +1,8 @@
 from fastapi import APIRouter
 
-from . import admin, command, comms, matchday, people, programmes, public, resources, sports
+from . import admin, command, comms, management, matchday, people, programmes, public, resources, sports
 
 router = APIRouter()
 for mod in (programmes, command, people, sports, resources, comms, admin,
-            matchday, public):
+            matchday, management, public):
     router.include_router(mod.router)

@@ -9,6 +9,11 @@ from ... import auth as authn
 router = APIRouter()
 
 
+def _require(user, capability):
+    if not authn.has_capability(user, capability):
+        raise HTTPException(403, f"missing capability: {capability}")
+
+
 def _tool_call(pid, fn, *args, **kwargs):
     """Run an existing domain tool server-side (human path, audited)."""
     engine_for(pid)
@@ -46,6 +51,7 @@ class OrganisationIn(BaseModel):
 @router.post("/programmes/{pid}/organisations")
 def create_organisation(pid: str, body: OrganisationIn, user=Depends(current_user)):
     programme_for_user(pid, user)
+    _require(user, "community")
     from ...tools import core as c
     data, res = _tool_call(pid, c.upsert_organisation, body.name, body.category, body.city)
     _tool_error(res)
@@ -62,6 +68,7 @@ def set_stage(pid: str, oid: str, body: StageIn, user=Depends(current_user)):
     """Move an organisation along the outreach pipeline. interested/declined
     still require a real inbound reply as evidence (enforced by the tool)."""
     programme_for_user(pid, user)
+    _require(user, "community")
     from ...tools import core as c
     data, res = _tool_call(pid, c.set_pipeline_stage, oid, body.stage, body.evidence_id)
     _tool_error(res)
@@ -110,6 +117,7 @@ class ContactIn(BaseModel):
 @router.post("/programmes/{pid}/contacts")
 def create_contact(pid: str, body: ContactIn, user=Depends(current_user)):
     programme_for_user(pid, user)
+    _require(user, "community")
     from ...tools import core as c
     data, res = _tool_call(pid, c.upsert_contact, body.name, body.category, body.email, body.role)
     _tool_error(res)
@@ -119,6 +127,7 @@ def create_contact(pid: str, body: ContactIn, user=Depends(current_user)):
 @router.post("/programmes/{pid}/contacts/{cid}/opt-out")
 def opt_out(pid: str, cid: str, user=Depends(current_user)):
     programme_for_user(pid, user)
+    _require(user, "community")
     from ...tools import core as c
     data, res = _tool_call(pid, c.opt_out_contact, cid)
     _tool_error(res)

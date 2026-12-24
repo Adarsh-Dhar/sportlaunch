@@ -58,7 +58,22 @@ def retry(body: RetryIn, user=Depends(current_user)):
     row = mailinfra.retry_outbox(st, body.id)
     if row is None:
         raise HTTPException(404, f"unknown outbox id {body.id!r}")
+    if row.get("retry_error"):
+        raise HTTPException(409, row["retry_error"])
     return row
+
+
+@router.post("/communications/reconcile")
+def reconcile(body: RetryIn, user=Depends(current_user)):
+    """Reconcile one ambiguous send without blindly resending it."""
+    st = get_store()
+    row = mailinfra.get_outbox(st, body.id)
+    if row is None or not authn.can_access_programme(st, user, row.get("programme_id")):
+        raise HTTPException(404, f"unknown outbox id {body.id!r}")
+    if row.get("status") != "unknown":
+        raise HTTPException(409, "only unknown delivery outcomes can be reconciled")
+    mailinfra._reconcile(st, row)
+    return mailinfra.get_outbox(st, body.id)
 
 
 class ReprocessIn(BaseModel):

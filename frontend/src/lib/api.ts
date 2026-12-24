@@ -45,6 +45,8 @@ export const api = {
   get: <T>(path: string) => request<T>(path),
   post: <T>(path: string, body?: unknown) =>
     request<T>(path, { method: "POST", body: JSON.stringify(body ?? {}) }),
+  patch: <T>(path: string, body?: unknown) =>
+    request<T>(path, { method: "PATCH", body: JSON.stringify(body ?? {}) }),
   del: <T>(path: string) => request<T>(path, { method: "DELETE" }),
 };
 
@@ -211,6 +213,8 @@ export const v1 = {
   },
   task: (pid: string, tid: string) =>
     api.get<TaskDetail>(`/api/v1/programmes/${pid}/tasks/${tid}`),
+  taskAction: (pid: string, tid: string, action: "retry" | "resume" | "cancel", reason: string) =>
+    api.post<Task>(`/api/v1/programmes/${pid}/tasks/${tid}/action`, { action, reason }),
   approvals: (pid: string, params?: { tier?: number; decision?: string }) => {
     const q = new URLSearchParams();
     if (params?.tier != null) q.set("tier", String(params.tier));
@@ -270,6 +274,7 @@ export const v1 = {
   setMailRoute: (pid: string, agent: string, account_id: string) =>
     api.post(`/api/v1/programmes/${pid}/communications/route`, { agent, account_id }),
   retryMail: (id: string) => api.post(`/api/v1/communications/retry`, { id }),
+  reconcileMail: (id: string) => api.post(`/api/v1/communications/reconcile`, { id }),
   reprocessMail: (inbox_id: string) => api.post(`/api/v1/communications/reprocess`, { inbox_id }),
   disconnectMail: (pid: string, account_id: string) =>
     api.post(`/api/v1/programmes/${pid}/communications/disconnect`, { account_id }),
@@ -281,6 +286,120 @@ export const v1 = {
   setUserCapabilities: (uid: string, capabilities: string[]) =>
     api.post<Record<string, unknown>>(`/api/v1/admin/users/${uid}/capabilities`, { capabilities }),
   adminTenants: () => api.get<Record<string, unknown>[]>("/api/v1/admin/tenants"),
+
+  // ---- operator management actions -------------------------------------------
+  updateOrganisation: (pid: string, oid: string, body: Record<string, unknown>) =>
+    api.patch<Rec>(`/api/v1/programmes/${pid}/organisations/${oid}`, body),
+  createSponsor: (pid: string, body: { name: string; contact_id: string; fit_reason?: string }) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/sponsors`, body),
+  sponsorProposal: (pid: string, sid: string, proposal_text: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/sponsors/${sid}/proposal`, { proposal_text }),
+  sponsorInterest: (pid: string, sid: string, evidence_id: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/sponsors/${sid}/interest`, { evidence_id }),
+  sponsorPledge: (pid: string, sid: string, amount: number, money_received: boolean) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/sponsors/${sid}/pledge`, { amount, money_received }),
+  sponsorDeliverable: (pid: string, sid: string, item: string, delivered: boolean) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/sponsors/${sid}/deliverable`, { item, delivered }),
+  registerParticipant: (pid: string, body: Record<string, unknown>) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/participants`, body),
+  participantAgeCheck: (pid: string, rid: string, on_date = "", under = 16) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/participants/${rid}/age-check`, { on_date, under }),
+  verifyParticipantAge: (pid: string, rid: string, source_checked: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/participants/${rid}/verify-age`, { source_checked }),
+  participantConsentRequest: (pid: string, rid: string, message: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/participants/${rid}/consent-request`, { message }),
+  recordParticipantConsent: (pid: string, rid: string, evidence_id: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/participants/${rid}/record-consent`, { evidence_id }),
+  verifyParticipantConsent: (pid: string, rid: string, evidence_id: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/participants/${rid}/verify-consent`, { evidence_id }),
+  approveParticipant: (pid: string, rid: string, tournament = "") =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/participants/${rid}/approve`, { tournament }),
+  flagParticipant: (pid: string, rid: string, concern: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/participants/${rid}/flag`, { concern }),
+  createVenue: (pid: string, body: { name: string; contact_id: string; city?: string; capacity?: number }) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/venues`, body),
+  updateVenue: (pid: string, vid: string, body: Record<string, unknown>) =>
+    api.patch<Rec>(`/api/v1/programmes/${pid}/venues/${vid}`, body),
+  venueQuoteRequest: (pid: string, vid: string, on_date: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/venues/${vid}/quote-request`, { on_date }),
+  recordVenueQuote: (pid: string, vid: string, amount: number, evidence_id: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/venues/${vid}/quote`, { amount, evidence_id }),
+  requestVenueBooking: (pid: string, vid: string, on_date: string, amount: number, tournament = "") =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/venues/${vid}/booking`, { on_date, amount, tournament }),
+  confirmBooking: (pid: string, bid: string, evidence_id: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/bookings/${bid}/confirm`, { evidence_id }),
+  cancelBooking: (pid: string, bid: string, reason: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/bookings/${bid}/cancel`, { reason }),
+  staffCredential: (pid: string, contact_id: string, role: string, document: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/staff-credentials`, { contact_id, role, document }),
+  verifyStaffCredential: (pid: string, contact_id: string, role: string, credential_id = "") =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/staff-credentials/verify`, { contact_id, role, credential_id }),
+  availabilityRequest: (pid: string, contact_id: string, on_date: string, role: string, tournament = "") =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/availability-requests`, { contact_id, on_date, role, tournament }),
+  assignShift: (pid: string, body: Record<string, unknown>) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/assignments`, body),
+  cancelAssignment: (pid: string, aid: string, reason: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/assignments/${aid}/cancel`, { reason }),
+  createTeams: (pid: string, team_names: string[], tournament = "") =>
+    api.post<Rec[]>(`/api/v1/programmes/${pid}/teams`, { team_names, tournament }),
+  generateFixtures: (pid: string, start_date: string, matches_per_day = 2, tournament = "") =>
+    api.post<Rec[]>(`/api/v1/programmes/${pid}/fixtures`, { start_date, matches_per_day, tournament }),
+  recordMatchScore: (pid: string, mid: string, body: Record<string, unknown>) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/matches/${mid}/score`, body),
+  verifyMatchResult: (pid: string, mid: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/matches/${mid}/verify-result`, {}),
+  generateBracket: (pid: string) =>
+    api.post<Rec[]>(`/api/v1/programmes/${pid}/tournament/bracket`, {}),
+  createBudgetLine: (pid: string, label: string, amount: number) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/budget-lines`, { label, amount }),
+  createObligation: (pid: string, label: string, amount: number) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/obligations`, { label, amount }),
+  createCommitment: (pid: string, label: string, amount: number, source_type = "", source_id = "") =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/commitments`, { label, amount, source_type, source_id }),
+  createInvoice: (pid: string, supplier: string, amount: number) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/invoices`, { supplier, amount }),
+  payInvoice: (pid: string, iid: string, amount: number) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/invoices/${iid}/payment`, { amount }),
+  requestSupplierQuote: (pid: string, contact_id: string, items: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/supplier-quote-requests`, { contact_id, items }),
+  placeOrder: (pid: string, supplier: string, items: string, amount: number) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/orders`, { supplier, items, amount }),
+  createPurchaseOrder: (pid: string, supplier: string, items: string, amount: number) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/purchase-orders`, { supplier, items, amount }),
+  reconcileInvoice: (pid: string, iid: string, order_id: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/invoices/${iid}/reconcile`, { order_id }),
+  riskAssessment: (pid: string, hazards: Record<string, unknown>[], tournament = "") =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/risk-assessments`, { hazards, tournament }),
+  updateSafetyCheck: (pid: string, check: string, status: string, note = "", tournament = "") =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/safety-checks`, { check, status, note, tournament }),
+  verifySafetyCheck: (pid: string, check: string, note = "", tournament = "") =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/safety-checks/verify`, { check, status: "verified", note, tournament }),
+  medicalQuoteRequest: (pid: string, contact_id: string, on_date: string, details = "") =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/medical-quote-requests`, { contact_id, on_date, details }),
+  medicalBooking: (pid: string, body: Record<string, unknown>) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/medical-bookings`, body),
+  verifyMedicalCredentials: (pid: string, booking_id: string, note = "") =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/medical-credentials/verify`, { booking_id, note }),
+  weatherCheck: (pid: string, city: string, on_date = "", tournament = "") =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/weather-checks`, { city, on_date, tournament }),
+  weatherDecision: (pid: string, on_date: string, decision: string, note = "", tournament = "") =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/weather-decisions`, { on_date, decision, note, tournament }),
+  emergencyPlan: (pid: string, plan: Record<string, unknown>, tournament = "") =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/emergency-plans`, { plan, tournament }),
+  emergencyContacts: (pid: string, contacts: Record<string, unknown>[], tournament = "") =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/emergency-contacts`, { contacts, tournament }),
+  createIncident: (pid: string, body: { description: string; severity?: string; location?: string; tournament?: string }) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/incidents`, body),
+  acknowledgeIncident: (pid: string, iid: string, note = "") =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/incidents/${iid}/acknowledge`, { note }),
+  resolveIncident: (pid: string, iid: string, resolution: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/incidents/${iid}/resolve`, { resolution }),
+  safetySignoff: (pid: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/safety-signoff`, {}),
+  checkin: (pid: string, person: string, tournament = "") =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/checkins`, { person, tournament }),
+  broadcast: (pid: string, contact_ids: string[], message: string) =>
+    api.post<Rec[]>(`/api/v1/programmes/${pid}/broadcasts`, { contact_ids, message }),
 
   // ---- matchday ----------------------------------------------------------------
   matchdayTournament: (pid: string) =>

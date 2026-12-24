@@ -89,11 +89,12 @@ def venue_and_docs(store, pid):
                       email="ground@example.com")
         store.update(v["id"], contact=c["id"])
         store.add("booking", venue=v["id"], date=MDATE, amount=5000,
-                  tournament=TNAME, status="confirmed")
+                  tournament=TNAME, status="confirmed", confirmed_at=now(),
+                  confirmed_by="human")
         for i, kind in enumerate(("safety", "insurance", "fire")):
-            store.add("venue_doc", tournament=TNAME, name=f"doc-{kind}", doc_type=kind,
-                      expires_at="2028-01-01", verified=True, verified_by="human",
-                      verified_at=now())
+            store.add("venue_doc", tournament=TNAME, venue=v["id"], name=f"doc-{kind}",
+                      doc_type=kind, expires_at="2028-01-01", verified=True,
+                      verified_by="human", verified_at=now())
         return v["id"]
     finally:
         PROGRAMME.reset(tok)
@@ -127,9 +128,21 @@ def weather(store, pid):
 def emergency(store, pid):
     tok = scoped(pid)
     try:
-        store.add("emergency_plan", tournament=TNAME, plan={"evacuation": "Gate B"})
+        store.add("emergency_plan", tournament=TNAME, location="Riverside Ground",
+                  entrance="Main gate", coordinator="Event Lead",
+                  first_aid_contact="City Clinic", medical_facility="City Hospital",
+                  access="Stewards at gate", evacuation="Gather at Gate B",
+                  comms="WhatsApp group", escalation="Call 108",
+                  recording="Incident log at desk")
         store.add("emergency_contacts", tournament=TNAME,
-                  contacts=[{"name": "Event Lead", "phone": "999"}])
+                  contacts=[{"name": "Event Lead", "role": "event_lead",
+                             "phone_or_email": "lead@example.com"},
+                            {"name": "City Clinic", "role": "first_aid",
+                             "phone_or_email": "clinic@example.com"}],
+                  event_lead="lead@example.com")
+        for check in ("emergency_plan", "emergency_contacts"):
+            store.add("safety", tournament=TNAME, check=check, status="verified",
+                      verified_by="human", verified_at=now())
     finally:
         PROGRAMME.reset(tok)
 
@@ -143,7 +156,8 @@ def run_sheet(store, pid, tname=TNAME):
                             fingerprint=fp, assessment_version="v1",
                             approved_by="human", approved_at=now())
         return store.add("run_sheet", tournament=tname, signoff_id=signoff["id"],
-                         match_ids=[m["id"] for m in ctx["matches"]])
+                         match_ids=[m["id"] for m in ctx["matches"]],
+                         assessment_version=signoff.get("assessment_version"))
     finally:
         PROGRAMME.reset(tok)
 
@@ -151,14 +165,21 @@ def run_sheet(store, pid, tname=TNAME):
 def order(store, pid):
     tok = scoped(pid)
     try:
+        match_id = store.find("match", tournament=TNAME)[0]["id"]
         return store.add("order", supplier="Kit Co", items="bib set", amount=2000,
-                         tournament=TNAME, status="delivered")
+                         tournament=TNAME, match_ids=[match_id], status="delivered",
+                         expected_delivery=MDATE)
     finally:
         PROGRAMME.reset(tok)
 
 
 def fully_ready(store, pid):
+    store.add("budget", label="programme", amount=100000)
     venue_and_docs(store, pid)
+    store.add("participant", tournament=TNAME, team="Rovers", name="Player One",
+              dob=(date.today() - timedelta(days=365 * 14)).isoformat(),
+              approved=True, consent="verified", consent_verified_at=now(),
+              dob_verified_at=now(), age_check={"eligible": True, "on_date": MDATE})
     medical(store, pid)
     weather(store, pid)
     emergency(store, pid)
@@ -219,6 +240,192 @@ def test_match_readiness_at_risk_nonmandatory(env):
         PROGRAMME.reset(tok)
     assert r["status"] == "AT_RISK"
     assert [c["key"] for c in r["blockers"]] == ["equipment"]
+
+
+def test_readiness_rejects_cross_venue_documents_and_unconfirmed_booking(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        venue = store.find("venue")[0]
+        booking = store.find("booking")[0]
+        other = store.add("venue", name="Other Ground", city="Pune")
+        store.update(booking["id"], status="requested", confirmed_at=None, confirmed_by=None)
+        for doc in store.find("venue_doc"):
+            store.update(doc["id"], venue=other["id"])
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    failed = {c["key"] for c in r["blockers"]}
+    assert {"venue_confirmed", "venue_documents"} <= failed
+    assert r["status"] == "NO_GO"
+
+
+def test_readiness_rejects_empty_participant_roster(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        for p in store.find("participant"):
+            store.delete(p["id"])
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    check = next(c for c in r["checks"] if c["key"] == "participant_eligibility")
+    assert check["status"] == "fail" and check["mandatory"]
+    assert r["status"] == "NO_GO"
+
+
+def test_participant_age_is_checked_against_each_match_date(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    later = (date.today() + timedelta(days=21)).isoformat()
+    tok = scoped(pid)
+    try:
+        t = store.find("tournament")[0]
+        store.update(t["id"], end_date=later)
+        store.add("match", tournament=TNAME, tournament_id=t["id"],
+                  stage="Group A", team_a="Rovers", team_b="Wanderers",
+                  date=later, slot=2, status="scheduled",
+                  required_roles={"referee": 1, "assistant_referee": 1},
+                  qualified_roles=["referee", "assistant_referee"])
+        p = store.find("participant")[0]
+        for match in store.find("match", tournament=TNAME):
+            check_date = match["date"]
+            store.update(p["id"], dob=(date.today() - timedelta(days=365 * 16)).isoformat(),
+                         age_check={"eligible": True, "on_date": check_date})
+            r = readiness.calculate_match_readiness(match["id"], store=store, live_mode=False)
+            assert any(c["key"] == "participant_eligibility" and c["status"] == "fail"
+                       for c in r["checks"])
+    finally:
+        PROGRAMME.reset(tok)
+    assert r["status"] == "NO_GO"
+
+
+def test_stale_weather_alert_requires_human_decision(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        for w in store.find("weather_check"):
+            store.update(w["id"], forecast={"date": MDATE, "source": "sim",
+                                             "alerts": ["storm_warning"]})
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    weather = next(c for c in r["checks"] if c["key"] == "weather")
+    assert weather["status"] == "fail" and weather["mandatory"]
+    assert "human safety decision" in weather["reason"]
+    assert r["status"] == "NO_GO"
+
+
+def test_staffing_assignment_for_wrong_date_does_not_count(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        for a in store.find("assignment"):
+            store.update(a["id"], date="2020-01-01")
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    staffing = next(c for c in r["checks"] if c["key"] == "staffing")
+    assert staffing["status"] == "fail" and staffing["mandatory"]
+    assert r["status"] == "NO_GO"
+
+
+def test_conflicting_venue_booking_is_no_go(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        b = store.find("booking")[0]
+        store.add("booking", venue=b["venue"], date=MDATE, amount=1,
+                  tournament=TNAME, status="confirmed", confirmed_at=now(),
+                  confirmed_by="human")
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    venue = next(c for c in r["checks"] if c["key"] == "venue_confirmed")
+    assert venue["status"] == "fail" and "conflicting" in venue["reason"]
+    assert r["status"] == "NO_GO"
+
+
+def test_weather_decision_must_postdate_latest_forecast(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        for w in store.find("weather_check"):
+            store.update(w["id"], forecast={"date": MDATE, "source": "sim",
+                                             "alerts": ["storm_warning"]})
+        store.add("weather_decision", tournament=TNAME, on_date=MDATE,
+                  decision="proceed", decided_by="human",
+                  decided_at="2000-01-01T00:00:00+00:00")
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    weather = next(c for c in r["checks"] if c["key"] == "weather")
+    assert weather["status"] == "fail" and "predates" in weather["reason"]
+    assert r["status"] == "NO_GO"
+
+
+def test_unlinked_or_undated_equipment_order_is_not_ready(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        for o in store.find("order"):
+            store.update(o["id"], tournament="", match_ids=[], expected_delivery="")
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    equipment = next(c for c in r["checks"] if c["key"] == "equipment")
+    assert equipment["status"] == "fail" and "not linked" in equipment["reason"]
+    assert r["status"] == "AT_RISK"
+
+
+def test_incomplete_emergency_plan_is_no_go(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        plan = store.find("emergency_plan")[0]
+        store.update(plan["id"], evacuation="")
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    emergency_check = next(c for c in r["checks"] if c["key"] == "emergency_plan")
+    assert emergency_check["status"] == "fail" and emergency_check["mandatory"]
+    assert r["status"] == "NO_GO"
+
+
+def test_run_sheet_must_cover_the_match(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        t = store.find("tournament")[0]
+        other = store.add("match", tournament=TNAME, tournament_id=t["id"],
+                          stage="Group A", team_a="Rovers", team_b="Wanderers",
+                          date=MDATE, slot=2, status="scheduled",
+                          required_roles={"referee": 1, "assistant_referee": 1},
+                          qualified_roles=["referee", "assistant_referee"])
+        r = readiness.calculate_match_readiness(other["id"], store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    sheet = next(c for c in r["checks"] if c["key"] == "run_sheet")
+    assert sheet["status"] == "fail" and "this match" in sheet["reason"]
 
 
 def test_medical_failure_is_no_go(env):

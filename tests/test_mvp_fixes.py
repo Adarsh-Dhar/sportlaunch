@@ -78,6 +78,9 @@ def test_safeguarding_full_approval_path(tmp_path):
     domain.record_consent(child, consent_reply)
     assert _approve_if_needed(domain.approve_participant(child))["status"] == "blocked"   # consent not verified
     _approve_if_needed(domain.verify_guardian_consent(child, consent_reply))
+    # Eligibility must be checked on every match date, not just the first.
+    for day in sorted({m["date"] for m in store.find("match", tournament="t") if m.get("date")}):
+        domain.check_age(child, on_date=day)
     ok = _approve_if_needed(domain.approve_participant(child))
     assert ok["status"] == "succeeded"
     assert store.get(child)["approved"] is True

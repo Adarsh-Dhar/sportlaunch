@@ -35,6 +35,10 @@ export default function CommunityPage() {
     mutationFn: ({ oid, s, ev }: { oid: string; s: string; ev: string }) => v1.setOrgStage(pid, oid, s, ev),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["orgs", pid] }),
   });
+  const updateOrg = useMutation({
+    mutationFn: ({ oid, body }: { oid: string; body: Record<string, unknown> }) => v1.updateOrganisation(pid, oid, body),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["orgs", pid] }),
+  });
 
   const loading = orgs.isLoading || contacts.isLoading || outreach.isLoading;
   const error = orgs.error || contacts.error || outreach.error;
@@ -123,19 +127,29 @@ export default function CommunityPage() {
           onStage={(s, ev) => stage.mutate({ oid: String(selected.id), s, ev })}
           stageBusy={stage.isPending}
           stageError={stage.isError ? (stage.error as Error).message : null}
+          onUpdate={tab === "organisations" ? (body: Record<string, unknown>) => updateOrg.mutate({ oid: String(selected.id), body }) : undefined}
+          updateBusy={updateOrg.isPending}
+          updateError={updateOrg.isError ? (updateOrg.error as Error).message : null}
         />
       )}
     </div>
   );
 }
 
-function StagePanel({ row, onClose, onStage, stageBusy, stageError }: {
+function StagePanel({ row, onClose, onStage, stageBusy, stageError, onUpdate, updateBusy, updateError }: {
   row: Rec; onClose: () => void;
   onStage: (stage: string, evidence: string) => void;
   stageBusy: boolean; stageError: string | null;
+  onUpdate?: (body: Record<string, unknown>) => void;
+  updateBusy: boolean; updateError: string | null;
 }) {
   const [s, setS] = useState(String(row.stage ?? "identified"));
   const [ev, setEv] = useState("");
+  const [edit, setEdit] = useState({
+    name: String(row.name ?? ""),
+    category: String(row.category ?? ""),
+    city: String(row.city ?? ""),
+  });
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/30" onClick={onClose}>
       <div className="h-full w-full max-w-md overflow-y-auto bg-white p-5 shadow-xl" onClick={(e) => e.stopPropagation()}>
@@ -151,6 +165,27 @@ function StagePanel({ row, onClose, onStage, stageBusy, stageError }: {
             </div>
           ))}
         </dl>
+        {onUpdate && (
+          <div className="mb-4 border-t border-slate-100 pt-3">
+            <p className="mb-2 text-xs font-semibold uppercase text-slate-400">Edit organisation</p>
+            <div className="space-y-2">
+              <Input value={edit.name} onChange={(e) => setEdit({ ...edit, name: e.target.value })} placeholder="Name" aria-label="Organisation name" />
+              <Select value={edit.category} onChange={(e) => setEdit({ ...edit, category: e.target.value })} aria-label="Organisation category">
+                {["ngo", "school", "venue", "sponsor", "coach", "umpire", "volunteer", "medical", "supplier"].map((c) => <option key={c}>{c}</option>)}
+              </Select>
+              <Input value={edit.city} onChange={(e) => setEdit({ ...edit, city: e.target.value })} placeholder="City" aria-label="Organisation city" />
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={updateBusy || !edit.name.trim()}
+                onClick={() => onUpdate({ name: edit.name.trim(), category: edit.category, city: edit.city.trim() })}
+              >
+                Save details
+              </Button>
+              {updateError && <p className="text-xs text-red-600">{updateError}</p>}
+            </div>
+          </div>
+        )}
         <div className="border-t border-slate-100 pt-3">
           <p className="mb-2 text-xs font-semibold uppercase text-slate-400">Pipeline stage</p>
           <div className="flex gap-2">

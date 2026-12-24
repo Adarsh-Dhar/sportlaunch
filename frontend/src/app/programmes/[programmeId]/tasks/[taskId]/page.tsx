@@ -2,11 +2,12 @@
 
 import { v1 } from "@/lib/api";
 import {
-  Badge, Card, CardContent, CardHeader, CardTitle, EmptyState, ErrorState,
-  PageHeader, Skeleton, StatusBadge, fmtDate,
+  Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, ErrorState,
+  Input, PageHeader, Skeleton, StatusBadge, fmtDate,
 } from "@/components/ui";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams } from "next/navigation";
+import { useState } from "react";
 
 function JsonBlock({ value, label }: { value: unknown; label?: string }) {
   return (
@@ -21,7 +22,17 @@ function JsonBlock({ value, label }: { value: unknown; label?: string }) {
 
 export default function TaskDetailPage() {
   const { programmeId: pid, taskId } = useParams<{ programmeId: string; taskId: string }>();
+  const qc = useQueryClient();
+  const [reason, setReason] = useState("");
   const q = useQuery({ queryKey: ["task", pid, taskId], queryFn: () => v1.task(pid, taskId), refetchInterval: 8_000 });
+  const action = useMutation({
+    mutationFn: (kind: "retry" | "resume" | "cancel") => v1.taskAction(pid, taskId, kind, reason),
+    onSuccess: () => {
+      setReason("");
+      qc.invalidateQueries({ queryKey: ["task", pid, taskId] });
+      qc.invalidateQueries({ queryKey: ["tasks", pid] });
+    },
+  });
 
   if (q.isLoading) return <Skeleton className="h-96" />;
   if (q.isError) return <ErrorState error={q.error} />;
@@ -99,6 +110,36 @@ export default function TaskDetailPage() {
         </div>
 
         <div className="space-y-4">
+          <Card>
+            <CardHeader><CardTitle>Operator controls</CardTitle></CardHeader>
+            <CardContent className="space-y-3">
+              <Input
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+                placeholder="Reason for intervention (audited)"
+                aria-label="Intervention reason"
+              />
+              <div className="flex flex-wrap gap-2">
+                {["retry", "resume", "cancel"].map((kind) => (
+                  <Button
+                    key={kind}
+                    size="sm"
+                    variant={kind === "cancel" ? "danger" : "secondary"}
+                    disabled={action.isPending || !reason.trim()}
+                    onClick={() => {
+                      if (kind === "cancel" && !window.confirm("Cancel this task? Its completion will not be verified.")) return;
+                      action.mutate(kind as "retry" | "resume" | "cancel");
+                    }}
+                  >
+                    {kind[0].toUpperCase() + kind.slice(1)} task
+                  </Button>
+                ))}
+              </div>
+              {action.isError && <p className="text-xs text-red-600">{(action.error as Error).message}</p>}
+              {action.isSuccess && <p className="text-xs text-emerald-700">Task updated.</p>}
+            </CardContent>
+          </Card>
+
           <Card>
             <CardHeader><CardTitle>Details</CardTitle></CardHeader>
             <CardContent>
