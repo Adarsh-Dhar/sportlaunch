@@ -108,6 +108,7 @@ class User(Base):
                               nullable=True, index=True)   # NULL = platform admin
     role = mapped_column(sa.String, nullable=False, default="member")  # admin / member
     mfa_secret = mapped_column(sa.String, nullable=True)   # base32 TOTP seed; NULL = not enrolled
+    capabilities = mapped_column(JSONType, nullable=True)  # e.g. ["safeguarding"]; NULL/[] = none
     created = mapped_column(sa.DateTime(timezone=True), nullable=False)
     last_login_at = mapped_column(sa.DateTime(timezone=True), nullable=True)
 

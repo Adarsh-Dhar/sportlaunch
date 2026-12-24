@@ -56,6 +56,7 @@ export interface User {
   display_name?: string | null;
   tenant_id?: string | null;
   role: string;
+  capabilities?: string[];
 }
 
 export interface Programme {
@@ -245,7 +246,11 @@ export const v1 = {
   outreach: (pid: string) =>
     api.get<{ outbound: Rec[]; inbound: Rec[]; campaigns: Rec[]; followups: Rec[] }>(`/api/v1/programmes/${pid}/outreach`),
   participants: (pid: string) =>
-    api.get<{ participants: Rec[]; consents: Rec[]; flags: Rec[] }>(`/api/v1/programmes/${pid}/participants`),
+    api.get<{
+      participants: Rec[];
+      consents: Rec[] | { restricted: boolean; count: number };
+      flags: Rec[] | { restricted: boolean; count: number };
+    }>(`/api/v1/programmes/${pid}/participants`),
   tournament: (pid: string) =>
     api.get<TournamentState>(`/api/v1/programmes/${pid}/tournament`),
   venues: (pid: string) =>
@@ -273,6 +278,8 @@ export const v1 = {
   mailOAuthStart: (pid: string) =>
     api.get<{ url: string }>(`/api/v1/programmes/${pid}/communications/oauth/start`),
   adminUsers: () => api.get<Record<string, unknown>[]>("/api/v1/admin/users"),
+  setUserCapabilities: (uid: string, capabilities: string[]) =>
+    api.post<Record<string, unknown>>(`/api/v1/admin/users/${uid}/capabilities`, { capabilities }),
   adminTenants: () => api.get<Record<string, unknown>[]>("/api/v1/admin/tenants"),
 
   // ---- matchday ----------------------------------------------------------------

@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from ..deps import current_user, engine_for, get_store, programme_for_user, scoped
+from ... import auth as authn
 
 router = APIRouter()
 
@@ -72,12 +73,31 @@ def set_stage(pid: str, oid: str, body: StageIn, user=Depends(current_user)):
 @router.get("/programmes/{pid}/contacts")
 def contacts(pid: str, user=Depends(current_user), category: str | None = None):
     programme_for_user(pid, user)
+    privileged = authn.can_view_sensitive(user)
     st = get_store()
     with scoped(pid):
         rows = st.find("contact")
     if category:
         rows = [r for r in rows if r.get("category") == category]
+    if not privileged:
+        rows = [_redact_guardian_contact(r) for r in rows]
     return rows
+
+
+_GUARDIAN_CONTACT_FIELDS = ("email", "phone", "address", "notes")
+
+
+def _redact_guardian_contact(row):
+    """Guardian contact details are restricted safeguarding data. Ordinary
+    programme members still need the contact's existence/role for operations
+    but not the channels used to reach the family."""
+    if row.get("role") != "guardian":
+        return row
+    out = dict(row)
+    for f in _GUARDIAN_CONTACT_FIELDS:
+        if f in out and out[f]:
+            out[f] = "[restricted]"
+    return out
 
 
 class ContactIn(BaseModel):
@@ -137,14 +157,34 @@ def outreach(pid: str, user=Depends(current_user)):
 def participants(pid: str, user=Depends(current_user)):
     """Participant register with guardian-consent and eligibility state.
 
-    Sensitive fields (dob, guardian contact details) are included only for
-    users who can already access the programme — tighten further when
-    granular safeguarding roles exist.
+    Dates of birth, guardian identity and consent evidence are restricted
+    safeguarding data: only users with the 'safeguarding' capability (or
+    platform admins) receive them. Everyone else gets the operational
+    fields needed to run the programme (consent status, eligibility,
+    approval state) plus redacted counts for the safeguarding records.
     """
     programme_for_user(pid, user)
+    privileged = authn.can_view_sensitive(user)
     st = get_store()
     with scoped(pid):
         parts = st.find("participant")
         consents = st.find("guardian_consent")
         flags = st.find("flag")
+    if not privileged:
+        parts = [_redact_participant(p) for p in parts]
+        return {"participants": parts,
+                "consents": {"restricted": True, "count": len(consents)},
+                "flags": {"restricted": True, "count": len(flags)}}
     return {"participants": parts, "consents": consents, "flags": flags}
+
+
+_PARTICIPANT_RESTRICTED_FIELDS = ("dob", "guardian", "consent_evidence",
+                                  "medical_notes", "notes")
+
+
+def _redact_participant(row):
+    out = dict(row)
+    for f in _PARTICIPANT_RESTRICTED_FIELDS:
+        if f in out:
+            out[f] = "[restricted]" if out[f] else out[f]
+    return out

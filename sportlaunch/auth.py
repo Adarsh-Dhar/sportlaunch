@@ -98,16 +98,27 @@ def get_tenant(store, tenant_id):
 
 # -- users -------------------------------------------------------------------
 
+KNOWN_CAPABILITIES = frozenset({"safeguarding"})
+
+
 def _user_dict(row):
+    caps = row.capabilities
+    if isinstance(caps, str):                      # defensive: some drivers return text
+        import json
+        try:
+            caps = json.loads(caps)
+        except ValueError:
+            caps = []
     return {"id": row.id, "email": row.email, "display_name": row.display_name,
             "tenant_id": row.tenant_id, "role": row.role,
+            "capabilities": list(caps or []),
             "created": row.created.isoformat() if row.created else None,
             "last_login_at": row.last_login_at.isoformat()
             if row.last_login_at else None}
 
 
 def create_user(store, *, email, password, display_name="", tenant_id=None,
-                role="member") -> dict:
+                role="member", capabilities=None) -> dict:
     email = (email or "").strip().lower()
     if not email or "@" not in email:
         raise ValueError("a valid email is required")
@@ -117,6 +128,7 @@ def create_user(store, *, email, password, display_name="", tenant_id=None,
         raise ValueError("role must be 'admin' or 'member'")
     if role == "member" and not tenant_id:
         raise ValueError("member users require a tenant_id (club)")
+    caps = _clean_capabilities(capabilities)
     s = _session(store)
     try:
         if s.scalar(select(User).where(User.email == email)) is not None:
@@ -124,7 +136,7 @@ def create_user(store, *, email, password, display_name="", tenant_id=None,
         row = User(id=_id("user"), email=email,
                    password_hash=hash_password(password),
                    display_name=display_name, tenant_id=tenant_id,
-                   role=role, created=utcnow())
+                   role=role, capabilities=caps, created=utcnow())
         s.add(row)
         s.commit()
         return _user_dict(row)
@@ -164,6 +176,45 @@ def verify_login(store, email, password):
         return _user_dict(row)
     finally:
         s.close()
+
+
+def _clean_capabilities(caps):
+    caps = list(caps or [])
+    unknown = [c for c in caps if c not in KNOWN_CAPABILITIES]
+    if unknown:
+        raise ValueError(f"unknown capabilities: {', '.join(unknown)}")
+    return caps
+
+
+def set_user_capabilities(store, user_id, capabilities) -> dict:
+    """Replace a user's capability list. Platform-admin operation only —
+    callers must enforce that."""
+    caps = _clean_capabilities(capabilities)
+    s = _session(store)
+    try:
+        row = s.get(User, user_id)
+        if row is None:
+            raise ValueError("unknown user")
+        row.capabilities = caps
+        s.commit()
+        return _user_dict(row)
+    finally:
+        s.close()
+
+
+def has_capability(user, capability) -> bool:
+    """Admins implicitly hold every capability."""
+    if not user:
+        return False
+    if is_admin(user):
+        return True
+    return capability in (user.get("capabilities") or [])
+
+
+def can_view_sensitive(user) -> bool:
+    """May see restricted safeguarding data: guardian contact details, DOB,
+    consent evidence and safeguarding flags."""
+    return has_capability(user, "safeguarding")
 
 
 def list_users(store):
