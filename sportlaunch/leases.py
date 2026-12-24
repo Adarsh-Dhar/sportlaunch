@@ -304,8 +304,14 @@ def still_owns(store, task_id, attempt_id, fencing_token=None, owner=None):
             return False
         row = s.get(Task, task_id)
         data = (row.data or {}) if row is not None else {}
+        # The lease row is authoritative, but the task's mirrored fields must
+        # agree too — a data payload claiming a different owner or fencing
+        # token means this worker is stale even if the row looks right.
         return data.get("status") == "running" \
-            and data.get("attempt_id") == attempt_id
+            and data.get("attempt_id") == attempt_id \
+            and (owner is None or data.get("claimed_by") == owner) \
+            and (fencing_token is None
+                 or data.get("fencing_token") == fencing_token)
     finally:
         s.close()
 
@@ -326,7 +332,11 @@ def guarded_task_update(store, task_id, attempt_id, owner,
         if row is None or row.kind != "task":
             return None
         now = utcnow()
-        lr = s.get(TaskLease, task_id)
+        # Lock the lease row for the rest of this transaction (Postgres;
+        # SQLite ignores FOR UPDATE): a concurrent claim/heartbeat CAS on the
+        # same row waits until our task write commits, so a takeover can never
+        # interleave between the ownership check and the protected UPDATE.
+        lr = s.get(TaskLease, task_id, with_for_update=True)
         if lr is None or lr.owner != owner or lr.attempt_id != attempt_id \
                 or _aware(lr.expires_at) is None \
                 or _aware(lr.expires_at) <= now \

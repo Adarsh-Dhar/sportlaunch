@@ -210,6 +210,71 @@ def test_heartbeat_does_not_resurrect_moved_task(tmp_path):
     assert after["status"] == "pending"      # not overwritten back to running
 
 
+def test_still_owns_requires_mirrored_owner_and_fencing(tmp_path):
+    """still_owns must check the task data's mirrored claimed_by and
+    fencing_token, not just the authoritative lease row — a stale worker
+    whose mirrored fields disagree is refused even while the row looks fine."""
+    store, engine, prog = fresh(tmp_path)
+    t = _task(store)
+    c = leases.claim_task(store, t["id"], "w1")
+    assert leases.still_owns(store, t["id"], c["attempt_id"],
+                             c.get("fencing_token"), owner="w1")
+    # mirrored claimed_by disagrees -> stale
+    store.update(t["id"], claimed_by="w2")
+    assert not leases.still_owns(store, t["id"], c["attempt_id"],
+                                 c.get("fencing_token"), owner="w1")
+    # mirrored fencing token disagrees -> stale
+    store.update(t["id"], claimed_by="w1", fencing_token=999)
+    assert not leases.still_owns(store, t["id"], c["attempt_id"],
+                                 c.get("fencing_token"), owner="w1")
+    # restored -> owns again
+    store.update(t["id"], fencing_token=c.get("fencing_token"))
+    assert leases.still_owns(store, t["id"], c["attempt_id"],
+                             c.get("fencing_token"), owner="w1")
+
+
+def test_guarded_update_and_takeover_race_stays_coherent(tmp_path):
+    """A lease takeover racing guarded task updates must leave coherent
+    state: after w2 claims, every further w1 update is refused."""
+    store, engine, prog = fresh(tmp_path)
+    t = _task(store)
+    c1 = leases.claim_task(store, t["id"], "w1", lease_seconds=1)
+    claimed = []
+
+    def updater():
+        # ~2s of updates: spans the 1s lease expiry so in-flight writes race
+        # w2's takeover at the boundary.
+        for i in range(200):
+            leases.guarded_task_update(
+                store, t["id"], c1["attempt_id"], "w1",
+                c1.get("fencing_token"), summary=f"w1-{i}")
+            time.sleep(0.01)
+
+    def claimer():
+        for _ in range(500):
+            c = leases.claim_task(store, t["id"], "w2")
+            if c is not None:
+                claimed.append(c)
+                return
+            time.sleep(0.005)
+
+    threads = [threading.Thread(target=updater),
+               threading.Thread(target=claimer)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert len(claimed) == 1
+    final = store.get(t["id"])
+    assert final["status"] == "running"
+    assert final["claimed_by"] == "w2"
+    assert final["attempt_id"] == claimed[0]["attempt_id"]
+    # the stale worker can never write again
+    assert leases.guarded_task_update(
+        store, t["id"], c1["attempt_id"], "w1",
+        c1.get("fencing_token"), summary="late write") is None
+
+
 def test_expired_task_recovered_exactly_once(tmp_path):
     store, engine, prog = fresh(tmp_path)
     t = _task(store, status="running", lease_until=(
