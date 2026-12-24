@@ -41,8 +41,20 @@ def resolve_url(path=None):
 
 def connect_args_for(url):
     if url.startswith("sqlite"):
-        return {"check_same_thread": False}
+        # Concurrent workers share the SQLite file: wait out brief write
+        # contention instead of failing with "database is locked".
+        return {"check_same_thread": False, "timeout": 30}
     return {}
+
+
+def _sqlite_pragmas(dbapi_conn, _):
+    cur = dbapi_conn.cursor()
+    try:
+        cur.execute("PRAGMA journal_mode=WAL")
+        cur.execute("PRAGMA busy_timeout=30000")
+        cur.execute("PRAGMA synchronous=NORMAL")
+    finally:
+        cur.close()
 
 
 def engine_for(url):
@@ -51,6 +63,9 @@ def engine_for(url):
         if eng is None:
             eng = sa.create_engine(url, connect_args=connect_args_for(url),
                                    pool_pre_ping=True)
+            if url.startswith("sqlite"):
+                from sqlalchemy import event
+                event.listens_for(eng, "connect")(_sqlite_pragmas)
             _engines[url] = eng
             _sessionmakers[url] = sessionmaker(bind=eng, expire_on_commit=False)
         return eng

@@ -208,6 +208,32 @@ class Store:
             return None
         return row.kind
 
+    def update_where(self, rid, match, **changes):
+        """Atomically update a record only while its data still matches every
+        ``match`` field -> value pair. The WHERE clause — not a prior read —
+        decides, so two workers can never both win a state transition (e.g.
+        failed -> started). Returns the updated row dict, or None when the
+        precondition no longer holds."""
+        changes.pop("id", None)
+        changes.pop("created", None)
+        changes.pop("programme_id", None)
+        with self._atomic() as s:
+            loc, row = self._locate(rid)
+            if row is None or not self._visible(row.programme_id):
+                return None
+            table = MODELS[loc.table_name].__table__
+            data = dict(row.data or {})
+            data.update(changes)
+            conds = [table.c.id == rid]
+            for k, v in match.items():
+                conds.append(table.c.data[k].as_string() == str(v))
+            res = s.execute(sa.update(table).where(*conds).values(data=data))
+            if res.rowcount != 1:
+                s.rollback()
+                return None
+            s.flush()
+        return self.get(rid)
+
     def update(self, rid, **changes):
         changes.pop("id", None)
         changes.pop("created", None)

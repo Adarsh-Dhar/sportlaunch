@@ -9,6 +9,7 @@
 import asyncio
 import json
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -124,6 +125,89 @@ def test_old_worker_heartbeat_and_update_rejected_after_takeover(tmp_path):
     assert leases.guarded_task_update(
         store, t["id"], c2["attempt_id"], "w2",
         c2.get("fencing_token"), summary="fresh write") is not None
+
+
+def test_claim_task_fails_closed_on_live_lease_for_nonrunning(tmp_path):
+    """A pending/retry_wait task whose lease row is still live is OWNED —
+    claim must not steal it. Only an explicit release (or expiry) frees it."""
+    store, engine, prog = fresh(tmp_path)
+    t = _task(store)
+    c = leases.claim_task(store, t["id"], "w1")
+    assert c is not None
+    # Unguarded write knocks the task back to pending while w1's lease row
+    # is still live (e.g. an approval decision landing mid-turn).
+    store.update(t["id"], status="pending", claimed_by="", lease_until="")
+    # w2 must NOT take over while w1's lease is live.
+    assert leases.claim_task(store, t["id"], "w2") is None
+    # w1's heartbeat sees the task moved on, releases its lease, reports loss.
+    assert not leases.heartbeat_task(
+        store, t["id"], c["attempt_id"], "w1",
+        fencing_token=c.get("fencing_token"))
+    # Now the task is claimable again — by a different worker.
+    c2 = leases.claim_task(store, t["id"], "w2")
+    assert c2 is not None and c2["attempt_id"] != c["attempt_id"]
+
+
+def test_release_task_frees_pending_task_and_is_owner_only(tmp_path):
+    store, engine, prog = fresh(tmp_path)
+    t = _task(store)
+    c = leases.claim_task(store, t["id"], "w1")
+    store.update(t["id"], status="pending", claimed_by="", lease_until="")
+    # a non-owner cannot release w1's lease
+    assert not leases.release_task(
+        store, t["id"], "bogus-attempt", "w2",
+        fencing_token=c.get("fencing_token"))
+    assert leases.claim_task(store, t["id"], "w2") is None
+    # the owner can
+    assert leases.release_task(
+        store, t["id"], c["attempt_id"], "w1",
+        fencing_token=c.get("fencing_token"))
+    c2 = leases.claim_task(store, t["id"], "w2")
+    assert c2 is not None
+    # and the stale owner can no longer release the new owner's lease
+    assert not leases.release_task(
+        store, t["id"], c["attempt_id"], "w1",
+        fencing_token=c.get("fencing_token"))
+
+
+def test_heartbeat_task_write_is_conditional(tmp_path):
+    """heartbeat_task must not overwrite task data that changed underneath
+    it: a mismatched fencing token in the data payload fails closed and
+    releases the lease instead of writing a stale snapshot."""
+    store, engine, prog = fresh(tmp_path)
+    t = _task(store)
+    c = leases.claim_task(store, t["id"], "w1")
+    assert c is not None
+    # Corrupt only the data-level fencing token (lease row still matches).
+    s = store._sessions()
+    try:
+        from sportlaunch.models import Task as TaskModel
+        row = s.get(TaskModel, t["id"])
+        d = dict(row.data or {})
+        d["fencing_token"] = 999
+        row.data = d
+        s.commit()
+    finally:
+        s.close()
+    assert not leases.heartbeat_task(
+        store, t["id"], c["attempt_id"], "w1",
+        fencing_token=c.get("fencing_token"))
+    # lease was released: a fresh claim succeeds
+    store.update(t["id"], status="pending", claimed_by="", lease_until="")
+    c2 = leases.claim_task(store, t["id"], "w2")
+    assert c2 is not None
+
+
+def test_heartbeat_does_not_resurrect_moved_task(tmp_path):
+    store, engine, prog = fresh(tmp_path)
+    t = _task(store)
+    c = leases.claim_task(store, t["id"], "w1")
+    store.update(t["id"], status="pending", claimed_by="", lease_until="")
+    assert not leases.heartbeat_task(
+        store, t["id"], c["attempt_id"], "w1",
+        fencing_token=c.get("fencing_token"))
+    after = store.get(t["id"])
+    assert after["status"] == "pending"      # not overwritten back to running
 
 
 def test_expired_task_recovered_exactly_once(tmp_path):
@@ -347,6 +431,76 @@ def test_r1_logical_operation_key_allows_intentional_repeat(tmp_path):
     domain.record_incident("x", tournament="t",
                            logical_operation_key="second-report")
     assert len(store.find("incident", description="x")) == 2
+
+
+def test_r1_concurrent_identical_writes_execute_side_effect_once(tmp_path):
+    """Two workers calling the exact same R1 operation simultaneously: the
+    action claim is atomic, so exactly one executes the side effect."""
+    store, engine, prog = fresh(tmp_path)
+    from sportlaunch.runtime import PROGRAMME
+    side_effects = []
+    results = []
+    barrier = threading.Barrier(4)
+
+    def probe():
+        side_effects.append(1)
+        time.sleep(0.05)                    # widen the claim race window
+        return {"ran": True}
+
+    policy.REGISTRY["test_r1_probe"] = (probe, 1)
+    try:
+        def worker():
+            barrier.wait()
+            tok = PROGRAMME.set(prog["id"])
+            try:
+                results.append(policy.execute("test_r1_probe", {}))
+            finally:
+                PROGRAMME.reset(tok)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+    finally:
+        policy.REGISTRY.pop("test_r1_probe", None)
+
+    assert len(side_effects) == 1           # exactly one execution
+    assert results
+    for r in results:
+        assert r["status"] in ("succeeded", "blocked")
+    assert any(r["status"] == "succeeded" for r in results)
+
+
+def test_r1_concurrent_failed_retry_only_one_worker_claims(tmp_path):
+    """When an action is in 'failed' state, racing retries must not both
+    re-execute: the failed -> started flip is a conditional UPDATE."""
+    store, engine, prog = fresh(tmp_path)
+    from sportlaunch.runtime import PROGRAMME
+    args = {"tournament": "t", "team_names": ["A", "B", "C", "D"]}
+    canonical = json.dumps(args, sort_keys=True, default=str)
+    key = policy._digest("r1", prog["id"], "", "create_teams", canonical, "", "")
+    store.add("action", id=f"action-{prog['id']}-{key}", state="failed",
+              authorised_by=None)
+    results = []
+    barrier = threading.Barrier(4)
+
+    def worker():
+        barrier.wait()
+        tok = PROGRAMME.set(prog["id"])
+        try:
+            results.append(domain.create_teams("t", ["A", "B", "C", "D"]))
+        finally:
+            PROGRAMME.reset(tok)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    # exactly one worker ran the write; the rest replayed or were blocked
+    assert len(store.find("team", tournament="t")) == 4
+    assert sum(1 for r in results if r.get("data")) >= 1
 
 
 def test_r1_lease_precondition_blocks_side_effects(tmp_path):

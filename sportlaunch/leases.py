@@ -134,15 +134,16 @@ def claim_task(store, task_id, owner, lease_seconds=TASK_LEASE_SECONDS):
         if not _claimable(data, now_iso):
             return None
         lr = s.get(TaskLease, task_id)
-        if lr is not None and status == "running":
+        if lr is not None:
             exp = _aware(lr.expires_at)
             if exp is not None and exp > now:
-                return None                    # live lease on live work: owned
-            # A running task whose lease row expired is claimable; the CAS
-            # below re-asserts the exact row we observed.
-        # For any non-running status (pending / retry_wait / needs_approval /
-        # waiting) a leftover live lease row is stale — the previous turn
-        # ended without releasing it — so the CAS takeover below reclaims it.
+                # A live lease row means a worker still owns this task —
+                # fail closed whatever the task's data status says. The only
+                # way through is the owner releasing the lease (which expires
+                # the row) or the lease lapsing on its own.
+                return None
+            # An expired lease row is claimable for any claimable status; the
+            # CAS below re-asserts the exact row we observed.
         attempt_id = uuid.uuid4().hex[:12]
         token = _acquire(s, task_id, row.programme_id, owner, attempt_id,
                          now, lease_seconds, lr)
@@ -200,16 +201,69 @@ def heartbeat_task(store, task_id, attempt_id, owner,
             return False
         row = s.get(Task, task_id)
         data = dict(row.data or {}) if row is not None else {}
-        if row is None or data.get("status") != "running" \
-                or data.get("attempt_id") != attempt_id \
-                or data.get("claimed_by") != owner:
+        owned = row is not None and data.get("status") == "running" \
+            and data.get("attempt_id") == attempt_id \
+            and data.get("claimed_by") == owner \
+            and (fencing_token is None
+                 or data.get("fencing_token") == fencing_token)
+        if not owned:
+            # The task moved on without us (e.g. a decision written through
+            # an unguarded path). We verified above that the lease ROW is
+            # still ours, so expire it now — an explicit release — instead of
+            # leaving a dead lease that would block the pending task.
+            s.execute(update(_TaskLease).where(
+                _TaskLease.c.task_id == task_id,
+                _TaskLease.c.owner == owner,
+                _TaskLease.c.attempt_id == attempt_id,
+            ).values(expires_at=now))
             s.commit()
             return False                    # task moved on; lease is moot
         data["lease_until"] = _iso(expires)
         data["heartbeat_at"] = _iso(now)
-        s.execute(update(_Task).where(_Task.c.id == task_id).values(data=data))
+        # Conditional UPDATE: the WHERE clause re-asserts status, attempt,
+        # owner and fencing token so a concurrent writer cannot be
+        # overwritten with this stale snapshot.
+        conds = [_Task.c.id == task_id,
+                 _Task.c.data["status"].as_string() == "running",
+                 _Task.c.data["attempt_id"].as_string() == attempt_id,
+                 _Task.c.data["claimed_by"].as_string() == owner]
+        if fencing_token is not None:
+            conds.append(_Task.c.data["fencing_token"].as_integer()
+                         == fencing_token)
+        res = s.execute(update(_Task).where(*conds).values(data=data))
+        if res.rowcount != 1:
+            # Lost a race between the read and the write: release our lease
+            # row and fail closed rather than resurrect stale state.
+            s.execute(update(_TaskLease).where(
+                _TaskLease.c.task_id == task_id,
+                _TaskLease.c.owner == owner,
+                _TaskLease.c.attempt_id == attempt_id,
+            ).values(expires_at=now))
+            s.commit()
+            return False
         s.commit()
         return True
+    finally:
+        s.close()
+
+
+def release_task(store, task_id, attempt_id, owner, fencing_token=None):
+    """Owner-initiated release: expire our own lease row so the task can be
+    claimed immediately instead of waiting out the TTL. Conditional on
+    owner/attempt/(fencing token) — a stale worker cannot release a lease it
+    no longer holds. Returns True when this worker's lease was released."""
+    s = _fresh(store)
+    try:
+        now = utcnow()
+        cond = [_TaskLease.c.task_id == task_id,
+                _TaskLease.c.owner == owner,
+                _TaskLease.c.attempt_id == attempt_id,
+                _TaskLease.c.expires_at > now]
+        if fencing_token is not None:
+            cond.append(_TaskLease.c.fencing_token == fencing_token)
+        res = s.execute(update(_TaskLease).where(*cond).values(expires_at=now))
+        s.commit()
+        return res.rowcount == 1
     finally:
         s.close()
 

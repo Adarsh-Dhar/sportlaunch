@@ -122,6 +122,69 @@ def test_pg_expired_task_recovered_exactly_once_concurrently():
     assert store.get(t["id"])["status"] == "pending"
 
 
+def test_pg_concurrent_r1_claim_executes_side_effect_once():
+    """Two workers calling the exact same R1 operation on Postgres: the
+    idempotency-key claim is atomic, so the side effect runs exactly once."""
+    import threading as _t
+    from sportlaunch import policy
+    from sportlaunch.runtime import PROGRAMME, RT
+    from sportlaunch.adapters import Simulator
+
+    store = fresh_store()
+    RT.store, RT.adapter = store, Simulator(store)
+    RT.calls.clear()
+    prog = store.add("programme", goal="g", budget=1, mode="demo",
+                     programme_id=None)
+    side_effects = []
+    results = []
+    barrier = _t.Barrier(4)
+
+    def probe():
+        side_effects.append(1)
+        import time as _time
+        _time.sleep(0.05)
+        return {"ran": True}
+
+    policy.REGISTRY["pg_r1_probe"] = (probe, 1)
+    try:
+        def worker():
+            barrier.wait()
+            tok = PROGRAMME.set(prog["id"])
+            try:
+                results.append(policy.execute("pg_r1_probe", {}))
+            finally:
+                PROGRAMME.reset(tok)
+
+        threads = [_t.Thread(target=worker) for _ in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+    finally:
+        policy.REGISTRY.pop("pg_r1_probe", None)
+
+    assert len(side_effects) == 1
+    assert results
+    for r in results:
+        assert r["status"] in ("succeeded", "blocked")
+
+
+def test_pg_claim_task_fails_closed_on_live_lease_for_pending():
+    store = fresh_store()
+    t = make_task(store)
+    c1 = leases.claim_task(store, t["id"], "pgw1")
+    assert c1 is not None
+    # knock the task back to pending while the lease row is still live
+    store.update(t["id"], status="pending", claimed_by="", lease_until="")
+    assert leases.claim_task(store, t["id"], "pgw2") is None
+    # owner heartbeat detects the move, releases the lease, reports loss
+    assert not leases.heartbeat_task(
+        store, t["id"], c1["attempt_id"], "pgw1",
+        fencing_token=c1.get("fencing_token"))
+    c2 = leases.claim_task(store, t["id"], "pgw2")
+    assert c2 is not None and c2["attempt_id"] != c1["attempt_id"]
+
+
 def test_pg_programme_lease_cas_and_owner_release():
     store = fresh_store()
     name = f"pg-prog-{uuid.uuid4().hex[:8]}"

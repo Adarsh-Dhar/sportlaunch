@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import leases, mail
 from .runtime import AGENT, CALL, LEASE, PROGRAMME, TASK, RT
-from .store import now
+from .store import DuplicateKey, now
 
 REGISTRY = {}
 
@@ -93,28 +93,62 @@ def execute(name, args, nonce=""):
     # in two programmes must not collide on the same action record.
     action_id = f"action-{pid}-{key}" if key else None
     if key:
-        prior = RT.store.get(action_id)
-        # A new human approval (different nonce) authorises re-execution even
-        # when an identical call already succeeded — e.g. a safety check that
-        # was verified, re-opened and approved for verification again. A prior
-        # run authorised by nobody (authorised_by=None, e.g. executed through
-        # an already-live approval) must also yield to a fresh approval nonce;
-        # only an empty nonce (repeat call under the same live approval)
-        # replays the stored result.
-        reapproved = bool(nonce) and prior is not None \
-            and prior.get("authorised_by") != nonce
-        if prior and not reapproved:
-            state = prior.get("state")
-            if state == "succeeded":
-                return prior["result"]
-            if state in ("started", "unknown"):
-                return envelope(
-                    "blocked",
-                    error="Outcome of an earlier attempt is unknown. A human must reconcile it.",
-                    action_id=action_id, idempotency_key=key)
-            # state == "failed": the write never landed; a safe retry is allowed.
-        RT.store.add("action", id=action_id, state="started",
-                     authorised_by=nonce or None)
+        # Atomic claim: the action id is claimed through the idempotency_keys
+        # table (unique per programme+scope+key) or, for a safe retry of a
+        # 'failed' action, through a conditional UPDATE on state. Two workers
+        # racing the same call can never both pass — the loser re-reads the
+        # record the winner just created and replays/blocks instead of
+        # executing the side effect twice.
+        claimed = False
+        for _ in range(5):
+            prior = RT.store.get(action_id)
+            # A new human approval (different nonce) authorises re-execution even
+            # when an identical call already succeeded — e.g. a safety check that
+            # was verified, re-opened and approved for verification again. A prior
+            # run authorised by nobody (authorised_by=None, e.g. executed through
+            # an already-live approval) must also yield to a fresh approval nonce;
+            # only an empty nonce (repeat call under the same live approval)
+            # replays the stored result.
+            reapproved = bool(nonce) and prior is not None \
+                and prior.get("authorised_by") != nonce
+            if prior is not None and not reapproved:
+                state = prior.get("state")
+                if state == "succeeded":
+                    return prior["result"]
+                if state != "failed":
+                    # started / unknown / abandoned: never blindly re-run.
+                    return envelope(
+                        "blocked",
+                        error="Outcome of an earlier attempt is unknown. A human must reconcile it.",
+                        action_id=action_id, idempotency_key=key)
+                # state == "failed": the write never landed; claim a safe retry.
+            if prior is not None and reapproved:
+                RT.store.add("action", id=action_id, state="started",
+                             authorised_by=nonce)
+                claimed = True
+                break
+            if prior is None:
+                try:
+                    RT.store.add_unique(
+                        "action", action_id, id=action_id, state="started",
+                        authorised_by=nonce or None)
+                    claimed = True
+                    break
+                except DuplicateKey:
+                    continue                    # lost the insert race; re-read
+            else:
+                won = RT.store.update_where(
+                    action_id, {"state": "failed"}, state="started",
+                    authorised_by=nonce or None)
+                if won is not None:
+                    claimed = True
+                    break
+                # lost the retry race; loop re-reads the new state
+        if not claimed:
+            return envelope(
+                "blocked",
+                error="Outcome of an earlier attempt is unknown. A human must reconcile it.",
+                action_id=action_id, idempotency_key=key)
     try:
         result = envelope("succeeded", fn(**args), action_id=action_id, idempotency_key=key)
     except (Blocked, KeyError, ValueError) as exc:
