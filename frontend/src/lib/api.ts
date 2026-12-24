@@ -45,6 +45,7 @@ export const api = {
   get: <T>(path: string) => request<T>(path),
   post: <T>(path: string, body?: unknown) =>
     request<T>(path, { method: "POST", body: JSON.stringify(body ?? {}) }),
+  del: <T>(path: string) => request<T>(path, { method: "DELETE" }),
 };
 
 // ---- types (mirror sportlaunch/api/schemas.py) ----------------------------
@@ -273,7 +274,111 @@ export const v1 = {
     api.get<{ url: string }>(`/api/v1/programmes/${pid}/communications/oauth/start`),
   adminUsers: () => api.get<Record<string, unknown>[]>("/api/v1/admin/users"),
   adminTenants: () => api.get<Record<string, unknown>[]>("/api/v1/admin/tenants"),
+
+  // ---- matchday ----------------------------------------------------------------
+  matchdayTournament: (pid: string) =>
+    api.get<TournamentReadiness>(`/api/v1/programmes/${pid}/matchday/tournament`),
+  matchdaySummary: (pid: string) =>
+    api.get<ReadinessSummary>(`/api/v1/programmes/${pid}/matchday/summary`),
+  matchdayMatch: (pid: string, matchId: string) =>
+    api.get<MatchReadiness>(`/api/v1/programmes/${pid}/matchday/matches/${matchId}`),
+  disruptions: (pid: string, params?: { status?: string; tournament?: string }) => {
+    const q = new URLSearchParams();
+    if (params?.status) q.set("status", params.status);
+    if (params?.tournament) q.set("tournament", params.tournament);
+    const qs = q.toString();
+    return api.get<Rec[]>(`/api/v1/programmes/${pid}/disruptions${qs ? `?${qs}` : ""}`);
+  },
+  reportDisruption: (pid: string, body: Record<string, unknown>) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/disruptions`, body),
+  disruption: (pid: string, did: string) =>
+    api.get<Rec & { affected_now?: Rec[] }>(`/api/v1/programmes/${pid}/disruptions/${did}`),
+  disruptionPlan: (pid: string, did: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/disruptions/${did}/plan`, {}),
+  recoveryPlans: (pid: string, disruptionId?: string) =>
+    api.get<Rec[]>(`/api/v1/programmes/${pid}/recovery-plans${disruptionId ? `?disruption_id=${disruptionId}` : ""}`),
+  recoveryPlan: (pid: string, planId: string) =>
+    api.get<Rec>(`/api/v1/programmes/${pid}/recovery-plans/${planId}`),
+  requestRecoveryApproval: (pid: string, planId: string, actionKey: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/recovery-plans/${planId}/request-approval`, { action_key: actionKey }),
+  decideRecovery: (pid: string, approvalId: string, approve: boolean) =>
+    api.post<{ ok: boolean; decision?: string; result?: unknown }>(
+      `/api/v1/programmes/${pid}/recovery/${approvalId}/decide`, { approve }),
+  rehearsals: (pid: string) => api.get<Rec[]>(`/api/v1/programmes/${pid}/rehearsals`),
+  createRehearsal: (pid: string, name: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/rehearsals`, { name }),
+  rehearsal: (pid: string, rid: string) =>
+    api.get<Rec>(`/api/v1/programmes/${pid}/rehearsals/${rid}`),
+  discardRehearsal: (pid: string, rid: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/rehearsals/${rid}/discard`, {}),
+  injectRehearsalDisruption: (pid: string, rid: string, body: Record<string, unknown>) =>
+    api.post<{ disruption: Rec }>(`/api/v1/programmes/${pid}/rehearsals/${rid}/disruptions`, body),
+  rehearseRecovery: (pid: string, rid: string, did: string, approve = true) =>
+    api.post<{ plan: Rec; results: Rec[]; simulated: boolean }>(
+      `/api/v1/programmes/${pid}/rehearsals/${rid}/disruptions/${did}/rehearse?approve=${approve}`, {}),
+  compareRehearsal: (pid: string, rid: string, tournament?: string) =>
+    api.get<Rec>(`/api/v1/programmes/${pid}/rehearsals/${rid}/compare${tournament ? `?tournament=${encodeURIComponent(tournament)}` : ""}`),
+  evidencePack: (pid: string, tournament?: string) =>
+    api.get<Rec>(`/api/v1/programmes/${pid}/evidence-pack${tournament ? `?tournament=${encodeURIComponent(tournament)}` : ""}`),
+  portalToken: (pid: string, tref: string) =>
+    api.post<{ tournament_id: string; public_token: string; name?: string }>(
+      `/api/v1/programmes/${pid}/tournaments/${encodeURIComponent(tref)}/portal-token`, {}),
+  revokePortalToken: (pid: string, tref: string) =>
+    api.del<{ tournament_id: string; revoked: boolean }>(
+      `/api/v1/programmes/${pid}/tournaments/${encodeURIComponent(tref)}/portal-token`),
 };
+
+export interface ReadinessCheck {
+  key: string;
+  requirement: string;
+  status: "pass" | "fail";
+  mandatory: boolean;
+  reason: string;
+  responsible_agent: string;
+  required_evidence?: string;
+  current_status?: string;
+  recommended_action?: string;
+  evidence_freshness?: string;
+  evidence_at?: string | null;
+}
+
+export interface MatchReadiness {
+  match_id: string;
+  tournament: string;
+  tournament_id?: string;
+  date?: string;
+  slot?: number;
+  stage?: string;
+  team_a?: string;
+  team_b?: string;
+  status: "GO" | "AT_RISK" | "NO_GO";
+  checks: ReadinessCheck[];
+  blockers: ReadinessCheck[];
+  computed_at?: string;
+}
+
+export interface TournamentReadiness {
+  tournament: string;
+  tournament_id?: string;
+  status: "GO" | "AT_RISK" | "NO_GO";
+  matches: (Omit<MatchReadiness, "computed_at"> & { match_status?: string })[];
+  summary: {
+    total: number; go: number; at_risk: number; no_go: number;
+    critical_blockers: number; blockers: number; next_match?: string | null;
+  };
+  sections?: Record<string, { gaps?: Rec[]; alerts?: Rec[]; pending?: Rec[]; [k: string]: unknown }>;
+  computed_at?: string;
+}
+
+export interface ReadinessSummary {
+  tournament: string;
+  tournament_id?: string;
+  status: string;
+  summary: TournamentReadiness["summary"];
+  critical_blockers: Rec[];
+  next_upcoming?: string | null;
+  computed_at?: string;
+}
 
 export type Rec = Record<string, unknown> & { id?: string; created?: string };
 

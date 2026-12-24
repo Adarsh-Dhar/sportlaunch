@@ -5,8 +5,8 @@ import { Button, ErrorState, Select, Skeleton, StatusBadge } from "@/components/
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity, Bot, CalendarRange, CircleDollarSign, ClipboardCheck, FileText,
-  HeartPulse, LayoutDashboard, LogOut, Mail, Package, ShieldCheck, Trophy,
-  Users, Wallet, Wrench, type LucideIcon,
+  Globe, HeartPulse, LayoutDashboard, LogOut, Mail, Package, Radio, ShieldCheck,
+  Trophy, Users, Wallet, Wrench, type LucideIcon,
 } from "lucide-react";
 import Link from "next/link";
 import { useParams, usePathname, useRouter } from "next/navigation";
@@ -19,6 +19,7 @@ const NAV: { group: string; items: NavItem[] }[] = [
     group: "Command Centre",
     items: [
       { href: "overview", label: "Overview", icon: LayoutDashboard },
+      { href: "matchday", label: "Matchday Control Tower", icon: Radio },
       { href: "agents", label: "AI Agents", icon: Bot },
       { href: "tasks", label: "Tasks & Dependencies", icon: ClipboardCheck },
       { href: "approvals", label: "Approvals & Questions", icon: ShieldCheck },
@@ -26,35 +27,40 @@ const NAV: { group: string; items: NavItem[] }[] = [
     ],
   },
   {
-    group: "People & Partnerships",
+    group: "Programme Management",
     items: [
-      { href: "community", label: "Community & CRM", icon: Users },
-      { href: "sponsorship", label: "Sponsors & Grants", icon: Wallet },
-      { href: "participants", label: "Participants", icon: HeartPulse },
+      { href: "community", label: "Community", icon: Users },
+      { href: "sponsorship", label: "Sponsorship", icon: Wallet },
+      { href: "participants", label: "Participants & Safeguarding", icon: HeartPulse },
+      { href: "venues", label: "Venues", icon: CalendarRange },
       { href: "workforce", label: "Workforce", icon: Users },
-    ],
-  },
-  {
-    group: "Tournament Management",
-    items: [
       { href: "tournament", label: "Tournament", icon: Trophy },
-      { href: "venues", label: "Venues & Bookings", icon: CalendarRange },
-      { href: "operations", label: "Event Operations", icon: Wrench },
+      { href: "finance", label: "Finance", icon: CircleDollarSign },
+      { href: "procurement", label: "Procurement", icon: Package },
     ],
   },
   {
-    group: "Resources & Safety",
+    group: "Event Operations",
     items: [
-      { href: "finance", label: "Finance & Budget", icon: CircleDollarSign },
-      { href: "procurement", label: "Procurement", icon: Package },
       { href: "safety", label: "Safety & Medical", icon: ShieldCheck },
+      { href: "operations", label: "Operations", icon: Wrench },
+      { href: "disruptions", label: "Disruptions & Recovery", icon: Radio },
+      { href: "rehearsal", label: "Rehearsal Mode", icon: ClipboardCheck },
+      { href: "communications", label: "Communications", icon: Mail },
+      { href: "reports", label: "Impact & Reports", icon: FileText },
+      { href: "evidence", label: "Evidence Pack", icon: FileText },
+    ],
+  },
+  {
+    group: "Public Experience",
+    items: [
+      { href: "portal", label: "Tournament Portal", icon: Globe },
     ],
   },
   {
     group: "Administration",
     items: [
-      { href: "communications", label: "Communications", icon: Mail },
-      { href: "reports", label: "Reports & Impact", icon: FileText },
+      { href: "/admin", label: "Users & Permissions", icon: Users },
     ],
   },
 ];
@@ -114,7 +120,7 @@ export default function ProgrammeLayout({ children }: { children: React.ReactNod
               <ul className="space-y-0.5">
                 {section.items.map((item) => {
                   const Icon = item.icon;
-                  const href = `/programmes/${pid}/${item.href}`;
+                  const href = item.href.startsWith("/") ? item.href : `/programmes/${pid}/${item.href}`;
                   const active = !item.soon && pathname.startsWith(href);
                   if (item.soon) {
                     return (
