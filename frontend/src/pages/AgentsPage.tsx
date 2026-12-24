@@ -2,12 +2,12 @@ import { useMemo, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useApp } from "../context";
 import { Badge, TaskBadge } from "../components/Badge";
-import { Card, CardHeader, EmptyState } from "../components/Card";
-import { Input, Select } from "../components/Inputs";
+import { Card, EmptyState } from "../components/Card";
+import { Input } from "../components/Inputs";
 import { PageLoader } from "../components/Spinner";
 import { AGENTS } from "../agents";
 import { cn } from "../lib/utils";
-import { fmtWhen, shortId } from "../lib/utils";
+import { shortId } from "../lib/utils";
 import type { Task } from "../api/types";
 
 const FILTERS = ["all", "active", "blocked", "done"] as const;
@@ -18,7 +18,7 @@ export function AgentsPage() {
   const [search, setSearch] = useState("");
 
   const tasks = useMemo(() => {
-    let list = ctx.state?.tasks ?? [];
+    let list: Task[] = ctx.state?.tasks ?? [];
     if (filter === "active")
       list = list.filter((t) =>
         ["in_progress", "retry_wait", "needs_approval", "waiting_input"].includes(t.status),

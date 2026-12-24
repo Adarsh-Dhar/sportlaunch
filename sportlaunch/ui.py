@@ -8,6 +8,7 @@ from contextlib import contextmanager
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.sessions import SessionMiddleware
 
@@ -798,6 +799,33 @@ init();
 @app.get("/", response_class=HTMLResponse)
 def index():
     return PAGE
+
+
+# -- Built React frontend ------------------------------------------------------
+# `npm run build` in frontend/ emits frontend/dist; serve it at /app so the
+# new UI and the legacy operator page coexist on one origin (shared cookies).
+import os as _os
+
+_FRONTEND_DIST = _os.path.join(
+    _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))), "frontend", "dist"
+)
+if _os.path.isdir(_os.path.join(_FRONTEND_DIST, "assets")):
+    from starlette.responses import FileResponse
+
+    app.mount(
+        "/app/assets",
+        StaticFiles(directory=_os.path.join(_FRONTEND_DIST, "assets")),
+        name="frontend-assets",
+    )
+
+    @app.get("/app", response_class=HTMLResponse)
+    @app.get("/app/{_path:path}", response_class=HTMLResponse)
+    def frontend_index(_path: str = ""):
+        return FileResponse(_os.path.join(_FRONTEND_DIST, "index.html"))
+
+    @app.get("/dashboard")
+    def legacy_redirect():
+        return RedirectResponse("/app", status_code=303)
 
 
 if __name__ == "__main__":

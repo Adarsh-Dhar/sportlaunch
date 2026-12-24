@@ -6,6 +6,7 @@ import tailwindcss from "@tailwindcss/vite";
 // backend (python -m sportlaunch.ui --port 8000) so session cookies work.
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  base: "/app/",
   server: {
     port: 5173,
     proxy: {

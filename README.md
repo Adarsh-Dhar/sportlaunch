@@ -51,6 +51,28 @@ The dashboard lists programmes from the `programmes` table (no `.db` files),
 and tasks/questions/approvals/interactions/audit are scoped to the selected
 programme.
 
+### React frontend (`/app`)
+
+A full React + TypeScript + Tailwind frontend ships in `frontend/` and is
+served by the same FastAPI process at **`/app`** (the legacy operator page
+stays at `/`, and `/dashboard` redirects to `/app`). It talks to the existing
+`/api/*` endpoints with cookie sessions — no separate login or database.
+
+Build it once (output is committed to `frontend/dist` and picked up
+automatically on server start):
+
+    cd frontend && npm install && npm run build
+
+For live-reload development instead:
+
+    cd frontend && npm run dev     # Vite on :5173, proxies /api to :8000
+
+Screens: sign-in with admin TOTP enrolment, programme overview with per-agent
+live status, agents & tasks with execution notes, approval centre with full
+evidence, agent questions, communications (mailboxes, routing, outbox, inbox,
+suppressions) and audit log. Data refreshes by polling; every state-changing
+action calls the same authenticated backend endpoints as the CLI.
+
 ### Importing legacy SQLite databases
 
 Old per-file `*.db` databases can be merged into PostgreSQL without deleting

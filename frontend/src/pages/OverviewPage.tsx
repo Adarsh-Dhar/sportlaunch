@@ -1,23 +1,20 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
-  AlertCircle,
   CircleDot,
   Inbox,
-  MessageCircleQuestion,
   Play,
   ShieldCheck,
-  Users,
 } from "lucide-react";
 import { programmeApi } from "../api/endpoints";
 import { useApp } from "../context";
 import { Badge, TaskBadge } from "../components/Badge";
 import { Card, CardHeader, EmptyState, Stat } from "../components/Card";
-import { Button, Input, Textarea } from "../components/Inputs";
+import { Button, Input } from "../components/Inputs";
 import { PageLoader } from "../components/Spinner";
-import { fmtMoney, fmtWhen, shortId } from "../lib/utils";
+import { fmtWhen } from "../lib/utils";
 import { AGENTS } from "../agents";
-import type { TaskStatus } from "../api/types";
+import type { Interaction, TaskStatus } from "../api/types";
 
 export function OverviewPage() {
   const ctx = useApp();
@@ -192,14 +189,14 @@ export function OverviewPage() {
               />
             ) : (
               <ul className="divide-y divide-slate-100">
-                {s.interactions.slice(-6).reverse().map((i) => (
+                {s.interactions.slice(-6).reverse().map((i: Interaction) => (
                   <li key={i.id} className="px-5 py-3 text-sm">
                     <div className="flex items-center gap-2">
                       <Badge tone={i.direction === "outbound" ? "blue" : "green"}>
                         {i.direction === "outbound" ? "Sent" : "Received"}
                       </Badge>
                       <span className="text-xs text-slate-400">
-                        {i.source} · {fmtWhen(i.created)}
+                        {i.source} · {fmtWhen(i.created as string | undefined)}
                       </span>
                     </div>
                     <p className="mt-1 line-clamp-2 text-slate-700">{i.text}</p>

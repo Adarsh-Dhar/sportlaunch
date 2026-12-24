@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import type { Programme, ProgrammeState, User } from "../api/types";
+import type { Programme, ProgrammeState, User } from "./api/types";
 
 export interface AppContextValue {
   user: User;
