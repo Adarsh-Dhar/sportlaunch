@@ -1,7 +1,14 @@
 """Event evidence pack: one exportable JSON document assembling every
 verified artefact behind a programme's event, each item labelled
 verified / provisional / simulated / missing so nothing is overstated.
+
+Every pack carries provenance (generator identity, timestamp, programme)
+and a ``content_sha256`` fingerprint over the canonical payload so an
+exported file can be checked for later tampering.
 """
+import hashlib
+import json
+
 from ..runtime import RT
 from ..store import now
 from .readiness import _find, _get, _s, _tname, _tid, _participant_cleared, _ctx
@@ -25,7 +32,7 @@ def _section(title, items, missing_notes=None):
             "missing": missing_notes or [i["label"] for i in items if i["status"] == MISSING]}
 
 
-def build_evidence_pack(store=None, tournament=None):
+def build_evidence_pack(store=None, tournament=None, generated_by=""):
     """Assemble the evidence pack. When `tournament` is given the pack is
     scoped to that tournament; otherwise the whole programme."""
     st = _s(store)
@@ -288,6 +295,7 @@ def build_evidence_pack(store=None, tournament=None):
 
     pack = {
         "generated_at": now(),
+        "generated_by": generated_by or None,
         "programme_id": prog.get("id") if prog else None,
         "tournament": tname,
         "tournament_id": tid,
@@ -297,4 +305,7 @@ def build_evidence_pack(store=None, tournament=None):
                    SIMULATED: "Simulated/demo data — not an official outcome.",
                    MISSING: "No evidence found."},
     }
+    # fingerprint the exact payload (hash field itself excluded)
+    canonical = json.dumps(pack, sort_keys=True, default=str)
+    pack["content_sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return pack

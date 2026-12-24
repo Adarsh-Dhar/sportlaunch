@@ -48,13 +48,30 @@ def revoke_public_token(tournament_ref, store=None):
     return st.get(rec["id"])
 
 
+def rotate_public_token(tournament_ref, store=None):
+    """Issue a fresh public token, immediately invalidating the old link.
+    The previous token is not stored — lookup is by current token only, so
+    rotation and revocation have the same effect on old links."""
+    st = _s(store)
+    rec = _tournament_rec(store, tournament_ref)
+    if not rec:
+        raise KeyError(f"unknown tournament {tournament_ref!r}")
+    rotations = int(rec.get("public_token_rotations") or 0) + 1
+    st.update(rec["id"], public_token=secrets.token_urlsafe(24),
+              public_token_created=now(), public_token_rotated_at=now(),
+              public_token_rotations=rotations)
+    return st.get(rec["id"])
+
+
 def public_tournament(token, store=None):
     """The shareable public view. Returns None when the token is unknown or
     revoked — callers must treat that as 404, never as an empty payload."""
     st = _s(store)
     if not token:
         return None
-    rec = next((t for t in _find(st, "tournament") if t.get("public_token") == token), None)
+    rec = next((t for t in _find(st, "tournament")
+                if t.get("public_token")
+                and secrets.compare_digest(str(t["public_token"]), str(token))), None)
     if not rec:
         return None
     tid, tname = rec["id"], rec.get("name") or rec.get("canonical_name") or rec["id"]
@@ -102,7 +119,9 @@ def public_tournament(token, store=None):
     for b in _find(st, "booking"):
         if b.get("status") != "confirmed":
             continue
-        if b.get("tournament") not in (tname, None, ""):
+        # only bookings explicitly tied to THIS tournament — an untagged or
+        # other-tournament booking on the same dates must not leak venue names
+        if b.get("tournament") != tname and b.get("tournament_id") != tid:
             continue
         dates = {b.get("date"), *(b.get("dates") or [])} - {None}
         if not (dates & match_dates):

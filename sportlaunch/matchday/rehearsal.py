@@ -10,7 +10,7 @@ writes that ever happen are updates to the rehearsal record itself.
 """
 import uuid
 
-from ..runtime import RT
+from ..runtime import PROGRAMME, RT
 from ..store import now
 from . import disruptions, readiness, recovery
 
@@ -37,8 +37,9 @@ class SnapshotStore:
 
     is_snapshot = True
 
-    def __init__(self, snapshot=None):
+    def __init__(self, snapshot=None, programme_id=None):
         # snapshot: {kind: [record, ...]}
+        self.programme_id = programme_id
         self.snapshot = {k: [dict(r) for r in (v or [])]
                          for k, v in (snapshot or {}).items()}
         self._by_id = {}
@@ -74,7 +75,8 @@ class SnapshotStore:
         created = data.pop("created", None) or now()
         rec = dict(data)
         rec.update(id=rid, created=created)
-        rec.setdefault("programme_id", data.get("programme_id"))
+        if rec.get("programme_id") is None:
+            rec["programme_id"] = self.programme_id
         # upsert semantics like Store.add
         hit = self._by_id.get(rid)
         if hit:
@@ -122,15 +124,44 @@ def _live_store(store=None):
     return store or RT.store
 
 
-def create_rehearsal(name, store=None, created_by="human"):
-    """Snapshot the whole programme into an isolated rehearsal record."""
+def create_rehearsal(name, store=None, created_by="human", programme_id=None):
+    """Snapshot the whole programme into an isolated rehearsal record.
+
+    The snapshot is pinned to a single programme: records from other
+    programmes are never copied in, even when the caller is not inside a
+    ``scoped(pid)`` block (Store.find returns every programme unscoped)."""
     st = _live_store(store)
-    snapshot = {kind: st.find(kind) for kind in SNAPSHOT_KINDS}
-    pid = next((p.get("programme_id") for rows in snapshot.values() for p in rows
-                if p.get("programme_id")), None)
+    pid = programme_id or PROGRAMME.get()
+    snapshot = {}
+    for kind in SNAPSHOT_KINDS:
+        rows = st.find(kind)
+        if pid is not None:
+            # mirror Store.find visibility: own programme plus unscoped rows
+            rows = [r for r in rows if r.get("programme_id") in (None, pid)]
+        snapshot[kind] = rows
+    if pid is None:
+        pids = {r.get("programme_id") for rows in snapshot.values() for r in rows
+                if r.get("programme_id")}
+        if len(pids) > 1:
+            raise ValueError("programme scope required: snapshot would mix "
+                             f"{len(pids)} programmes")
+        pid = next(iter(pids), None)
+    # baseline readiness BEFORE any injection, computed on the snapshot itself
+    # so compare_rehearsal has a true before/after rather than a guess.
+    baseline = {}
+    snap0 = SnapshotStore(snapshot, programme_id=pid)
+    for t in sorted({m.get("tournament") for m in snap0.find("match")
+                     if m.get("tournament")}):
+        try:
+            r = readiness.calculate_tournament_readiness(t, store=snap0,
+                                                         live_mode=False)
+            baseline[t] = {"status": r.get("status"), "summary": r.get("summary")}
+        except Exception:
+            baseline[t] = None
     return st.add("rehearsal", name=name or "Rehearsal",
                   status="active", simulated=True,
                   snapshot=snapshot, programme_id=pid,
+                  baseline_readiness=baseline,
                   created_by=created_by, created_at=now(),
                   timeline=[{"at": now(), "event": "created", "by": created_by}])
 
@@ -161,7 +192,8 @@ def discard_rehearsal(rehearsal_id, store=None):
 
 
 def _snap(rehearsal, store=None):
-    return SnapshotStore((rehearsal.get("snapshot") or {}))
+    return SnapshotStore((rehearsal.get("snapshot") or {}),
+                         programme_id=rehearsal.get("programme_id"))
 
 
 def _save(rehearsal_id, snap, store=None, event=None):
@@ -187,7 +219,10 @@ def inject_disruption(rehearsal_id, kind, store=None, reported_by="human", **fie
 
 def rehearse_recovery(rehearsal_id, disruption_id, store=None, approve=True):
     """Generate a recovery plan inside the rehearsal and (optionally) execute
-    its snapshot-safe actions. Tool-backed actions are always simulated."""
+    its actions through the SAME approval path production uses — recovery
+    approval records are created and decided inside the snapshot, so the
+    rehearsal exercises the real flow while remaining fully isolated. Tool-
+    backed actions are always simulated."""
     st = _live_store(store)
     rec = get_rehearsal(rehearsal_id, store=st)
     snap = _snap(rec)
@@ -198,8 +233,13 @@ def rehearse_recovery(rehearsal_id, disruption_id, store=None, approve=True):
             for i, action in enumerate(alt.get("actions") or []):
                 key = f"{alt['key']}:{i}"
                 try:
+                    ap = recovery.request_recovery_approval(
+                        plan["id"], key, store=snap, requested_by="rehearsal")
+                    res = recovery.decide_recovery_approval(
+                        ap["id"], True, store=snap, decided_by="rehearsal")
                     results.append({"action_key": key,
-                                    **recovery.execute_recovery_action(plan["id"], key, store=snap)})
+                                    "decision": res.get("decision"),
+                                    **(res.get("result") or {})})
                 except Exception as exc:
                     results.append({"action_key": key, "ok": False,
                                     "status": "failed", "error": str(exc)})
@@ -225,14 +265,16 @@ def rehearsal_readiness(rehearsal_id, tournament=None, store=None):
 
 
 def compare_rehearsal(rehearsal_id, tournament=None, store=None):
-    """Original (pre-rehearsal is approximated by discarding injected
-    disruptions is not possible) — instead compare current snapshot readiness
-    against the live programme readiness for the same tournament."""
+    """Compare three readiness figures for the same tournament: the recorded
+    baseline (snapshot state at rehearsal creation), the current rehearsed
+    state (after injected disruptions and recovery), and the live programme.
+    Live records are never touched by anything the rehearsal did."""
     st = _live_store(store)
     rec = get_rehearsal(rehearsal_id, store=st)
     snap = _snap(rec)
     disruptions_now = snap.find("disruption")
     plans = snap.find("recovery_plan")
+    baseline = rec.get("baseline_readiness") or {}
     live = None
     if tournament:
         try:
@@ -249,6 +291,7 @@ def compare_rehearsal(rehearsal_id, tournament=None, store=None):
         "rehearsal_id": rehearsal_id,
         "simulated": True,
         "tournament": tournament,
+        "baseline_readiness": baseline.get(tournament) if tournament else baseline,
         "rehearsed_readiness": rehearsed,
         "live_readiness_status": (live or {}).get("status"),
         "live_summary": (live or {}).get("summary"),

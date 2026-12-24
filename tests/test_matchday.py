@@ -588,6 +588,98 @@ def test_weather_recovery_needs_tool_approval(env):
         PROGRAMME.reset(tok)
 
 
+def test_venue_recovery_rebooks_and_checks(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    venue_and_docs(store, pid)
+    tok = scoped(pid)
+    try:
+        # a second, unbooked venue so the planner can offer rebooking
+        store.add("budget", label="programme", amount=100000)
+        vc = store.add("contact", name="Backup Manager", category="venue",
+                       email="backup@example.com")
+        v = store.add("venue", name="Backup Ground", city="Pune", stage="booked",
+                      quote=4000)
+        store.update(v["id"], contact=vc["id"])
+        RT.store, RT.adapter = store, engine_adapter(store)
+        booking = store.find("booking", status="confirmed")[0]
+        d = disruptions.report_disruption("venue_cancelled", store=store,
+                                          booking_id=booking["id"], tournament=TNAME)
+        plan = recovery.generate_recovery_plan(d["id"], store=store)
+        bkey = next(f"{alt['key']}:{i}" for alt in plan["alternatives"]
+                    for i, act in enumerate(alt["actions"])
+                    if act["type"] == "confirm_venue_booking")
+        approval = recovery.request_recovery_approval(plan["id"], bkey, store=store)
+        res = recovery.decide_recovery_approval(approval["id"], True, store=store)
+        # the nested policy approval must surface, not fake success
+        assert res["result"]["status"] == "needs_approval"
+        assert store.find("approval", decision="pending")
+        # the post-move verification reminder executes cleanly and idempotently
+        ckey = next(f"{alt['key']}:{i}" for alt in plan["alternatives"]
+                    for i, act in enumerate(alt["actions"])
+                    if act["type"] == "reschedule_check")
+        a2 = recovery.request_recovery_approval(plan["id"], ckey, store=store)
+        res2 = recovery.decide_recovery_approval(a2["id"], True, store=store)
+        assert res2["result"]["status"] == "succeeded"
+        again = recovery.execute_recovery_action(plan["id"], ckey, store=store)
+        assert again.get("deduplicated")
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def test_medical_recovery_requests_quote(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    booking_id = medical(store, pid)
+    tok = scoped(pid)
+    try:
+        RT.store, RT.adapter = store, engine_adapter(store)
+        d = disruptions.report_disruption("medical_cancelled", store=store,
+                                          booking_id=booking_id, tournament=TNAME)
+        plan = recovery.generate_recovery_plan(d["id"], store=store)
+        qkey = next(f"{alt['key']}:{i}" for alt in plan["alternatives"]
+                    for i, act in enumerate(alt["actions"])
+                    if act["type"] == "request_medical_quote")
+        approval = recovery.request_recovery_approval(plan["id"], qkey, store=store)
+        res = recovery.decide_recovery_approval(approval["id"], True, store=store)
+        # outbound quote request is policy-gated: needs_approval, not sent
+        assert res["result"]["status"] == "needs_approval"
+        # keep_no_go escalation succeeds without side effects
+        ekey = next(f"{alt['key']}:{i}" for alt in plan["alternatives"]
+                    for i, act in enumerate(alt["actions"])
+                    if act["type"] == "escalate")
+        a2 = recovery.request_recovery_approval(plan["id"], ekey, store=store)
+        res2 = recovery.decide_recovery_approval(a2["id"], True, store=store)
+        assert res2["result"]["status"] == "succeeded"
+        assert store.find("question")
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def test_supplier_recovery_marks_order_delayed(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    oid = order(store, pid)["id"]
+    tok = scoped(pid)
+    try:
+        d = disruptions.report_disruption("supplier_delayed", store=store,
+                                          order_id=oid, tournament=TNAME)
+        plan = recovery.generate_recovery_plan(d["id"], store=store)
+        ukey = next(f"{alt['key']}:{i}" for alt in plan["alternatives"]
+                    for i, act in enumerate(alt["actions"])
+                    if act["type"] == "update_order")
+        approval = recovery.request_recovery_approval(plan["id"], ukey, store=store)
+        res = recovery.decide_recovery_approval(approval["id"], True, store=store)
+        assert res["result"]["status"] == "succeeded"
+        assert store.get(oid)["status"] == "delayed"
+        again = recovery.execute_recovery_action(plan["id"], ukey, store=store)
+        assert again.get("deduplicated")
+        # no second write happened
+        assert store.get(oid)["status"] == "delayed"
+    finally:
+        PROGRAMME.reset(tok)
+
+
 def engine_adapter(store):
     from sportlaunch.adapters import Simulator
     return Simulator(store)
@@ -635,6 +727,46 @@ def test_rehearsal_readiness_matches_live_logic(env):
         PROGRAMME.reset(tok)
 
 
+def test_rehearsal_baseline_and_programme_isolation(env):
+    store, _ = env
+    pid, tid, mid = seed(store)
+    fully_ready(store, pid)
+    # a second programme must never leak into the snapshot
+    pid2 = store.add("programme", goal="Other programme", budget=1, mode="demo")["id"]
+    tok2 = scoped(pid2)
+    try:
+        store.add("match", tournament="Other Cup", team_a="A", team_b="B",
+                  date=MDATE, slot=1)
+    finally:
+        PROGRAMME.reset(tok2)
+    # unscoped creation across two programmes is refused, not mixed
+    with pytest.raises(ValueError):
+        rehearsal.create_rehearsal("unscoped", store=store)
+    tok = scoped(pid)
+    try:
+        rec = rehearsal.create_rehearsal("Scoped rehearsal", store=store)
+        assert rec["programme_id"] == pid
+        assert all(m.get("tournament") == TNAME for m in rec["snapshot"]["match"])
+        # baseline readiness is recorded at creation for before/after compare
+        assert rec["baseline_readiness"][TNAME]["status"] == "GO"
+        cmp_ = rehearsal.compare_rehearsal(rec["id"], tournament=TNAME, store=store)
+        assert cmp_["baseline_readiness"]["status"] == "GO"
+        # injected records inherit the rehearsal's programme
+        _, d = rehearsal.inject_disruption(rec["id"], "weather_warning",
+                                           store=store, on_date=MDATE,
+                                           tournament=TNAME, alert="storm")
+        assert d.get("programme_id") == pid
+        # recovery runs through the real approval path inside the snapshot
+        _, plan, results = rehearsal.rehearse_recovery(rec["id"], d["id"], store=store)
+        assert results and all(r.get("decision") == "approved" for r in results)
+        assert any(r.get("status") == "simulated" for r in results)
+        # live store still untouched
+        assert not store.find("disruption")
+        assert not store.find("recovery_plan")
+    finally:
+        PROGRAMME.reset(tok)
+
+
 # -- evidence pack ---------------------------------------------------------------------
 
 def test_evidence_pack_labels(env):
@@ -654,6 +786,33 @@ def test_evidence_pack_labels(env):
     assert secs["safety_signoff"]["counts"]["missing"] == 1
     blob = str(pack)
     assert "dob" not in blob.lower() or "date of birth" not in blob.lower()
+
+
+def test_evidence_pack_provenance_and_hash(env):
+    import hashlib
+    import json as _json
+    store, _ = env
+    pid, tid, mid = seed(store)
+    tok = scoped(pid)
+    try:
+        pack = evidence.build_evidence_pack(store=store, tournament=TNAME,
+                                            generated_by="op@example.com")
+        assert pack["generated_by"] == "op@example.com"
+        assert pack["generated_at"] and pack["programme_id"] == pid
+        assert pack["content_sha256"]
+
+        def digest(p):
+            body = {k: v for k, v in p.items() if k != "content_sha256"}
+            return hashlib.sha256(
+                _json.dumps(body, sort_keys=True, default=str)
+                .encode("utf-8")).hexdigest()
+
+        assert digest(pack) == pack["content_sha256"]
+        tampered = dict(pack)
+        tampered["tournament"] = "Tampered Cup"
+        assert digest(tampered) != pack["content_sha256"]
+    finally:
+        PROGRAMME.reset(tok)
 
 
 # -- public portal -------------------------------------------------------------------------
@@ -688,6 +847,49 @@ def test_public_portal_token_and_privacy(env):
         # revoke -> 404 behaviour
         portal.revoke_public_token(tid, store=store)
         assert portal.public_tournament(token, store=store) is None
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def test_public_portal_token_rotation(env):
+    store, _ = env
+    pid, tid, mid = seed(store)
+    tok = scoped(pid)
+    try:
+        rec = portal.ensure_public_token(tid, store=store)
+        old = rec["public_token"]
+        rotated = portal.rotate_public_token(tid, store=store)
+        new = rotated["public_token"]
+        assert new and new != old
+        assert rotated["public_token_rotations"] == 1
+        # old link dead, new link live
+        assert portal.public_tournament(old, store=store) is None
+        assert portal.public_tournament(new, store=store)["name"] == TNAME
+        # rotating again bumps the counter and kills the previous token
+        again = portal.rotate_public_token(tid, store=store)
+        assert again["public_token_rotations"] == 2
+        assert portal.public_tournament(new, store=store) is None
+        assert portal.public_tournament(again["public_token"], store=store)
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def test_public_portal_venue_requires_tournament_link(env):
+    store, _ = env
+    pid, tid, mid = seed(store)
+    venue_and_docs(store, pid)
+    tok = scoped(pid)
+    try:
+        # an untagged confirmed booking on the same dates must not leak venues
+        v2 = store.add("venue", name="Secret Ground", city="Pune")
+        store.add("booking", venue=v2["id"], date=MDATE, amount=1,
+                  tournament="", status="confirmed", confirmed_at=now(),
+                  confirmed_by="human")
+        rec = portal.ensure_public_token(tid, store=store)
+        pub = portal.public_tournament(rec["public_token"], store=store)
+        names = [v["name"] for v in pub["venues"]]
+        assert "Riverside Ground" in names
+        assert "Secret Ground" not in names
     finally:
         PROGRAMME.reset(tok)
 

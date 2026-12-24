@@ -1,6 +1,8 @@
 """Matchday v1 endpoints: Control Tower readiness, disruptions, recovery
 plans, rehearsals, evidence pack and public portal tokens."""
-from fastapi import APIRouter, Depends, HTTPException
+import json
+
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 
 from ..deps import current_user, engine_for, get_store, programme_for_user, scoped
@@ -340,14 +342,32 @@ def rehearsal_compare(pid: str, rehearsal_id: str, user=Depends(current_user),
 # -- Evidence pack -----------------------------------------------------------------
 
 @router.get("/programmes/{pid}/evidence-pack")
-def evidence_pack(pid: str, user=Depends(current_user), tournament: str = ""):
+def evidence_pack(pid: str, user=Depends(current_user), tournament: str = "",
+                  download: bool = False):
     programme_for_user(pid, user)
     _require(user, "evidence_export")
     engine_for(pid)
     st = get_store()
     with scoped(pid):
         try:
-            return evidence.build_evidence_pack(store=st, tournament=tournament or None)
+            email = getattr(user, "email", "") or ""
+            pack = evidence.build_evidence_pack(store=st,
+                                                tournament=tournament or None,
+                                                generated_by=email)
+            # every export is audited with the pack fingerprint
+            st.add("audit", agent="operator", task="",
+                   tool="evidence_pack_export",
+                   args={"tournament": tournament or "", "generated_by": email},
+                   result={"content_sha256": pack.get("content_sha256")})
+            if download:
+                fname = (f"evidence-pack-{(tournament or 'programme').strip() or 'all'}"
+                         f".json")
+                return Response(
+                    content=json.dumps(pack, indent=2, default=str),
+                    media_type="application/json",
+                    headers={"Content-Disposition":
+                             f'attachment; filename="{fname}"'})
+            return pack
         except KeyError as exc:
             raise HTTPException(404, str(exc))
 
@@ -365,6 +385,23 @@ def portal_token(pid: str, tref: str, user=Depends(current_user)):
         try:
             rec = portal.ensure_public_token(tref, store=st)
             return {"tournament_id": rec["id"], "public_token": rec.get("public_token"),
+                    "name": rec.get("name") or rec.get("canonical_name")}
+        except KeyError as exc:
+            raise HTTPException(404, str(exc))
+
+
+@router.post("/programmes/{pid}/tournaments/{tref}/portal-token/rotate")
+def portal_rotate(pid: str, tref: str, user=Depends(current_user)):
+    """Rotate the shareable link: the old token stops working immediately."""
+    programme_for_user(pid, user)
+    _require(user, "operations")
+    engine_for(pid)
+    st = get_store()
+    with scoped(pid):
+        try:
+            rec = portal.rotate_public_token(tref, store=st)
+            return {"tournament_id": rec["id"], "public_token": rec.get("public_token"),
+                    "rotations": rec.get("public_token_rotations"),
                     "name": rec.get("name") or rec.get("canonical_name")}
         except KeyError as exc:
             raise HTTPException(404, str(exc))

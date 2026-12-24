@@ -233,15 +233,20 @@ def _plan_venue_cancelled(store, d, fields):
         conflicts = sorted(busy.get(v["id"], set()) & set(dates))
         if conflicts:
             continue
+        # confirm_booking requires the amount to equal the venue's recorded
+        # quote — a venue without one can never be booked through the tool.
+        amount = v.get("quote") if v.get("quote") is not None else v.get("quote_amount")
+        if amount is None:
+            continue
         actions = [{"type": "confirm_venue_booking", "venue_id": v["id"],
                     "dates": dates, "tournament": tname,
-                    "amount": v.get("quote") or v.get("quote_amount") or 0}]
+                    "amount": amount}]
         for dt in dates:
             actions.append({"type": "reschedule_check", "on_date": dt,
                             "note": "Re-verify staffing, medical and weather at the new venue"})
         alts.append(_alt(f"rebook_{v['id']}",
                          f"Book {v.get('name') or v['id']} for {', '.join(dates)}.",
-                         actions, est_budget=float(v.get("quote") or v.get("quote_amount") or 0),
+                         actions, est_budget=float(amount),
                          agent="venue"))
     if not alts:
         alts.append(_alt("no_alternative_venue",
@@ -562,6 +567,17 @@ def _exec_escalate(store, a, ctx):
     return {"ok": True, "status": "succeeded", "data": {"escalated": True}}
 
 
+def _exec_reschedule_check(store, a, ctx):
+    """Post-move verification reminder: staffing, medical and weather evidence
+    must be re-checked at the new venue/date before readiness can go GO again."""
+    store.add("event", source="matchday",
+              text=f"Recovery reschedule check ({ctx['disruption_id']}): "
+                   f"{a.get('note') or a.get('on_date') or ''}",
+              handled=False, simulated=_is_snapshot(store))
+    return {"ok": True, "status": "succeeded",
+            "data": {"note": a.get("note"), "on_date": a.get("on_date")}}
+
+
 _TOOL_ACTIONS = {
     "confirm_venue_booking": ("confirm_booking", "venue_id", "on_date", "amount", "tournament"),
     "request_availability": ("request_availability", "contact_id", "on_date", "role", "tournament"),
@@ -599,9 +615,17 @@ def _exec_tool_action(store, a, ctx):
             r = _tool_call(store, fn_name, a["venue_id"], dt,
                            a.get("amount") or 0, a.get("tournament") or "")
             results.append(r)
-        return {"ok": all(r.get("ok") for r in results),
-                "status": "succeeded" if all(r.get("ok") for r in results) else "needs_approval",
-                "data": results}
+        # The policy gate answers needs_approval for a fresh consequential
+        # booking — that is not success. Propagate it so the plan and the
+        # disruption stay 'executing' until a human approves the real call.
+        statuses = [r.get("status") for r in results]
+        if any(s == "needs_approval" for s in statuses):
+            status = "needs_approval"
+        elif results and all(r.get("ok") for r in results):
+            status = "succeeded"
+        else:
+            status = "blocked"
+        return {"ok": status == "succeeded", "status": status, "data": results}
     if a["type"] == "record_weather_decision":
         tname = _tname(store, a.get("tournament"))
         on_date = a.get("on_date") or ""
@@ -609,9 +633,6 @@ def _exec_tool_action(store, a, ctx):
             on_date = (_get(store, a["match_id"]) or {}).get("date") or ""
         return _tool_call(store, fn_name, tname, on_date,
                           a.get("decision") or "mitigate", a.get("note") or "")
-    if a["type"] == "reschedule_check":
-        return {"ok": True, "status": "simulated",
-                "data": {"note": a.get("note")}, "note": "Verification reminder recorded."}
     return _tool_call(store, fn_name, **kwargs)
 
 
@@ -619,6 +640,7 @@ _EXEC = {
     "cancel_assignment": _exec_cancel_assignment,
     "assign_replacement": _exec_assign_replacement,
     "reschedule_match": _exec_reschedule_match,
+    "reschedule_check": _exec_reschedule_check,
     "update_order": _exec_update_order,
     "escalate": _exec_escalate,
 }
