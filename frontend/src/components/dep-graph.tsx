@@ -76,7 +76,8 @@ export function DependencyGraph({ tasks, programmeId }: { tasks: Task[]; program
 
   return (
     <div className="overflow-auto rounded-lg border border-slate-200 bg-slate-50/50">
-      <svg width={layout.width} height={layout.height} className="block">
+      <svg width={layout.width} height={layout.height} className="block"
+           data-testid="dependency-graph" role="img" aria-label="Task dependency graph">
         {layout.edges.map((e, i) => {
           const a = layout.nodes.get(e.from);
           const b = layout.nodes.get(e.to);

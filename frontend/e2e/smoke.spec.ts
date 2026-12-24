@@ -54,7 +54,8 @@ test.describe("SportLaunch workspace", () => {
 
     await page.goto(`${base}/tasks`);
     await page.getByRole("button", { name: "Dependency graph" }).click();
-    await expect(page.locator("svg").first()).toBeVisible({ timeout: 15_000 });
-    await expect(page.locator("svg text").first()).toBeVisible();
+    const graph = page.getByTestId("dependency-graph");
+    await expect(graph).toBeVisible({ timeout: 15_000 });
+    await expect(graph.locator("text").first()).toBeVisible();
   });
 });
