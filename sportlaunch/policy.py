@@ -363,9 +363,13 @@ def tool(tier, check=None):
                 except Exception:
                     pass
             task = TASK.get()
-            RT.calls[task] = RT.calls.get(task, 0) + 1
-            if RT.calls[task] > RT.max_tool_calls:
-                return envelope("blocked", error="Tool call limit reached for this task.")
+            # The per-task call cap bounds agent loops. Server-side human/API
+            # calls run with no task context ("") and must not drain a shared
+            # counter — after max_tool_calls of them every read would block.
+            if task:
+                RT.calls[task] = RT.calls.get(task, 0) + 1
+                if RT.calls[task] > RT.max_tool_calls:
+                    return envelope("blocked", error="Tool call limit reached for this task.")
             authorised_by = ""
             if tier >= 2:
                 if tier == 2 and len(RT.store.find("interaction", direction="out")) >= RT.max_messages:

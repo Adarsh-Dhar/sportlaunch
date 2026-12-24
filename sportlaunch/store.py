@@ -143,6 +143,16 @@ class Store:
         if not s.is_active:
             s.rollback()
 
+    def _release_read(self):
+        """Read-only calls leave the Session's transaction open, which pins a
+        pooled connection for the lifetime of the thread. Roll it back so the
+        connection returns to the pool — but never inside tx()/_atomic, where
+        the open transaction is the caller's."""
+        if self._depth() == 0:
+            s = getattr(self._local, "session", None)
+            if s is not None:
+                s.rollback()
+
     def _locate(self, rid):
         s = self._session()
         self._clean(s)
@@ -198,15 +208,17 @@ class Store:
 
     def get(self, rid):
         _, row = self._locate(rid)
-        if row is None or not self._visible(row.programme_id):
-            return None
-        return self._row_dict(row)
+        out = None
+        if row is not None and self._visible(row.programme_id):
+            out = self._row_dict(row)
+        self._release_read()
+        return out
 
     def kind_of(self, rid):
         _, row = self._locate(rid)
-        if row is None or not self._visible(row.programme_id):
-            return None
-        return row.kind
+        out = row.kind if row is not None and self._visible(row.programme_id) else None
+        self._release_read()
+        return out
 
     def update_where(self, rid, match, **changes):
         """Atomically update a record only while its data still matches every
@@ -268,7 +280,8 @@ class Store:
         if scope is not None:
             q = q.where(sa.or_(model.programme_id == scope, model.programme_id.is_(None)))
         rows = s.scalars(q.order_by(model.created, model.id)).all()
-        items = (self._row_dict(r) for r in rows)
+        items = [self._row_dict(r) for r in rows]
+        self._release_read()
         return [i for i in items if all(i.get(k) == v for k, v in match.items())]
 
     # -- programme helpers ----------------------------------------------------

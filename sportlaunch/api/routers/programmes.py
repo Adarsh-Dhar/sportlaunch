@@ -116,11 +116,17 @@ def overview(pid: str, user=Depends(current_user)):
         matches = st.find("match")
 
         # Budget summary via the finance domain read tool (R0, audited).
+        # Domain tools return policy envelopes — unwrap data, surface errors.
         budget = {}
         try:
             from ...tools import domain as d
             res = d.get_budget_balance()
-            budget = res.get("data") if isinstance(res, dict) else res
+            if isinstance(res, dict) and res.get("status") in ("blocked", "failed"):
+                budget = {"error": res.get("error") or res.get("status")}
+            elif isinstance(res, dict) and "data" in res:
+                budget = res.get("data") or {}
+            elif isinstance(res, dict):
+                budget = res
         except Exception as exc:
             budget = {"error": str(exc)}
 
@@ -132,7 +138,10 @@ def overview(pid: str, user=Depends(current_user)):
             tid = t.get("id") or t.get("tournament_id") or ""
             try:
                 from ...tools import domain as d
-                safety["checks"] = d.create_safety_checklist(tid)
+                res = d.create_safety_checklist(tid)
+                if isinstance(res, dict) and "data" in res:
+                    res = res.get("data")
+                safety["checks"] = res if isinstance(res, dict) else {}
                 try:
                     d._safety_ready(tid)
                     safety["readiness"] = "ready"
