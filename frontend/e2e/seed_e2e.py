@@ -7,6 +7,26 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 from sportlaunch.store import Store
 from sportlaunch import auth
+from sportlaunch.runtime import PROGRAMME
+
+
+def ensure_tournament_record(st, pid):
+    """Matchday/portal features resolve a canonical tournament *record*; demo
+    programmes often only have matches/teams referencing a tournament name.
+    Create the record when missing so E2E journeys exercise real paths."""
+    tok = PROGRAMME.set(pid)
+    try:
+        if st.find("tournament"):
+            return
+        names = {m.get("tournament") for m in st.find("match") if m.get("tournament")}
+        names |= {t.get("tournament") for t in st.find("team") if t.get("tournament")}
+        name = sorted(names)[0] if names else "Tournament"
+        dates = sorted(m.get("date") for m in st.find("match") if m.get("date"))
+        st.add("tournament", name=name, canonical_name=name, status="scheduled",
+               aliases=[], start_date=dates[0] if dates else "",
+               end_date=dates[-1] if dates else "")
+    finally:
+        PROGRAMME.reset(tok)
 
 
 def main():
@@ -39,6 +59,7 @@ def main():
         prog.pop("programme_id", None)
         prog["tenant_id"] = tid
         st.add("programme", **prog)
+        ensure_tournament_record(st, prog["id"])
         print(f"seeded tenant={tid} programme={prog['id']} tasks={target[1]}")
     else:
         print(f"seeded tenant={tid} (no programme found to tag)")

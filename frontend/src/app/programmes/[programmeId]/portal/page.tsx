@@ -15,11 +15,11 @@ export default function PortalAdminPage() {
   const tournaments = useQuery({ queryKey: ["tournament", pid], queryFn: () => v1.tournament(pid) });
 
   const enable = useMutation({
-    mutationFn: () => v1.portalToken(pid, tref),
+    mutationFn: () => v1.portalToken(pid, tref || name),
     onSuccess: (r) => setToken(r.public_token),
   });
   const revoke = useMutation({
-    mutationFn: () => v1.revokePortalToken(pid, tref),
+    mutationFn: () => v1.revokePortalToken(pid, tref || name),
     onSuccess: () => { setToken(null); setCopied(false); },
   });
 

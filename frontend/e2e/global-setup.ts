@@ -14,7 +14,35 @@ function repoEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-export default function globalSetup() {
+const PROGRAMME_ROUTES = [
+  "overview", "matchday", "agents", "tasks", "approvals", "activity",
+  "community", "sponsorship", "participants", "venues", "workforce",
+  "tournament", "finance", "procurement", "safety", "operations",
+  "disruptions", "rehearsal", "communications", "reports", "evidence",
+  "portal",
+];
+
+/**
+ * Warm every programme route once so Next dev compiles the bundles before
+ * tests run — cold compiles (~5s each on slow filesystems) otherwise blow
+ * the per-test timeouts and make the suite flaky.
+ */
+async function warmRoutes(baseURL: string) {
+  const pid = "warmup";
+  await Promise.all(
+    PROGRAMME_ROUTES.map((r) =>
+      fetch(`${baseURL}/programmes/${pid}/${r}`).catch(() => {}),
+    ),
+  );
+  // Let compiles settle, then hit each route serially to finish any
+  // still-in-flight compilation.
+  await new Promise((r) => setTimeout(r, 2000));
+  for (const r of PROGRAMME_ROUTES) {
+    await fetch(`${baseURL}/programmes/${pid}/${r}`).catch(() => {});
+  }
+}
+
+export default async function globalSetup() {
   const root = path.resolve(__dirname, "..", "..");
   const python = path.join(root, ".venv", "bin", "python");
   execSync(`${python} frontend/e2e/seed_e2e.py`, {
@@ -22,4 +50,6 @@ export default function globalSetup() {
     env: repoEnv(),
     stdio: "inherit",
   });
+  const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3100";
+  await warmRoutes(baseURL);
 }
