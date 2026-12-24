@@ -218,7 +218,8 @@ def _commit(amount, label, source_type="", source_id=""):
 def save_venue(name: str, contact_id: str) -> dict:
     """Start tracking a venue (stage: identified)."""
     old = RT.store.find("venue", name=name)
-    return old[0] if old else RT.store.add("venue", name=name, contact=contact_id, stage="identified")
+    return old[0] if old else RT.store.add("venue", name=name, contact=contact_id,
+                                           stage="identified", task=TASK.get())
 
 
 @tool(2)
@@ -309,7 +310,9 @@ STAGES = ["identified", "proposal_sent", "interest_expressed"]
 def save_sponsor(name: str, contact_id: str, fit_reason: str) -> dict:
     """Add a sponsor or grant to the pipeline."""
     old = RT.store.find("sponsor", name=name)
-    return old[0] if old else RT.store.add("sponsor", name=name, contact=contact_id, fit=fit_reason, stage="identified")
+    return old[0] if old else RT.store.add("sponsor", name=name, contact=contact_id,
+                                           fit=fit_reason, stage="identified",
+                                           task=TASK.get())
 
 
 @tool(2)
@@ -672,6 +675,246 @@ def cancel_assignment(assignment_id: str, reason: str) -> dict:
     return RT.store.update(assignment_id, status="cancelled", reason=reason)
 
 
+# -- deterministic workforce pipeline -----------------------------------------
+# The model plans exceptions; these tools do the per-date/per-role arithmetic.
+
+def _staffing_plan(tournament):
+    """Per (date, role): simultaneous demand, sound coverage and deficit."""
+    tname = _tname(tournament)
+    matches = sorted(RT.store.find("match", tournament=tname),
+                     key=lambda m: (m.get("date", ""), m.get("slot", 0), m["id"]))
+    match_ids = {m["id"] for m in matches}
+    cfg = STAFFING.get(_sport(), STAFFING["football"])["roles"]
+    by_slot = {}
+    for m in matches:
+        for role, need in (m.get("required_roles") or cfg).items():
+            by_slot.setdefault((m.get("date"), role), {}) \
+                   .setdefault(m.get("slot", 0), 0)
+            by_slot[(m.get("date"), role)][m.get("slot", 0)] += need
+    demand = {k: max(v.values()) for k, v in by_slot.items()}
+    active = [a for a in RT.store.find("assignment") if a["status"] == "assigned"
+              and (a.get("tournament") == tname or a.get("match") in match_ids)]
+    supply = {}
+    for a in active:
+        m = RT.store.get(a.get("match") or "") or {}
+        qualified = a.get("role") in (m.get("qualified_roles") or [])
+        if qualified:
+            c = RT.store.get(a.get("contact") or "")
+            if not c or a.get("role") not in (c.get("qualified_roles") or []) \
+                    or c.get("qualification_verified_by") != "human" \
+                    or not any(x.get("verified") for x in
+                               RT.store.find("staff_credential",
+                                             contact=a.get("contact"),
+                                             role=a.get("role"))):
+                continue
+        ev = RT.store.get(a.get("evidence") or "")
+        if not ev or ev.get("direction") != "in":
+            continue
+        out = RT.store.get(ev.get("reply_to_interaction_id") or "")
+        try:
+            _availability_request_ok(out, a.get("contact"), a.get("date"),
+                                     a.get("role"), tname)
+        except Blocked:
+            continue
+        supply.setdefault((a.get("date"), a.get("role")), set()).add(a.get("contact"))
+    rows = []
+    for (d, role), need in sorted(demand.items()):
+        have = supply.get((d, role), set())
+        deficit = max(0, need - len(have))
+        rows.append({"date": d, "role": role, "needed": need,
+                     "covered_by": sorted(have), "deficit": deficit})
+    return tname, matches, match_ids, rows
+
+
+def _staffing_candidates(tname, rows):
+    """Eligible adult contacts per deficit row, preferring verified qualifiers."""
+    pool = [c for c in RT.store.find("contact")
+            if c.get("category") in ("coach", "umpire", "volunteer")
+            and not c.get("opted_out")]
+    out = {}
+    for r in rows:
+        if not r["deficit"]:
+            continue
+        cands = []
+        for c in pool:
+            if c["id"] in r["covered_by"]:
+                continue
+            creds = RT.store.find("staff_credential", contact=c["id"], role=r["role"])
+            qualified = bool(c.get("qualified_roles") and r["role"] in c["qualified_roles"]
+                             and c.get("qualification_verified_by") == "human"
+                             and any(x.get("verified") for x in creds))
+            cands.append({"contact_id": c["id"], "name": c.get("name"),
+                          "qualified": qualified})
+        cands.sort(key=lambda x: (not x["qualified"], x["contact_id"]))
+        out[(r["date"], r["role"])] = cands
+    return out
+
+
+@tool(0)
+def build_staffing_matrix(tournament: str) -> dict:
+    """Deterministic staffing plan for a tournament: per-date/role demand,
+    verified coverage, exact deficits and candidate contacts. Run this before
+    requesting availability — the LLM handles exceptions, not the arithmetic."""
+    tname, matches, match_ids, rows = _staffing_plan(tournament)
+    cands = _staffing_candidates(tname, rows)
+    for r in rows:
+        r["candidates"] = cands.get((r["date"], r["role"]), [])[: r["deficit"] * 2]
+    return {"tournament": tname, "tournament_id": _tid(tournament),
+            "matches": len(matches), "needs": rows,
+            "total_deficit": sum(r["deficit"] for r in rows),
+            "gaps": _staffing_gaps(tname, matches, match_ids)}
+
+
+def _availability_already_requested(contact_id, on_date, role, tname):
+    for o in RT.store.find("interaction", direction="out"):
+        if "Availability" not in (o.get("subject") or ""):
+            continue
+        if o.get("contact") != contact_id:
+            continue
+        body = o.get("body") or ""
+        if on_date in body and re.search(r"(?<!\w)" + re.escape(role) + r"(?!\w)", body) \
+                and tname.lower() in body.lower():
+            return o["id"]
+    return None
+
+
+@tool(2)
+def prepare_staffing_requests(tournament: str, contact_ids: list,
+                              batch: int = 0) -> dict:
+    """Send availability requests for every staffing deficit in one approved
+    batch. contact_ids are the candidate adult contacts (from
+    build_staffing_matrix). Replies bind to this exact date/role/tournament.
+    `batch` separates approval campaigns when deficits exceed the message cap;
+    re-run after approval — already-sent requests are skipped."""
+    tname, _matches, _ids, rows = _staffing_plan(tournament)
+    wanted = {c for c in (contact_ids or [])}
+    if not wanted:
+        raise Blocked("pass the candidate contact_ids from build_staffing_matrix")
+    sent, skipped, failed = [], [], []
+    for r in rows:
+        if not r["deficit"]:
+            continue
+        cands = _staffing_candidates(tname, [r]).get((r["date"], r["role"]), [])
+        need = r["deficit"]
+        chosen = []
+        for c in cands:
+            if need <= 0:
+                break
+            cid = c["contact_id"]
+            if cid not in wanted:
+                continue
+            if _availability_already_requested(cid, r["date"], r["role"], tname):
+                skipped.append({"contact_id": cid, "date": r["date"],
+                                "role": r["role"], "reason": "already requested"})
+                continue
+            try:
+                dispatch(cid, "Availability request",
+                         f"Are you available as {r['role']} on {r['date']} "
+                         f"for tournament '{tname}'?")
+                sent.append({"contact_id": cid, "date": r["date"],
+                             "role": r["role"]})
+                need -= 1
+            except Blocked as exc:
+                failed.append({"contact_id": cid, "date": r["date"],
+                               "role": r["role"], "error": str(exc)[:200]})
+                break                       # campaign cap/approval: stop this row
+    return {"tournament": tname, "sent": sent, "skipped": skipped,
+            "failed": failed,
+            "remaining_deficit": sum(r["deficit"] for r in rows)
+            - len(sent)}
+
+
+@tool(1)
+def process_availability_responses(tournament: str) -> dict:
+    """Classify inbound replies to availability requests for this tournament
+    into availability_response records (deduplicated by evidence)."""
+    tname = _tname(tournament)
+    done, pending = [], []
+    for o in RT.store.find("interaction", direction="out"):
+        if "Availability" not in (o.get("subject") or ""):
+            continue
+        body = o.get("body") or ""
+        if tname.lower() not in body.lower():
+            continue
+        dm = re.search(r"as (\w[\w -]*?) on (\d{4}-\d{2}-\d{2})", body)
+        if not dm:
+            continue
+        role, on_date = dm.group(1).strip(), dm.group(2)
+        for ev in RT.store.find("interaction", direction="in",
+                                reply_to_interaction_id=o["id"]):
+            existing = RT.store.find("availability_response", evidence=ev["id"])
+            if existing:
+                continue
+            text = (ev.get("text") or "").lower()
+            negative = any(w in text for w in
+                           ("not available", "unavailable", "can't", "cannot",
+                            "won't", "no ", "decline"))
+            positive = any(w in text for w in
+                           ("available", "yes", "sure", "confirmed", "i can"))
+            available = positive and not negative
+            rec = RT.store.add("availability_response", contact=o.get("contact"),
+                               date=on_date, role=role, tournament=tname,
+                               available=available, evidence=ev["id"],
+                               task=TASK.get())
+            (done if available else pending).append(rec["id"])
+    return {"tournament": tname, "available": done, "unavailable_or_unclear": pending}
+
+
+@tool(1)
+def assign_available_staff(tournament: str) -> dict:
+    """Deterministically assign verified-available staff to every remaining
+    staffing deficit. Uses only availability_response records backed by an
+    exact outbound request; qualified roles need human-verified credentials.
+    Returns what was assigned and what is still missing."""
+    tname, matches, match_ids, rows = _staffing_plan(tournament)
+    assigned, still = [], []
+    active = [a for a in RT.store.find("assignment") if a["status"] == "assigned"
+              and (a.get("tournament") == tname or a.get("match") in match_ids)]
+    busy = {}
+    for a in active:
+        busy.setdefault(a.get("contact"), set()).add(a.get("date"))
+    for r in rows:
+        if not r["deficit"]:
+            continue
+        need = r["deficit"]
+        m_same = [m for m in matches if m.get("date") == r["date"]]
+        qualified_needed = any(r["role"] in (m.get("qualified_roles") or [])
+                               for m in m_same)
+        for resp in RT.store.find("availability_response", tournament=tname,
+                                  date=r["date"], role=r["role"], available=True):
+            if need <= 0:
+                break
+            cid = resp.get("contact")
+            if not cid or r["date"] in busy.get(cid, set()):
+                continue
+            if any(a.get("contact") == cid and a.get("date") == r["date"]
+                   and a.get("role") == r["role"] and a["status"] == "assigned"
+                   for a in active):
+                continue
+            if qualified_needed:
+                c = RT.store.get(cid) or {}
+                if r["role"] not in (c.get("qualified_roles") or []) \
+                        or c.get("qualification_verified_by") != "human" \
+                        or not any(x.get("verified") for x in
+                                   RT.store.find("staff_credential",
+                                                 contact=cid, role=r["role"])):
+                    continue
+            ev = RT.store.get(resp.get("evidence") or "")
+            if not ev or ev.get("direction") != "in":
+                continue
+            rec = RT.store.add("assignment", contact=cid, date=r["date"],
+                               role=r["role"], tournament=tname,
+                               tournament_id=_tid(tournament), match="",
+                               status="assigned", evidence=ev["id"],
+                               task=TASK.get())
+            assigned.append(rec["id"])
+            busy.setdefault(cid, set()).add(r["date"])
+            need -= 1
+        if need > 0:
+            still.append({"date": r["date"], "role": r["role"], "missing": need})
+    return {"tournament": tname, "assigned": assigned, "still_missing": still}
+
+
 # Safeguarding
 @tool(1)
 def register_participant(synthetic_name: str, dob: str, team: str, guardian_contact_id: str,
@@ -965,6 +1208,15 @@ def _staffing_gaps(tournament, matches, match_ids):
         ev = RT.store.get(a.get("evidence") or "")
         if not ev or ev.get("direction") != "in":
             return False
+        # The reply must answer the exact outbound availability request for
+        # this contact, date, role and tournament — a bare inbound id or a
+        # legacy/modified assignment is not sufficient evidence.
+        out = RT.store.get(ev.get("reply_to_interaction_id") or "")
+        try:
+            _availability_request_ok(out, a.get("contact"), a.get("date"),
+                                     a.get("role"), a.get("tournament") or tournament)
+        except Blocked:
+            return False
         if a.get("role") in (m.get("qualified_roles") or []):
             c = RT.store.get(a.get("contact") or "")
             if not c or a["role"] not in (c.get("qualified_roles") or []):
@@ -1059,6 +1311,12 @@ def record_medical_quote(contact_id: str, on_date: str, amount: float, evidence_
     the provider's reply to the medical cover request for that date."""
     provider = _need(contact_id, "contact")
     req = _medical_request(contact_id, on_date)
+    existing = [q for q in RT.store.find("medical_quote", provider_contact=contact_id,
+                                       on_date=on_date, tournament=_tname(tournament))
+                if q.get("status") == "received"]
+    if existing:
+        raise Blocked(f"A quote is already recorded for {on_date} "
+                      f"({existing[0]['id']}); record coverage or request a different date.")
     return RT.store.add("medical_quote", provider=provider["name"], provider_contact=contact_id,
                         on_date=on_date, amount=amount, tournament=_tname(tournament),
                         tournament_id=_tid(tournament), details=details,
@@ -1091,12 +1349,61 @@ def record_medical_booking(contact_id: str, on_date: str, coverage: str, evidenc
         raise Blocked("No recorded quote from this provider for that date and tournament; "
                       "request and record one first.")
     req = _medical_request(contact_id, on_date)
+    existing = [b for b in RT.store.find("medical_booking", provider_contact=contact_id,
+                                       on_date=on_date, tournament=_tname(tournament))
+                if b.get("status") == "confirmed"]
+    if existing:
+        raise Blocked(f"Medical cover for {on_date} is already confirmed "
+                      f"({existing[0]['id']}); cover a different match date instead.")
     return RT.store.add("medical_booking", provider=provider["name"], provider_contact=contact_id,
                         on_date=on_date, coverage=coverage, tournament=_tname(tournament),
                         tournament_id=_tid(tournament),
                         reference=reference,
                         evidence=_evidence(evidence_id, contact_id, request=req),
                         status="confirmed", human_confirmed=True, credentials_verified=False)
+
+
+@tool(4)
+def book_medical_coverage(tournament: str, contact_id: str, amount: float,
+                          evidence_id: str, coverage: str = "First aid cover",
+                          reference: str = "") -> dict:
+    """Human-approved batch: record a provider's quote AND confirmed first-aid
+    booking for every still-uncovered match date of a tournament in one step.
+    Use when one verified reply covers the whole fixture list (the request must
+    name the dates); the same reply evidences each per-date booking. Dates that
+    already have a confirmed booking are skipped, never duplicated."""
+    tname = _tname(tournament)
+    provider = _need(contact_id, "contact")
+    dates = sorted({m["date"] for m in RT.store.find("match", tournament=tname)})
+    if not dates:
+        raise Blocked("No matches scheduled for this tournament yet.")
+    tid = _tid(tournament)
+    created, already = [], []
+    for d in dates:
+        if any(b.get("status") == "confirmed" and b.get("on_date") == d
+               for b in RT.store.find("medical_booking", tournament=tname)):
+            already.append(d)
+            continue
+        req = _medical_request(contact_id, d)
+        quotes = [q for q in RT.store.find("medical_quote", provider_contact=contact_id,
+                                         on_date=d, tournament=tname)
+                  if q.get("status") == "received"]
+        if not quotes:
+            RT.store.add("medical_quote", provider=provider["name"],
+                         provider_contact=contact_id, on_date=d, amount=amount,
+                         tournament=tname, tournament_id=tid, details="",
+                         evidence=_evidence(evidence_id, contact_id, request=req),
+                         status="received")
+        booking = RT.store.add("medical_booking", provider=provider["name"],
+                               provider_contact=contact_id, on_date=d,
+                               coverage=coverage, tournament=tname, tournament_id=tid,
+                               reference=reference,
+                               evidence=_evidence(evidence_id, contact_id, request=req),
+                               status="confirmed", human_confirmed=True,
+                               credentials_verified=False)
+        created.append({"date": d, "booking": booking["id"]})
+    return {"tournament": tname, "booked": created, "already_covered": already,
+            "match_dates": dates}
 
 
 @tool(4)
@@ -1148,6 +1455,25 @@ def _booking_covers(booking, tournament, on_date):
     return problems
 
 
+def _booking_reasons_for_date(bookings, tournament, on_date):
+    """(covered, reasons) for one match date. Only CONFIRMED bookings can
+    provide cover; gap reasons come from the confirmed booking closest to
+    passing, so cancelled duplicates cannot mask the real state."""
+    cands = [b for b in bookings
+             if b.get("tournament") == tournament and b.get("on_date") == on_date
+             and b.get("status") == "confirmed"]
+    if not cands:
+        return False, ["no confirmed booking for this date"]
+    best = None
+    for b in cands:
+        reasons = _booking_covers(b, tournament, on_date)
+        if not reasons:
+            return True, []
+        if best is None or len(reasons) < len(best):
+            best = reasons
+    return False, best
+
+
 @tool(0)
 def check_medical_coverage(tournament: str) -> dict:
     """Does this tournament have confirmed cover for every match date? Quotes do not count."""
@@ -1155,15 +1481,11 @@ def check_medical_coverage(tournament: str) -> dict:
     bookings = RT.store.find("medical_booking")
     covered, gaps = [], []
     for d in dates:
-        reasons = []
-        for b in bookings:
-            if b.get("tournament") == tournament and b.get("on_date") == d:
-                reasons = _booking_covers(b, tournament, d)
-                if not reasons:
-                    covered.append(d)
-                    break
-        if d not in covered:
-            gaps.append({"date": d, "reasons": reasons or ["no booking for this date"]})
+        ok, reasons = _booking_reasons_for_date(bookings, tournament, d)
+        if ok:
+            covered.append(d)
+        else:
+            gaps.append({"date": d, "reasons": reasons})
     return {"match_dates": dates, "covered_dates": sorted(set(covered)),
             "gaps": gaps, "covered": bool(dates) and len(set(covered)) == len(dates)}
 
@@ -1175,16 +1497,10 @@ def _first_aid_ok(tournament):
         return bool(RT.store.find("medical_booking", tournament=_tname(tournament),
                                  status="confirmed")), "no match dates"
     for d in dates:
-        reasons = []
-        found = False
-        for b in RT.store.find("medical_booking"):
-            if b.get("tournament") == tournament and b.get("on_date") == d:
-                reasons = _booking_covers(b, tournament, d)
-                if not reasons:
-                    found = True
-                    break
-        if not found:
-            return False, f"{d}: " + ("; ".join(reasons) if reasons else "no confirmed booking")
+        ok, reasons = _booking_reasons_for_date(
+            RT.store.find("medical_booking"), tournament, d)
+        if not ok:
+            return False, f"{d}: " + "; ".join(reasons)
     return True, ""
 
 
@@ -1713,7 +2029,8 @@ def generate_report(title: str, text: str) -> dict:
     """Store a report with the current calculate_impact() metrics snapshot
     embedded, so the figures it claims are traceable to the database."""
     return RT.store.add("report", title=title, text=text,
-                        metrics=calculate_impact()["data"], simulated=RT.adapter.simulated)
+                        metrics=calculate_impact()["data"], simulated=RT.adapter.simulated,
+                        task=TASK.get())
 
 
 # Registration
@@ -1930,3 +2247,62 @@ def verify_staff_qualification(contact_id: str, role: str, credential_id: str = 
 def find_replacement(role_category: str, excluding_contact_id: str) -> list:
     """Other known people: category coach, umpire or volunteer."""
     return [c for c in RT.store.find("contact", category=role_category) if c["id"] != excluding_contact_id]
+
+
+@tool(0)
+def safety_readiness_plan(tournament: str) -> dict:
+    """Deterministic safety readiness plan: every missing check, medical date,
+    credential, venue document, weather check, emergency item, staffing and
+    safeguarding dependency and outstanding approval for this tournament.
+    Run this first; it tells you exactly what remains before sign-off."""
+    tname = _tname(tournament)
+    tid = _tid(tournament)
+    missing, pending_approvals = [], []
+    dates = _match_dates(tname)
+    # per-date medical cover
+    try:
+        cov = check_medical_coverage(tname)
+        for g in (cov.get("gaps") or cov.get("missing") or []):
+            missing.append(f"medical: {g}")
+    except Exception as exc:
+        missing.append(f"medical: {exc}")
+    # weather: reuse the same freshness/alert rules as the sign-off gate
+    try:
+        wok, wwhy = _weather_ok(tname)
+        if not wok:
+            missing.append(f"weather: {wwhy}")
+    except Exception as exc:
+        missing.append(f"weather: {exc}")
+    # checklist checks still pending verification
+    for name in ("risk_assessment", "medical_cover", "venue_documents",
+                 "weather", "emergency_plan", "emergency_contacts",
+                 "staffing", "safeguarding_clearance", "first_aid"):
+        rec = _check(tname, name)
+        if rec is None:
+            missing.append(f"check '{name}': not recorded")
+        elif rec.get("status") == "pending_verification":
+            pending_approvals.append(f"check '{name}' awaits human verification")
+        elif rec.get("status") not in ("verified", "not_applicable"):
+            missing.append(f"check '{name}': {rec.get('status')}")
+    # derived dependencies
+    try:
+        derived = _derived_checks(tname)
+        if derived.get("staffing") not in ("verified", "not_applicable"):
+            for g in (derived.get("staffing_gaps") or [])[:10]:
+                missing.append(f"staffing: {g}")
+        if derived.get("safeguarding_clearance") == "failed":
+            missing.append("safeguarding: participants not cleared")
+    except Exception:
+        pass
+    # emergency contacts on file
+    if not RT.store.find("emergency_contacts", tournament=tname):
+        missing.append("emergency contacts: none recorded")
+    # outstanding R4 approvals tied to safety tasks
+    for a in RT.store.find("approval", decision="pending"):
+        t = RT.store.get(a.get("task") or "") or {}
+        if t.get("agent") == "safety" or a.get("tier") == 4:
+            pending_approvals.append(f"approval {a['id']} ({a.get('tool')}) pending")
+    return {"tournament": tname, "tournament_id": tid, "match_dates": dates,
+            "missing": missing, "pending_approvals": pending_approvals,
+            "ready_for_signoff": not missing and not pending_approvals,
+            "current_signoff": (_current_signoff(tname) or {}).get("id")}

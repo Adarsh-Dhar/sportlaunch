@@ -59,14 +59,30 @@ def fresh(tmp_path):
 def test_approval_pause_and_resume(tmp_path):
     store, engine = fresh(tmp_path)
     asyncio.run(engine.start("One tournament", 100000))
-    assert store.find("task")[0]["status"] == "needs_approval"
-    assert not store.find("interaction", direction="out")          # nothing left the system
-    approval = store.find("approval", decision="pending")[0]
+    # The deterministic bootstrap guarantees all 11 specialist tasks exist.
+    agents_done = {t["agent"] for t in store.find("task")}
+    assert {"community", "venue", "sponsorship", "tournament", "workforce",
+            "safeguarding", "procurement", "finance", "operations",
+            "impact", "safety"} <= agents_done
+    # Two venue tasks can exist: the auto-created skeleton (blocked behind the
+    # failed tournament dep) and the director's own. Pick the director's.
+    venue_task = next(t for t in store.find("task", agent="venue")
+                      if t["objective"] == "Get a ground quote")
+    assert venue_task["status"] == "needs_approval"
+    venue_out = [i for i in store.find("interaction", direction="out")
+                 if i.get("task") == venue_task["id"]]
+    assert not venue_out                                   # nothing left the system
+    approval = next(a for a in store.find("approval", decision="pending")
+                    if a.get("task") == venue_task["id"])
     assert policy.decide(approval["id"], True)["status"] == "succeeded"
     asyncio.run(engine.run())
-    assert store.find("task")[0]["status"] == "done"
-    assert len(store.find("interaction", direction="out")) == 1    # not sent twice
-    assert len(store.find("interaction", direction="in")) == 1
+    assert store.get(venue_task["id"])["status"] == "done"
+    venue_out = [i for i in store.find("interaction", direction="out")
+                 if i.get("task") == venue_task["id"]]
+    venue_in = [i for i in store.find("interaction", direction="in")
+                if i.get("task") == venue_task["id"]]
+    assert len(venue_out) == 1                             # not sent twice
+    assert len(venue_in) == 1
 
 
 def test_gate_money_and_safety(tmp_path):

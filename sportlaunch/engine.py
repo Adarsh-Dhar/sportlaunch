@@ -1,14 +1,14 @@
 """Durable task engine and event router. Specialists never call each other."""
-import asyncio, itertools, json, os, re, time
-from datetime import date
+import asyncio, itertools, json, os, random, re, time
+from datetime import date, datetime, timedelta, timezone
 
 from google.adk.agents.run_config import RunConfig
 from google.adk.models.google_llm import Gemini
 from google.adk.runners import InMemoryRunner
 from google.genai import types
 
-from . import agents
-from .runtime import AGENT, PROGRAMME, TASK, RT
+from . import agents, leases
+from .runtime import AGENT, PROGRAMME, TASK, RT, llm_call_budget
 
 # Comma-separated list: free-tier quotas are per-model, so rotating across
 # models multiplies the effective requests/minute.
@@ -30,9 +30,93 @@ def _as_model_list(model):
 _PACE = {}                     # model name -> earliest next-call monotonic time
 _PACE_LOCK = asyncio.Lock()
 PACE_INTERVAL = float(os.environ.get("SPORTLAUNCH_MIN_INTERVAL", "4.2"))
-# A single agent turn is bounded: free-tier calls can hang or stall, and an
-# unbounded wait would freeze the whole programme.
+# A single provider call inside a turn is bounded; the whole turn (all retry
+# attempts) is bounded separately by TURN_DEADLINE.
 TURN_TIMEOUT = float(os.environ.get("SPORTLAUNCH_TURN_TIMEOUT", "360"))
+TURN_DEADLINE = float(os.environ.get("SPORTLAUNCH_TURN_DEADLINE", "1800"))
+# Daily-quota circuit-breaker cooldown. Free-tier daily quotas reset on the
+# provider's schedule; we pause the model for this long rather than hammering.
+QUOTA_COOLDOWN = float(os.environ.get("SPORTLAUNCH_QUOTA_COOLDOWN", "3600"))
+TRANSIENT_COOLDOWN = float(os.environ.get("SPORTLAUNCH_TRANSIENT_COOLDOWN", "120"))
+# Cap on how far out a retry_wait task is scheduled.
+MAX_RETRY_WAIT = float(os.environ.get("SPORTLAUNCH_MAX_RETRY_WAIT", "3600"))
+
+
+class ProviderOutage(Exception):
+    """Infrastructure failure (quota, provider outage, transport). The task is
+    not at fault: it goes to retry_wait and resumes when the provider does."""
+
+    def __init__(self, message, retry_after=60.0):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+# Per-model circuit breakers: {model_key: {"open_until": monotonic, "failures": n}}
+_BREAKERS = {}
+
+
+def _model_key(model):
+    return model if isinstance(model, str) else getattr(model, "model", repr(model))
+
+
+def _breaker(model):
+    return _BREAKERS.setdefault(_model_key(model), {"open_until": 0.0, "failures": 0})
+
+
+def _model_open(model):
+    return _breaker(model)["open_until"] > time.monotonic()
+
+
+def _model_fail(model, kind, retry_after=None):
+    b = _breaker(model)
+    if kind == "quota_daily":
+        b["open_until"] = time.monotonic() + (retry_after or QUOTA_COOLDOWN)
+        b["failures"] = 0
+    else:
+        b["failures"] += 1
+        if b["failures"] >= 3:
+            b["open_until"] = time.monotonic() + TRANSIENT_COOLDOWN
+
+
+def _model_ok(model):
+    b = _breaker(model)
+    b["failures"] = 0
+    b["open_until"] = 0.0
+
+
+def _min_open_wait():
+    waits = [b["open_until"] - time.monotonic() for b in _BREAKERS.values()
+             if b["open_until"] > time.monotonic()]
+    return min(waits) if waits else 60.0
+
+
+def classify_llm_error(text):
+    """Classify a provider error: quota_daily / rate_limited / overloaded /
+    transport / permanent. Deterministic errors must fail fast."""
+    t = (text or "").lower()
+    if "per day" in t or "daily" in t and ("quota" in t or "limit" in t):
+        return "quota_daily"
+    if "resource_exhausted" in t or "429" in t or ("rate" in t and "limit" in t):
+        return "rate_limited"
+    if "503" in t or "unavailable" in t or "overloaded" in t or "520" in t \
+            or "502" in t or "504" in t:
+        return "overloaded"
+    if "500" in t or "internal" in t:
+        return "overloaded"
+    if any(x in t for x in ("timeout", "timed out", "deadline", "connection",
+                            "connecterror", "connecttimeout", "readerror",
+                            "readtimeout", "remoteprotocol", "broken pipe",
+                            "eof", "cancelled", "temporarily")):
+        return "transport"
+    return "permanent"
+
+
+def _retry_delay_seconds(text, attempt):
+    m = re.search(r"retryDelay': '(\d+)s'", text) or \
+        re.search(r"retry in ([\d.]+)s", text) or \
+        re.search(r"try again in ([\d.]+)", text)
+    raw = float(m.group(1)) + 2 if m else min(90, 5 * 2 ** attempt)
+    return min(90, raw) + random.uniform(0, 5)
 
 
 class PacedGemini(Gemini):
@@ -51,62 +135,260 @@ class PacedGemini(Gemini):
             yield response
 
 
+# ---------------------------------------------------------------------------
+# Deterministic programme bootstrap
+# ---------------------------------------------------------------------------
+
+REQUIRED_AGENTS = ["community", "venue", "sponsorship", "tournament", "workforce",
+                   "safeguarding", "procurement", "finance", "operations",
+                   "impact", "safety"]
+
+# Default dependency plan used only for tasks the engine had to create itself
+# (agent -> specialist agents that must finish first). The Director still owns
+# detailed objectives and may re-plan; this guarantees the skeleton exists.
+DEFAULT_DEP_AGENTS = {
+    "tournament": [],
+    "venue": ["tournament"],
+    "safety": ["tournament", "venue"],
+    "workforce": ["tournament"],
+    "safeguarding": ["tournament"],
+    "procurement": ["tournament"],
+    "impact": ["tournament"],
+    "operations": ["tournament", "safety"],
+    "finance": [],
+    "community": [],
+    "sponsorship": [],
+}
+
+DEFAULT_OBJECTIVES = {
+    "community": "Find schools and NGOs, invite adult representatives and record interest",
+    "venue": "Find grounds, collect quotes and confirm a booking for every match date",
+    "sponsorship": "Find funders, send proposals and track sponsorship stages",
+    "tournament": "Create teams and the full fixture schedule for the tournament",
+    "workforce": "Recruit officials and volunteers and cover every match's staffing matrix",
+    "safeguarding": "Register participants, verify guardian consent and clear eligibility",
+    "procurement": "Source equipment and transport with quotes, orders and delivery tracking",
+    "finance": "Create budget lines, track commitments, invoices and warn of overspend",
+    "operations": "Produce the tournament run sheet once safety sign-off is current",
+    "impact": "Produce the final impact report from verified outcomes only",
+    "safety": "Complete the event safety and medical readiness package and obtain sign-off",
+}
+
+
 class Engine:
-    def __init__(self, store, adapter, model=None, parallel=3, programme_id=None):
+    def __init__(self, store, adapter, model=None, parallel=3, programme_id=None,
+                 worker_id=None):
         RT.store, RT.adapter = store, adapter
         PROGRAMME.set(programme_id)
         self.store, self.adapter = store, adapter
         self.programme_id = programme_id
+        self.worker_id = worker_id or leases.worker_id()
         self.models = _as_model_list(model)
         self.model = self.models[0]      # kept for callers/tests that inspect it
         self._model_cycle = itertools.cycle(self.models)
         self.limit = asyncio.Semaphore(parallel)
 
+    # -- model turn ---------------------------------------------------------
+
+    def _pick_model(self):
+        """Next model whose circuit breaker is closed. None when all open."""
+        for _ in range(len(self.models)):
+            m = next(self._model_cycle)
+            if not _model_open(m):
+                return m
+        return None
+
+    async def _heartbeat(self, task, attempt_id, stop):
+        every = max(10.0, leases.TASK_LEASE_SECONDS / 3)
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=every)
+            except asyncio.TimeoutError:
+                pass
+            if stop.is_set():
+                return
+            try:
+                if not leases.heartbeat_task(self.store, task["id"], attempt_id,
+                                             self.worker_id):
+                    return                  # lease lost; guarded writes will refuse
+            except Exception:
+                pass
+
     async def ask(self, name, prompt, task_id=""):
         """One fresh ADK session per turn; all memory comes from the database.
 
-        Free-tier Gemini quotas (e.g. 15 req/min) are tiny, so rate-limit
-        errors are retried with backoff instead of failing the task.
+        One overall deadline covers every retry attempt. Transient provider
+        failures are retried with backoff across healthy models; quota and
+        outage conditions open per-model circuit breakers and surface as
+        ProviderOutage so the task pauses (retry_wait) instead of failing.
         """
         AGENT.set(name)
         TASK.set(task_id)
         RT.calls[task_id] = 0
         message = types.Content(role="user", parts=[types.Part(text=prompt)])
         reply = ""
-        for attempt in range(10):
-            # Rotate per attempt: concurrent tasks spread across models, and a
-            # 429 retry automatically lands on the next model's quota.
-            model = next(self._model_cycle)
+        deadline = time.monotonic() + TURN_DEADLINE
+        attempt = 0
+        last_text = ""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProviderOutage(
+                    f"agent turn deadline ({TURN_DEADLINE:.0f}s) exceeded",
+                    retry_after=60)
+            model = self._pick_model()
+            if model is None:
+                wait = min(MAX_RETRY_WAIT, max(30.0, _min_open_wait()))
+                raise ProviderOutage("all models circuit-open", retry_after=wait)
             llm = model if not isinstance(model, str) else PacedGemini(model=model)
             runner = InMemoryRunner(agent=agents.build(name, llm), app_name="sportlaunch")
             session = await runner.session_service.create_session(app_name="sportlaunch", user_id="local")
             try:
-                async with asyncio.timeout(TURN_TIMEOUT):
-                    async for event in runner.run_async(user_id="local", session_id=session.id, new_message=message,
-                                                         run_config=RunConfig(max_llm_calls=20)):
+                async with asyncio.timeout(min(TURN_TIMEOUT, remaining)):
+                    async for event in runner.run_async(
+                            user_id="local", session_id=session.id, new_message=message,
+                            run_config=RunConfig(max_llm_calls=llm_call_budget(name))):
                         if event.content and event.content.parts:
-                            text = "".join(p.text for p in event.content.parts if getattr(p, "text", None))
+                            text = "".join(p.text for p in event.content.parts
+                                           if getattr(p, "text", None))
                             if text:
                                 reply = text
+                _model_ok(model)
                 return reply
             except Exception as exc:
                 text = f"{type(exc).__name__}: {exc}"
-                # Retry transient provider/transport failures: quota errors,
-                # overloads and dropped connections. Deterministic errors
-                # (bad request, tool errors) still fail fast.
-                retryable = ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE",
-                             "500", "INTERNAL", "DEADLINE", "TimeoutError",
-                             "ReadError", "ConnectError", "ConnectTimeout",
-                             "ReadTimeout", "RemoteProtocolError", "CancelledError")
-                if not any(x in text for x in retryable):
+                last_text = text
+                kind = classify_llm_error(text)
+                if kind == "permanent":
                     raise
-                if attempt == 9:
-                    raise
-                m = re.search(r"retryDelay': '(\d+)s'", text) or re.search(r"retry in ([\d.]+)s", text)
-                raw = float(m.group(1)) + 2 if m else 5 * 2 ** attempt
-                delay = min(90, raw)
-                print(f"  [{name}] rate limited, retrying in {delay:.0f}s")
+                retry_after = None
+                m = re.search(r"retryDelay': '(\d+)s'", text) or \
+                    re.search(r"retry in ([\d.]+)s", text)
+                if m:
+                    retry_after = float(m.group(1)) + 2
+                _model_fail(model, kind, retry_after)
+                attempt += 1
+                # Not enough deadline left for another meaningful attempt.
+                if deadline - time.monotonic() < 15:
+                    break
+                delay = _retry_delay_seconds(text, attempt)
+                if kind == "quota_daily":
+                    # Daily quota: pause this model for the long cooldown and
+                    # let the loop try a different healthy model — or surface
+                    # ProviderOutage when every model is limited.
+                    delay = max(delay, min(QUOTA_COOLDOWN, retry_after or 300))
+                if deadline - time.monotonic() - delay < 5:
+                    break
+                print(f"  [{name}] {kind} on {_model_key(model)}, "
+                      f"retrying in {delay:.0f}s")
                 await asyncio.sleep(delay)
+        wait = min(MAX_RETRY_WAIT, max(30.0, _min_open_wait()))
+        raise ProviderOutage(last_text or "provider unavailable",
+                             retry_after=wait) from None
+
+    # -- deterministic bootstrap ---------------------------------------------
+
+    def ensure_required_tasks(self):
+        """Guarantee every specialist has a task; validate the dependency
+        graph. Idempotent and restart-safe: the Director's own tasks and
+        objectives are used wherever they exist; only genuinely missing
+        coverage is created, with the default plan as a safety net."""
+        self._resolve_programme()
+        tasks = self.store.find("task")
+        by_agent = {}
+        for t in tasks:
+            by_agent.setdefault(t.get("agent"), []).append(t)
+        created, warnings = [], []
+
+        # Pass 1: coverage — one live task per required agent.
+        for agent in REQUIRED_AGENTS:
+            active = [t for t in by_agent.get(agent, []) if t.get("status") != "cancelled"]
+            if active:
+                continue
+            t = self.store.add(
+                "task", agent=agent, objective=DEFAULT_OBJECTIVES[agent],
+                depends_on=[], status="pending",
+                notes=["auto-created by ensure_required_tasks"],
+                attempts=0, summary="", auto_created=True)
+            by_agent.setdefault(agent, []).append(t)
+            tasks.append(t)
+            created.append(t["id"])
+
+        # Pass 2: default dependencies for engine-created tasks only.
+        ids_by_agent = {a: [t["id"] for t in ts if t.get("status") != "cancelled"]
+                        for a, ts in by_agent.items()}
+        for tid in created:
+            t = self.store.get(tid)
+            deps = []
+            for dep_agent in DEFAULT_DEP_AGENTS.get(t["agent"], []):
+                deps.extend(ids_by_agent.get(dep_agent, []))
+            deps = sorted(set(deps) - {tid})
+            if deps:
+                self.store.update(tid, depends_on=deps)
+                t = self.store.get(tid)
+                t["depends_on"] = deps
+
+        # Pass 3: repair invalid references and cycles across ALL tasks.
+        all_ids = {t["id"] for t in tasks}
+        graph = {}
+        for t in tasks:
+            deps = [d for d in (t.get("depends_on") or []) if d in all_ids]
+            soft = [d for d in (t.get("soft_depends_on") or []) if d in all_ids]
+            dropped = [d for d in (t.get("depends_on") or []) if d not in all_ids] + \
+                      [d for d in (t.get("soft_depends_on") or []) if d not in all_ids]
+            if dropped or deps != (t.get("depends_on") or []) or \
+                    soft != (t.get("soft_depends_on") or []):
+                note = f"ensure_required_tasks removed unknown dependency refs: {dropped}"
+                self.store.update(t["id"], depends_on=deps, soft_depends_on=soft,
+                                  notes=list(t.get("notes") or []) + [note])
+                if dropped:
+                    warnings.append(f"{t['id']}: dropped unknown deps {dropped}")
+                t = self.store.get(t["id"])
+                t["depends_on"], t["soft_depends_on"] = deps, soft
+            graph[t["id"]] = list(deps) + list(soft)
+
+        # Cycle check: deterministic DFS in task-creation order. The edge that
+        # closes a cycle (a back edge to a task already on the DFS stack) is
+        # removed and recorded.
+        state = {}
+
+        def visit(nid, stack):
+            state[nid] = 1
+            stack.append(nid)
+            for dep in list(graph.get(nid, [])):
+                if dep not in graph:
+                    continue
+                if state.get(dep) == 1:
+                    self._drop_dependency(nid, dep)
+                    graph[nid] = [d for d in graph[nid] if d != dep]
+                    warnings.append(f"dependency cycle via {nid}->{dep}; edge removed")
+                    continue
+                if state.get(dep) is None:
+                    visit(dep, stack)
+            stack.pop()
+            state[nid] = 2
+
+        for t in sorted(tasks, key=lambda x: (x.get("created") or "", x["id"])):
+            if state.get(t["id"]) is None:
+                visit(t["id"], [])
+
+        if created or warnings:
+            self.store.add("planning", programme_id=self.programme_id,
+                           phase="ensured", task_ids=created, warnings=warnings,
+                           at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        return {"created": created, "warnings": warnings}
+
+    def _drop_dependency(self, task_id, dep_id):
+        t = self.store.get(task_id)
+        if not t:
+            return
+        deps = [d for d in (t.get("depends_on") or []) if d != dep_id]
+        soft = [d for d in (t.get("soft_depends_on") or []) if d != dep_id]
+        self.store.update(task_id, depends_on=deps, soft_depends_on=soft,
+                          notes=list(t.get("notes") or []) +
+                          [f"ensure_required_tasks removed cyclic dependency {dep_id}"])
+
+    # -- lifecycle ------------------------------------------------------------
 
     async def start(self, goal, budget, tenant_id=None):
         """Create a new programme in the shared database and run it."""
@@ -115,7 +397,13 @@ class Engine:
                               tenant_id=tenant_id)
         self.programme_id = prog["id"]
         PROGRAMME.set(self.programme_id)
-        await self.ask("director", f"Goal: {goal}\nTotal budget INR {budget}. Plan the tasks.")
+        # Skeleton first: even if the Director dies mid-plan, every specialist
+        # task exists and the run can proceed.
+        self.ensure_required_tasks()
+        await self.ask("director", f"Goal: {goal}\nTotal budget INR {budget}. "
+                                 "Review existing tasks, refine objectives and "
+                                 "dependencies, create any additional tasks needed.")
+        self.ensure_required_tasks()
         await self.run()
 
     def _resolve_programme(self):
@@ -133,31 +421,129 @@ class Engine:
         self.programme_id = progs[0]["id"]
         PROGRAMME.set(self.programme_id)
 
+    # -- dependencies -----------------------------------------------------------
+
+    def _waived(self, task_id, dep_id):
+        return any(w.get("task") == task_id and w.get("dep") == dep_id
+                   for w in self.store.find("dependency_waiver"))
+
+    def dep_satisfied(self, task, dep_id):
+        """Hard deps: only 'done' satisfies. Soft deps: 'done', or a terminal
+        failure explicitly waived by an audited dependency_waiver record."""
+        d = self.store.get(dep_id)
+        if not d:
+            return False
+        if d["status"] == "done":
+            return True
+        if dep_id not in (task.get("soft_depends_on") or []):
+            return False
+        return d["status"] in ("blocked", "failed", "cancelled") \
+            and self._waived(task["id"], dep_id)
+
+    def _hard_deps_blocked(self, task):
+        """Hard deps in a terminal-bad state: the task must not run."""
+        bad = []
+        for dep_id in task.get("depends_on") or []:
+            d = self.store.get(dep_id)
+            if d is None or d["status"] in ("blocked", "failed", "cancelled"):
+                bad.append(dep_id)
+        return bad
+
+    def _apply_dependency_blocks(self):
+        """pending + hard dep terminally failed/blocked/cancelled -> blocked
+        (dep_blocked flag); dep_blocked tasks whose deps all completed ->
+        pending again. A blocked hard dependency keeps downstream work
+        blocked; only the Director's remediation (new task + dep rewrite)
+        unblocks it."""
+        for t in self.store.find("task", status="pending"):
+            bad = self._hard_deps_blocked(t)
+            if bad:
+                names = ", ".join(f"{d}({(self.store.get(d) or {}).get('status', 'missing')})"
+                                  for d in bad)
+                self.store.update(
+                    t["id"], status="blocked", dep_blocked=True,
+                    summary=f"Hard dependency not satisfied: {names}",
+                    notes=list(t.get("notes") or []) +
+                    [f"Blocked: hard dependencies failed or were cancelled: {names}"])
+        for t in self.store.find("task", status="blocked"):
+            if not t.get("dep_blocked"):
+                continue
+            if all(self.dep_satisfied(t, d) for d in (t.get("depends_on") or [])):
+                self.store.update(t["id"], status="pending", dep_blocked=False,
+                                  attempts=0,
+                                  notes=list(t.get("notes") or []) +
+                                  ["Hard dependencies now satisfied; resuming."])
+
+    # -- task execution ---------------------------------------------------------
+
+    def _guarded_update(self, task, attempt_id, **changes):
+        """Write task state only while this worker still holds the lease."""
+        if attempt_id and not leases.owns(self.store, task["id"], attempt_id):
+            return None
+        return self.store.update(task["id"], **changes)
+
     async def work(self, task):
         async with self.limit:
-            history = [f"{i['subject']} -> {i['contact']}" for i in self.store.find("interaction", task=task["id"], direction="out")]
-            replies = self.store.find("interaction", task=task["id"], direction="in")
-            for r in replies:                       # mark replies the agent is about to see
-                if not r.get("consumed"):
-                    self.store.update(r["id"], consumed=True)
-            done = [f"{t['agent']}: {t['summary']}" for t in (self.store.get(x) for x in task["depends_on"])]
-            prompt = json.dumps({"programme": self.store.find("programme")[0], "objective": task["objective"],
-                                 "notes": task["notes"],
-                                 "answers": [q for q in self.store.find("question", task=task["id"]) if q["answer"]],
-                                 "today": date.today().isoformat(), "already_sent": history, "replies": replies,
-                                 "dependency_results": done})
-            self.store.update(task["id"], status="running", attempts=task["attempts"] + 1)
-            error = "agent ended without submit_result"
+            claimed = leases.claim_task(self.store, task["id"], self.worker_id)
+            if claimed is None:
+                return                          # another worker owns it / not runnable
+            task = claimed
+            attempt_id = task.get("attempt_id")
+            stop = asyncio.Event()
+            hb = asyncio.create_task(self._heartbeat(task, attempt_id, stop))
             try:
-                await self.ask(task["agent"], prompt, task["id"])
-            except Exception as exc:        # model or network failure: keep state, retry
-                error = f"{type(exc).__name__}: {exc}"
-            after = self.store.get(task["id"])
-            if after["status"] == "running":
-                held = self.store.find("approval", task=task["id"], decision="pending")
-                status = "needs_approval" if held else "pending" if after["attempts"] < 3 else "failed"
-                self.store.update(task["id"], status=status, summary=error)
-            print(f"  [{task['agent']}] {self.store.get(task['id'])['status']}: {self.store.get(task['id'])['summary'][:100]}")
+                history = [f"{i['subject']} -> {i['contact']}" for i in
+                           self.store.find("interaction", task=task["id"], direction="out")]
+                replies = self.store.find("interaction", task=task["id"], direction="in")
+                for r in replies:                       # mark replies the agent is about to see
+                    if not r.get("consumed"):
+                        self.store.update(r["id"], consumed=True)
+                done = [f"{t['agent']}: {t['summary']}" for t in
+                        (self.store.get(x) for x in task["depends_on"])]
+                prompt = json.dumps({
+                    "programme": self.store.find("programme")[0],
+                    "objective": task["objective"], "notes": task["notes"],
+                    "answers": [q for q in self.store.find("question", task=task["id"]) if q["answer"]],
+                    "today": date.today().isoformat(), "already_sent": history,
+                    "replies": replies, "dependency_results": done})
+                # A business attempt begins only when the agent turn actually
+                # runs; ProviderOutage restores the counter below.
+                self._guarded_update(task, attempt_id, attempts=task.get("attempts", 0) + 1)
+                error = "agent ended without submit_result"
+                try:
+                    await self.ask(task["agent"], prompt, task["id"])
+                except ProviderOutage as exc:
+                    # Infrastructure failure: retry_wait, not a business attempt.
+                    wait = min(MAX_RETRY_WAIT, max(15.0, exc.retry_after))
+                    naa = (datetime.now(timezone.utc) +
+                           timedelta(seconds=wait + random.uniform(0, 15))).isoformat()
+                    self._guarded_update(
+                        task, attempt_id, status="retry_wait",
+                        attempts=task.get("attempts", 0),
+                        next_attempt_at=naa, claimed_by="", lease_until="",
+                        infra_retries=task.get("infra_retries", 0) + 1,
+                        last_error=f"provider outage: {exc}"[:500],
+                        summary=f"Provider outage; retrying after {wait:.0f}s")
+                    print(f"  [{task['agent']}] retry_wait: {exc}")
+                    return
+                except Exception as exc:        # model or network failure: keep state, retry
+                    error = f"{type(exc).__name__}: {exc}"
+                after = self.store.get(task["id"]) or {}
+                if after.get("status") == "running" and \
+                        (not attempt_id or after.get("attempt_id") == attempt_id):
+                    held = self.store.find("approval", task=task["id"], decision="pending")
+                    cur = self.store.get(task["id"]) or {}
+                    attempts = cur.get("attempts", task.get("attempts", 0) + 1)
+                    status = ("needs_approval" if held
+                              else "pending" if attempts < 3 else "failed")
+                    self.store.update(task["id"], status=status, summary=error,
+                                      claimed_by="", lease_until="")
+                cur = self.store.get(task["id"]) or {}
+                print(f"  [{task['agent']}] {cur.get('status')}: "
+                      f"{(cur.get('summary') or '')[:100]}")
+            finally:
+                stop.set()
+                hb.cancel()
 
     def _correlate(self, e):
         """Find the outgoing interaction a reply belongs to. Returns (interaction, "") or (None, reason).
@@ -260,6 +646,7 @@ class Engine:
             task = workforce[-1] if workforce else None
             if task:
                 self.store.update(task["id"], status="pending", attempts=0,
+                                  claimed_by="", lease_until="",
                                   notes=task["notes"] + [
                                       "Operational cancellation: " + text,
                                       f"Cancelled assignments: {', '.join(cancelled) or 'none matched'}"])
@@ -297,7 +684,8 @@ class Engine:
                 continue                     # recorded for audit; does not wake the agent
             task = self.store.get(out["task"]) if out.get("task") else None
             if task and task["status"] in ("waiting", "running", "pending"):
-                self.store.update(task["id"], status="pending", attempts=0)
+                self.store.update(task["id"], status="pending", attempts=0,
+                                  claimed_by="", lease_until="")
             elif not task or task["status"] != "needs_approval":
                 orphans.append(item)
         flagged = [{"quarantined": q["id"], "source": q["source"], "reason": q["reason"]}
@@ -357,7 +745,16 @@ class Engine:
         sent already has a correlated human reply. Re-pend it (bounded) so it
         finishes its work or reports an honest blocked/failed status."""
         for t in self.store.find("task", status="waiting"):
-            if t.get("revived_waiting", 0) >= 3:
+            ins = self.store.find("interaction", task=t["id"], direction="in")
+            outs = self.store.find("interaction", task=t["id"], direction="out")
+            # The stall counter only applies while NOTHING changes: each new
+            # outbound request or correlated reply is real progress and earns
+            # the task a fresh set of revives.
+            sig = len(ins) + len(outs)
+            revived = t.get("revived_waiting", 0)
+            if t.get("wait_sig") != sig:
+                revived = 0
+            if revived >= 3:
                 # Reviving is exhausted: the agent keeps reporting 'waiting'
                 # with nothing left to wait for. Stranding it in 'waiting'
                 # deadlocks every dependent task, so surface it as blocked and
@@ -367,22 +764,24 @@ class Engine:
                                       "Stopped reviving: agent repeatedly reported "
                                       "'waiting' with no outstanding replies."])
                 continue
-            outs = self.store.find("interaction", task=t["id"], direction="out")
             if outs:
                 answered = {i.get("reply_to_interaction_id")
-                            for i in self.store.find("interaction", task=t["id"], direction="in")
+                            for i in ins
                             if i.get("reply_to_interaction_id")
                             and i.get("label") != "auto" and not i.get("auto")}
                 if not all(o["id"] in answered for o in outs):
                     continue                     # a reply is still genuinely outstanding
             self.store.update(t["id"], status="pending", attempts=0,
-                              revived_waiting=t.get("revived_waiting", 0) + 1,
+                              revived_waiting=revived + 1, wait_sig=sig,
                               notes=t["notes"] + ["Nothing left to wait for; resuming."])
 
     async def run(self, max_rounds=20):
         self._resolve_programme()
-        for task in self.store.find("task", status="running"):     # recover after a crash
-            self.store.update(task["id"], status="pending")
+        # Lease-aware recovery: only expired leases return to pending; a live
+        # lease belongs to another worker and is never reset.
+        leases.recover_expired(self.store)
+        leases.retry_wait_due(self.store)
+        self.ensure_required_tasks()
         self._resume_waiting()
         self._revive_idle_waiting()
         self._revive_decided_approvals()
@@ -396,6 +795,7 @@ class Engine:
                 self.store.update(t["id"], reported=False)
         for _ in range(max_rounds):
             orphans = self.route()
+            leases.retry_wait_due(self.store)
             self._resume_waiting()
             self._revive_idle_waiting()
             self._revive_decided_approvals()
@@ -421,36 +821,60 @@ class Engine:
                                "update_task(status='pending') if its blocker may now be resolved, "
                                "create a replacement task with create_task, reassign it with "
                                "assign_task, or leave it blocked if genuinely impossible. "
+                               "You may also rewrite dependencies with set_task_dependencies "
+                               "(e.g. point a dependent at your remediation task) or waive a "
+                               "SOFT dependency with waive_dependency. Never waive a hard "
+                               "dependency: hard deps must reach done. "
                                "Stuck tasks: " + json.dumps(slim))
-            def dep_satisfied(dep_id):
-                d = self.store.get(dep_id)
-                if not d:
-                    return False
-                if d["status"] == "done":
-                    return True
-                # A dependency that failed and was already escalated to the
-                # director no longer blocks its dependents: follow-up tasks are
-                # usually the remediation for exactly that failure. Without
-                # this, a task depending on a blocked task deadlocks forever.
-                return (d["status"] in ("blocked", "failed", "cancelled")
-                        and bool(d.get("reported")))
+            self._apply_dependency_blocks()
             ready = [t for t in self.store.find("task", status="pending")
-                     if all(dep_satisfied(d) for d in t["depends_on"])]
+                     if all(self.dep_satisfied(t, d) for d in t["depends_on"])]
             if not ready:
                 if not self.adapter.poll():
                     break
                 continue
             await asyncio.gather(*(self.work(t) for t in ready))
 
+    # -- supervision -------------------------------------------------------------
+
     async def worker(self, interval=60, max_cycles=None):
         """Background communication worker: poll replies, fire follow-ups, resume tasks.
 
-        Each cycle runs one full engine pass; when nothing is pending it sleeps.
+        Each cycle runs one full engine pass; recoverable failures are logged,
+        backed off and survived — a provider outage must not kill the worker.
         """
-        cycles = 0
+        cycles, failures = 0, 0
         while max_cycles is None or cycles < max_cycles:
-            await self.run()
+            try:
+                await self.run()
+                failures = 0
+                self._health("ok")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failures += 1
+                delay = min(300, interval * (2 ** min(failures, 4)))
+                print(f"  worker cycle failed ({failures}x): "
+                      f"{type(exc).__name__}: {exc}; backing off {delay:.0f}s")
+                self._health("error", f"{type(exc).__name__}: {exc}"[:400])
+                try:
+                    await asyncio.sleep(delay)
+                except asyncio.CancelledError:
+                    raise
             cycles += 1
             if max_cycles is not None and cycles >= max_cycles:
                 break
-            await asyncio.sleep(interval)
+            try:
+                await asyncio.sleep(interval)
+            except asyncio.CancelledError:
+                raise
+
+    def _health(self, status, error=""):
+        try:
+            self.store.add("worker_health", id=f"worker-{self.programme_id or 'global'}",
+                           programme_id=self.programme_id, worker=self.worker_id,
+                           status=status, last_error=error,
+                           last_cycle_at=datetime.now(timezone.utc).isoformat(
+                               timespec="seconds"))
+        except Exception:
+            pass

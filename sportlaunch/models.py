@@ -230,6 +230,11 @@ class EmailOutbox(Base):
     approved_at = mapped_column(sa.DateTime(timezone=True), nullable=True)
     next_attempt_at = mapped_column(sa.DateTime(timezone=True), nullable=True)
     last_attempt_at = mapped_column(sa.DateTime(timezone=True), nullable=True)
+    # Worker lease: a crashed sender is recovered through reconciliation,
+    # never blindly resent.
+    claimed_by = mapped_column(sa.String, nullable=True)
+    lease_until = mapped_column(sa.DateTime(timezone=True), nullable=True)
+    last_heartbeat = mapped_column(sa.DateTime(timezone=True), nullable=True)
     sent_at = mapped_column(sa.DateTime(timezone=True), nullable=True)
     last_error = mapped_column(sa.Text, nullable=True)
     created = mapped_column(sa.DateTime(timezone=True), nullable=False)
@@ -321,6 +326,20 @@ class MailSyncState(Base):
     consecutive_failures = mapped_column(sa.Integer, nullable=False, default=0)
 
 
+class Lease(Base):
+    """Named mutual-exclusion leases (programme scheduler, workers).
+
+    claim = conditional UPDATE on lease_until; an expired lease can be taken
+    over by any worker. ``name`` is the lease key, e.g. ``programme:<id>``.
+    """
+    __tablename__ = "leases"
+    name = mapped_column(sa.String, primary_key=True)
+    owner = mapped_column(sa.String, nullable=False)
+    lease_until = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    heartbeat_at = mapped_column(sa.DateTime(timezone=True), nullable=True)
+    created = mapped_column(sa.DateTime(timezone=True), nullable=False)
+
+
 class IdempotencyKey(Base):
     """Database-level dedupe for add_unique / action idempotency, scoped per programme."""
     __tablename__ = "idempotency_keys"
@@ -387,7 +406,7 @@ KIND_TABLE = {
 }
 
 # Kinds that are global system state, never programme-scoped.
-GLOBAL_KINDS = {"gmail-sync", "gmail_msg", "login_throttle"}
+GLOBAL_KINDS = {"gmail-sync", "gmail_msg", "login_throttle", "worker_health"}
 
 # Real columns mirrored from data for the programmes table.
 PROGRAMME_COLUMNS = ("goal", "budget", "mode", "status", "tenant_id")

@@ -1,21 +1,22 @@
 """Trace driver: runs the simulated demo and records every agent request and
 response to JSONL so the run can be audited like an API log.
 
-Usage: ./.venv/bin/python trace_driver.py [db_path] [programme_id]
+Modes mirror demo_driver.py:
+  --mode manual    operator reviews and decides each approval/question
+  --mode scripted  deterministic fixtures; decisions labelled SIMULATED
 
-Outputs (next to the db path, or /tmp):
-  <tag>-turns.jsonl  - one record per agent turn: {agent, task, request, reply}
-  <tag>-tools.jsonl  - one record per tool call: {agent, task, tool, args, result}
-  <tag>-events.jsonl - approval/question/driver decisions
+Usage: python trace_driver.py [--db PATH] [--programme ID] [--mode manual|scripted]
+Outputs <tag>-{turns,tools,events}.jsonl under --out (default /tmp).
 """
+import argparse
 import asyncio
 import json
 import os
 import sys
 import time
+from pathlib import Path
 
-sys.path.insert(0, "/Users/adarsh/Documents/sportlaunch-forgehacks")
-os.chdir("/Users/adarsh/Documents/sportlaunch-forgehacks")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from sportlaunch.store import Store
 from sportlaunch.adapters import Simulator
@@ -23,28 +24,33 @@ from sportlaunch.engine import Engine
 from sportlaunch import policy
 from sportlaunch.runtime import PROGRAMME, AGENT, TASK
 
-DB = sys.argv[1] if len(sys.argv) > 1 else None
-PID = sys.argv[2] if len(sys.argv) > 2 else None
-GOAL = "Organise one Under-16 football tournament in Mumbai"
-BUDGET = 500000
+parser = argparse.ArgumentParser()
+parser.add_argument("--db", default=None)
+parser.add_argument("--programme", default=None)
+parser.add_argument("--mode", choices=["manual", "scripted"], default="manual")
+parser.add_argument("--goal", default="Organise one Under-16 football tournament in Mumbai")
+parser.add_argument("--budget", type=float, default=500000)
+parser.add_argument("--out", default="/tmp")
+args = parser.parse_args()
 
-TAG = os.path.basename(DB or "default").replace(".db", "") if DB else "default"
-OUT = f"/tmp/trace-{TAG}"
+MODE = args.mode
+TAG = os.path.basename(args.db or "default").replace(".db", "") if args.db else "default"
+OUT = args.out
 os.makedirs(OUT, exist_ok=True)
-TURN_LOG = open(f"{OUT}-turns.jsonl", "a")
-TOOL_LOG = open(f"{OUT}-tools.jsonl", "a")
-EVT_LOG = open(f"{OUT}-events.jsonl", "a")
+TURN_LOG = open(f"{OUT}/trace-{TAG}-turns.jsonl", "a")
+TOOL_LOG = open(f"{OUT}/trace-{TAG}-tools.jsonl", "a")
+EVT_LOG = open(f"{OUT}/trace-{TAG}-events.jsonl", "a")
 
 
 def ev(kind, **kw):
-    EVT_LOG.write(json.dumps({"t": time.time(), "kind": kind, **kw}, default=str) + "\n")
+    EVT_LOG.write(json.dumps({"t": time.time(), "kind": kind, **kw},
+                             default=str) + "\n")
     EVT_LOG.flush()
 
 
-store = Store(DB)
-engine = Engine(store, Simulator(store), programme_id=PID)
+store = Store(args.db)
+engine = Engine(store, Simulator(store), programme_id=args.programme)
 
-# --- trace hooks -----------------------------------------------------------
 _orig_ask = engine.ask
 
 
@@ -65,11 +71,11 @@ engine.ask = traced_ask
 _orig_execute = policy.execute
 
 
-def traced_execute(name, args, nonce=""):
-    result = _orig_execute(name, args, nonce=nonce)
+def traced_execute(name, args_, nonce=""):
+    result = _orig_execute(name, args_, nonce=nonce)
     TOOL_LOG.write(json.dumps({
         "t": time.time(), "agent": AGENT.get(), "task": TASK.get(),
-        "tool": name, "args": args,
+        "tool": name, "args": args_,
         "status": (result or {}).get("status"),
         "data": (result or {}).get("data"),
         "error": (result or {}).get("error"),
@@ -78,24 +84,22 @@ def traced_execute(name, args, nonce=""):
     return result
 
 
-# policy.execute is looked up as policy.execute at call sites inside policy._guarded
 policy.execute = traced_execute
 
-# --- human operator helpers (same as demo_driver) ---------------------------
 
 def context_answer(q):
     teams = store.find("team")
     matches = store.find("match")
-    tournaments = sorted({t.get("tournament") for t in teams + matches if t.get("tournament")})
-    names = [t["name"] for t in teams]
+    tournaments = sorted({t.get("tournament") for t in teams + matches
+                          if t.get("tournament")})
     guardians = [c for c in store.find("contact") if c.get("role") == "guardian"]
     contacts = store.find("contact")
     text = q.get("text", "")
     parts = []
     if tournaments:
         parts.append(f"Tournament: {', '.join(tournaments)}.")
-    if names:
-        parts.append(f"Teams: {', '.join(names)}.")
+    if teams:
+        parts.append(f"Teams: {', '.join(t['name'] for t in teams)}.")
     if guardians:
         g = guardians[0]
         parts.append(f"Guardian contact: {g['id']} ({g.get('name')}, {g.get('email')}).")
@@ -113,7 +117,26 @@ def answer_questions():
     for q in store.find("question"):
         if q.get("answer"):
             continue
-        text = context_answer(q)
+        if MODE == "scripted":
+            text = context_answer(q)
+            store.update(q["id"], answer=text)
+            task = store.get(q["task"]) if q.get("task") else None
+            if task and task["status"] in ("waiting", "blocked", "pending"):
+                store.update(task["id"], status="pending", attempts=0,
+                             notes=task["notes"] + [f"{q['text']} -> {text}"])
+            n += 1
+            ev("answer", question=q["id"], text=text[:200], simulated=True)
+            print(f"  [SIMULATED] ANSWER {q['id']}: {text[:140]}")
+            continue
+        print("\n=== QUESTION (manual review required) ===")
+        print(f"  id: {q['id']}  task: {q.get('task')}")
+        print(f"  {q.get('text')}")
+        try:
+            text = input("  your answer (or 'skip'): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            text = "skip"
+        if text.lower() == "skip":
+            continue
         store.update(q["id"], answer=text)
         task = store.get(q["task"]) if q.get("task") else None
         if task and task["status"] in ("waiting", "blocked", "pending"):
@@ -128,14 +151,45 @@ def answer_questions():
 def approve_pending():
     n = 0
     for a in store.find("approval", decision="pending"):
+        if MODE == "scripted":
+            os.environ["SPORTLAUNCH_OPERATOR"] = "scripted-simulated"
+            try:
+                policy.decide(a["id"], True)
+                n += 1
+                ev("approve", approval=a["id"], tier=a["tier"], tool=a["tool"],
+                   args=a.get("args"), simulated=True)
+                print(f"  [SIMULATED] APPROVE {a['id']} R{a['tier']} {a['tool']} "
+                      f"{json.dumps(a.get('args'))[:120]}")
+            except Exception as exc:
+                print(f"  [SIMULATED] APPROVE-FAIL {a['id']}: {exc}")
+            continue
+        print("\n=== APPROVAL (manual review required) ===")
+        print(f"  id: {a['id']}  tier: R{a['tier']}  tool: {a['tool']}")
+        print(f"  agent: {a.get('agent')}  task: {a.get('task')}")
+        print(f"  args: {json.dumps(a.get('args'), indent=2, default=str)[:2000]}")
+        camp = a.get("campaign") or {}
+        if camp.get("approved_recipients") or camp.get("recipients"):
+            print(f"  recipients: {camp.get('approved_recipients') or camp.get('recipients')}")
         try:
-            policy.decide(a["id"], True)
-            n += 1
-            ev("approve", approval=a["id"], tier=a["tier"], tool=a["tool"],
-               args=a.get("args"))
-            print(f"  APPROVE {a['id']} R{a['tier']} {a['tool']} {json.dumps(a.get('args'))[:120]}")
-        except Exception as exc:
-            print(f"  APPROVE-FAIL {a['id']}: {exc}")
+            verdict = input("  approve? [y]es / [n]o / [s]kip: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            verdict = "s"
+        if verdict.startswith("y"):
+            try:
+                policy.decide(a["id"], True)
+                n += 1
+                ev("approve", approval=a["id"], tier=a["tier"], tool=a["tool"],
+                   args=a.get("args"))
+                print(f"  APPROVED {a['id']}")
+            except Exception as exc:
+                print(f"  APPROVE-FAIL {a['id']}: {exc}")
+        elif verdict.startswith("n"):
+            try:
+                policy.decide(a["id"], False)
+                ev("reject", approval=a["id"], tool=a["tool"])
+                print(f"  REJECTED {a['id']}")
+            except Exception as exc:
+                print(f"  REJECT-FAIL {a['id']}: {exc}")
     return n
 
 
@@ -144,23 +198,21 @@ def snapshot():
 
 
 async def main():
-    if PID:
-        print("=== RESUME ===", PID)
+    if args.programme:
+        print("=== RESUME ===", args.programme)
         prog = (store.find("programme") or [{}])[0]
         try:
             await engine.ask(
                 "director",
                 "Review the current programme state and existing tasks. "
-                f"Goal: {prog.get('goal', GOAL)}\n"
-                f"Total budget INR {prog.get('budget', BUDGET)}. "
+                f"Goal: {prog.get('goal', args.goal)}\n"
+                f"Total budget INR {prog.get('budget', args.budget)}. "
                 "Create any missing specialist tasks needed to complete the goal. "
                 "For every blocked or failed task, reopen it with update_task "
                 "(status='pending') if its blocker may now be resolved, or create "
                 "a replacement task; do not leave recoverable work blocked. "
-                "Never cancel a task to close it out: cancellation is only for work that is "
-                "genuinely impossible or superseded, and a cancelled task's completion is never "
-                "verified. Check get_programme_state before deciding a task's work is complete. "
-                "Do not duplicate tasks that already exist or are done.")
+                "Never cancel a task to close it out. Do not duplicate tasks "
+                "that already exist or are done.")
         except Exception as exc:
             print(f"  director planning failed: {exc}")
         try:
@@ -168,14 +220,13 @@ async def main():
         except Exception as exc:
             print(f"  engine round failed: {exc}")
     else:
-        print("=== START ===")
-        await engine.start(GOAL, BUDGET)
+        print("=== START ===", args.goal, "mode:", MODE)
+        await engine.start(args.goal, args.budget)
     if engine.programme_id:
         PROGRAMME.set(engine.programme_id)
-        ev("start", programme=engine.programme_id, db=DB)
+        ev("start", programme=engine.programme_id, db=args.db, mode=MODE)
 
-    stable = 0
-    last = None
+    stable, last = 0, None
     for i in range(40):
         approve_pending()
         answer_questions()
@@ -189,13 +240,15 @@ async def main():
         tasks = store.find("task")
         open_q = [q for q in store.find("question") if not q.get("answer")]
         pending_a = store.find("approval", decision="pending")
-        active = [t for t in tasks if t["status"] in ("pending", "running", "needs_approval")]
+        active = [t for t in tasks if t["status"] in ("pending", "running",
+                                                    "needs_approval", "retry_wait")]
         waiting_with_mail = [t for t in tasks if t["status"] == "waiting"
                              and engine.adapter.poll()]
         snap = snapshot()
-        print(f"--- round {i}: active={len(active)} approvals={len(pending_a)} questions={len(open_q)}")
+        print(f"--- round {i}: active={len(active)} approvals={len(pending_a)} "
+              f"questions={len(open_q)}")
         for t in tasks:
-            print(f"    {t['agent']:12} {t['status']:15} {t['summary'][:80]}")
+            print(f"    {t['agent']:12} {t['status']:15} {(t.get('summary') or '')[:80]}")
         ev("round", i=i, active=len(active), approvals=len(pending_a),
            questions=len(open_q), tasks=snap)
         if not active and not pending_a and not open_q and not waiting_with_mail:
@@ -213,7 +266,9 @@ async def main():
         print(f"{t['agent']:12} {t['status']:15} {t['objective'][:70]}")
         if t.get("summary"):
             print(f"{'':12} -> {t['summary'][:200]}")
-    ev("final", tasks=snapshot())
+    ev("final", tasks=snapshot(), mode=MODE)
+    if MODE == "scripted":
+        print("NOTE: scripted run — approvals were simulated fixtures, not human decisions.")
 
 
 asyncio.run(main())

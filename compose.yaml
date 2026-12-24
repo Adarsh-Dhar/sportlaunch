@@ -17,6 +17,19 @@ services:
       timeout: 5s
       retries: 10
 
+  # One-shot migration job: every service waits for it instead of racing
+  # Alembic upgrades at startup.
+  migrate:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://sportlaunch:${POSTGRES_PASSWORD}@postgres:5432/sportlaunch
+    command: python -m sportlaunch migrate
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   api:
     build: .
     restart: unless-stopped
@@ -26,7 +39,7 @@ services:
       DATABASE_URL: postgresql+psycopg://sportlaunch:${POSTGRES_PASSWORD}@postgres:5432/sportlaunch
       SPORTLAUNCH_ALLOW_REMOTE: "1"
       GMAIL_CLIENT_SECRET_FILE: /root/.config/sportlaunch/gmail_credentials.json
-    command: sh -c "python -m sportlaunch migrate && python -m sportlaunch.ui --host 0.0.0.0 --port 8000"
+    command: python -m sportlaunch.ui --host 0.0.0.0 --port 8000
     ports:
       - "8000:8000"
     volumes:
@@ -36,6 +49,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   mail-worker:
     build: .
@@ -44,12 +59,14 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://sportlaunch:${POSTGRES_PASSWORD}@postgres:5432/sportlaunch
       GMAIL_CLIENT_SECRET_FILE: /root/.config/sportlaunch/gmail_credentials.json
-    command: sh -c "python -m sportlaunch migrate && python -m sportlaunch.email_worker --interval 15"
+    command: python -m sportlaunch.email_worker --interval 15
     volumes:
       - ${SPORTLAUNCH_CONFIG_DIR:-${HOME}/.config/sportlaunch}:/root/.config/sportlaunch
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   agent-worker:
     build: .
@@ -58,12 +75,15 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://sportlaunch:${POSTGRES_PASSWORD}@postgres:5432/sportlaunch
       GMAIL_CLIENT_SECRET_FILE: /root/.config/sportlaunch/gmail_credentials.json
-    command: sh -c "python -m sportlaunch migrate && python -m sportlaunch worker"
+    # Global ProgrammeScheduler: advances every programme with runnable work.
+    command: python -m sportlaunch worker
     volumes:
       - ${SPORTLAUNCH_CONFIG_DIR:-${HOME}/.config/sportlaunch}:/root/.config/sportlaunch
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
 volumes:
   sportlaunch_pgdata:

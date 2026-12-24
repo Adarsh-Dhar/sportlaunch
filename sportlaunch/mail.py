@@ -112,6 +112,9 @@ def _outbox_dict(row):
             "approved_at": row.approved_at.isoformat() if row.approved_at else None,
             "next_attempt_at": row.next_attempt_at.isoformat() if row.next_attempt_at else None,
             "last_attempt_at": row.last_attempt_at.isoformat() if row.last_attempt_at else None,
+            "claimed_by": row.claimed_by, "lease_until": row.lease_until.isoformat()
+                          if row.lease_until else None,
+            "last_heartbeat": row.last_heartbeat.isoformat() if row.last_heartbeat else None,
             "sent_at": row.sent_at.isoformat() if row.sent_at else None,
             "last_error": row.last_error,
             "created": row.created.isoformat() if row.created else None}
@@ -349,7 +352,12 @@ def _route_lookup(store, agent, programme_id):
             for a in accounts.values():
                 if a["programme_id"] in vis:
                     return a
-        return next(iter(accounts.values()))
+        # Fail closed: only explicitly shared (unscoped) mailboxes may serve as
+        # a last resort. Never fall back to another tenant's programme-owned
+        # account.
+        shared = sorted((a for a in accounts.values() if not a["programme_id"]),
+                        key=lambda a: a["id"])
+        return shared[0] if shared else None
     finally:
         s.close()
 
@@ -562,13 +570,22 @@ def enqueue(store, *, contact, subject, body, campaign, task_id="", agent="",
         if acct_id:
             acct = s.get(MailAccount, acct_id)
             if acct is not None:
-                if _account_sent_today(s, acct_id) >= (acct.daily_limit or 200):
-                    raise OutboundBlocked(
-                        f"Mailbox {acct.email} has reached its daily sending limit.")
-                allow = list(acct.recipient_allowlist or [])
-                if allow and not _allowlist_match(allow, recipient):
-                    raise OutboundBlocked(
-                        f"{recipient} is not on mailbox {acct.email}'s recipient allowlist.")
+                # Demo programmes never reach a real provider, even when a
+                # Gmail account is connected and routed. Strip the binding so
+                # the simulator transport is used instead.
+                prog = s.get(Programme, pid) if pid else None
+                if prog is not None and prog.mode == "demo" \
+                        and acct.provider == "gmail":
+                    acct_id = None
+                    acct = None
+                if acct is not None:
+                    if _account_sent_today(s, acct_id) >= (acct.daily_limit or 200):
+                        raise OutboundBlocked(
+                            f"Mailbox {acct.email} has reached its daily sending limit.")
+                    allow = list(acct.recipient_allowlist or [])
+                    if allow and not _allowlist_match(allow, recipient):
+                        raise OutboundBlocked(
+                            f"{recipient} is not on mailbox {acct.email}'s recipient allowlist.")
         now = utcnow()
         _campaign_row(s, {**campaign, "agent": agent}, pid)   # FK parent first, same tx
         row = EmailOutbox(
@@ -645,9 +662,38 @@ def retry_outbox(store, outbox_id):
 # outbound delivery
 # ---------------------------------------------------------------------------
 
-def claim_next(store):
+OUTBOX_LEASE_SECONDS = int(os.environ.get("SPORTLAUNCH_OUTBOX_LEASE", "300"))
+# How long an 'unknown' send waits before a confirmed-absent reconciliation
+# may requeue it — gives the provider time to index a possibly-accepted send.
+RECONCILE_WINDOW = float(os.environ.get("SPORTLAUNCH_RECONCILE_WINDOW", "300"))
+
+
+def recover_expired_sending(store):
+    """'sending' rows whose worker lease expired go to 'unknown' for
+    reconciliation — never a blind resend."""
+    s = _fresh_session(store)
+    try:
+        rows = s.scalars(select(EmailOutbox).where(
+            EmailOutbox.status == "sending",
+            EmailOutbox.lease_until.isnot(None),
+            EmailOutbox.lease_until <= utcnow())).all()
+        for db in rows:
+            db.status = "unknown"
+            db.claimed_by = None
+            db.lease_until = None
+            s.add(EmailEvent(id=_id("evt"), outbox_id=db.id,
+                             programme_id=db.programme_id, kind="lease_expired",
+                             detail={"claimed_by": db.claimed_by}, created=utcnow()))
+        s.commit()
+        return len(rows)
+    finally:
+        s.close()
+
+
+def claim_next(store, worker_id=""):
     """Atomically claim one due 'queued' row. Safe for concurrent workers:
     the conditional UPDATE only succeeds for the worker that flips the status."""
+    recover_expired_sending(store)
     s = _fresh_session(store)
     try:
         cand = s.scalars(select(EmailOutbox.id).where(
@@ -657,10 +703,13 @@ def claim_next(store):
             .order_by(EmailOutbox.created).limit(1)).first()
         if cand is None:
             return None
+        now = utcnow()
         res = s.execute(update(EmailOutbox).where(
             EmailOutbox.id == cand, EmailOutbox.status == "queued").values(
             status="sending", attempts=EmailOutbox.attempts + 1,
-            last_attempt_at=utcnow()))
+            last_attempt_at=now, claimed_by=worker_id or None,
+            lease_until=now + timedelta(seconds=OUTBOX_LEASE_SECONDS),
+            last_heartbeat=now))
         s.commit()
         if res.rowcount != 1:
             return None
@@ -724,9 +773,13 @@ def _gmail_send(account, row):
 
 
 def _transmit(store, row):
+    # Mode is resolved before any provider: a demo programme must never reach
+    # Gmail, even when a Gmail account is bound to the outbox row.
+    prog = store.get(row.get("programme_id")) if row.get("programme_id") else None
+    demo = bool(prog and prog.get("mode") == "demo")
     acct = get_account(store, row.get("mail_account_id")) \
         if row.get("mail_account_id") else None
-    if acct and acct.get("provider") == "gmail":
+    if acct and acct.get("provider") == "gmail" and not demo:
         return _gmail_send(acct, row)
     adapter = _adapter_for(store, row)
     if adapter is None or not hasattr(adapter, "send"):
@@ -851,12 +904,12 @@ def deliver(store, row):
         PROGRAMME.reset(token)
 
 
-def process_outbox(store, limit=50):
+def process_outbox(store, limit=50, worker_id=""):
     """Drain due queued messages. Runs inside the agent process after enqueue
     and inside the dedicated email worker; row locking makes both safe."""
     n = 0
     while n < limit:
-        row = claim_next(store)
+        row = claim_next(store, worker_id=worker_id)
         if row is None:
             break
         deliver(store, row)
@@ -882,14 +935,14 @@ def _gmail_msg_header(service, mid, name):
 
 
 def _gmail_find_sent(service, row):
-    """Locate a possibly-accepted send in the mailbox. Returns
-    (gmail_message_id, assigned Message-ID header) or (None, None).
+    """Locate a possibly-accepted send in the mailbox.
 
-    Gmail rewrites Message-ID on submission, so the generated
-    rfc_message_id is not searchable; fall back to the unique [SL:task]
-    subject tag + recipient verification. Ambiguous candidates stay
-    unknown rather than risking a duplicate send."""
+    Returns (gmail_message_id, assigned Message-ID header, outcome) where
+    outcome is 'found', 'confirmed_absent' or 'inconclusive'. Only a fully
+    successful search that finds nothing is 'confirmed_absent'; any provider
+    or network failure is 'inconclusive' and must never trigger a resend."""
     mid = None
+    search_ok = True
     if row.get("rfc_message_id"):
         try:
             resp = service.users().messages().list(
@@ -900,7 +953,8 @@ def _gmail_find_sent(service, row):
                 mid = msgs[0].get("id")
         except Exception:
             mid = None
-    if mid is None:
+            search_ok = False
+    if mid is None and search_ok:
         tag = row.get("task_id") or ""
         tagged = f"{row.get('subject')} [SL:{tag}]"
         try:
@@ -908,40 +962,55 @@ def _gmail_find_sent(service, row):
                 userId="me", q=f'in:sent subject:"{tagged}"',
                 maxResults=10).execute()
         except Exception:
-            return None, None
+            return None, None, "inconclusive"
         cands = []
+        ambiguous = False
         for m in resp.get("messages") or []:
             cid = m.get("id")
             try:
                 to = _gmail_msg_header(service, cid, "To")
                 subj = _gmail_msg_header(service, cid, "Subject")
             except Exception:
+                ambiguous = True
                 continue
             if (row.get("recipient") or "").lower() in to.lower() \
                     and tagged.lower() in subj.lower():
                 cands.append(cid)
-        if len(cands) != 1:
-            return None, None
-        mid = cands[0]
+        if len(cands) == 1:
+            mid = cands[0]
+        elif len(cands) > 1:
+            return None, None, "inconclusive"   # cannot prove absence
+        else:
+            return None, None, "confirmed_absent"
+    if mid is None:
+        # rfc822msgid search ran but found nothing AND it was the only search
+        # attempted (tagged search skipped when rfc search failed? no — it ran
+        # only when search_ok). If the rfc search itself failed we are
+        # inconclusive; if it succeeded empty we still tried tagged above.
+        return None, None, "inconclusive" if not search_ok else "confirmed_absent"
     try:
         header = _gmail_msg_header(service, mid, "Message-ID") or None
     except Exception:
         header = None
-    return mid, header
+    return mid, header, "found"
 
 
 def _reconcile(store, row):
-    """Resolve an 'unknown' send against the provider before any retry."""
+    """Resolve an 'unknown' send against the provider before any retry.
+
+    Outcomes: FOUND -> record the send; CONFIRMED_ABSENT -> may requeue only
+    after the reconciliation window; INCONCLUSIVE -> stay unknown and back
+    off. A failed provider search is never proof the message was not sent."""
     acct = get_account(store, row.get("mail_account_id")) \
         if row.get("mail_account_id") else None
-    found, assigned_header = None, None
+    found, assigned_header, outcome = None, None, "inconclusive"
     if acct and acct.get("provider") == "gmail":
         try:
             service = _gmail_service_for(store, acct)
-            found, assigned_header = _gmail_find_sent(service, row)
+            found, assigned_header, outcome = _gmail_find_sent(service, row)
         except Exception:
-            found, assigned_header = None, None
-    if found:
+            outcome = "inconclusive"
+    if outcome == "found" and found:
         # Provider confirms it accepted the message: record the send exactly
         # like a live success (status, ids, outbound interaction, audit event).
         _record_sent(store, row, {"gmail_message_id": found,
@@ -962,26 +1031,51 @@ def _reconcile(store, row):
         db = s.get(EmailOutbox, row["id"])
         if db is None or db.status != "unknown":
             return
-        if db.attempts < db.max_attempts:
-            db.status = "queued"
-            db.next_attempt_at = utcnow()
-            kind = "reconciled_retry"
+        if outcome == "confirmed_absent":
+            # Only a confirmed absence may be retried, and only after the
+            # reconciliation window measured from the last send attempt.
+            basis = db.last_attempt_at or db.created or utcnow()
+            if basis.tzinfo is None:
+                basis = basis.replace(tzinfo=timezone.utc)
+            ready_at = basis + timedelta(seconds=RECONCILE_WINDOW)
+            if utcnow() < ready_at:
+                db.next_attempt_at = ready_at
+                s.add(EmailEvent(id=_id("evt"), outbox_id=db.id,
+                                 programme_id=db.programme_id,
+                                 kind="reconcile_wait",
+                                 detail={"retry_at": ready_at.isoformat()},
+                                 created=utcnow()))
+                s.commit()
+                return
+            if db.attempts < db.max_attempts:
+                db.status = "queued"
+                db.next_attempt_at = utcnow()
+                kind = "reconciled_retry"
+            else:
+                db.status = "delivery_failed"
+                kind = "reconciled_failed"
         else:
-            db.status = "delivery_failed"
-            kind = "reconciled_failed"
+            # inconclusive: keep unknown, back off, never resend on a guess.
+            db.next_attempt_at = utcnow() + timedelta(seconds=RECONCILE_WINDOW)
+            kind = "reconcile_inconclusive"
         s.add(EmailEvent(id=_id("evt"), outbox_id=db.id,
                          programme_id=db.programme_id, kind=kind,
-                         detail={"provider_message_id": found}, created=utcnow()))
+                         detail={"outcome": outcome,
+                                 "provider_message_id": found}, created=utcnow()))
         s.commit()
     finally:
         s.close()
 
 
 def reconcile_unknown(store, limit=20):
+    recover_expired_sending(store)
     s = _fresh_session(store)
     try:
         ids = [r[0] for r in s.execute(select(EmailOutbox.id).where(
-            EmailOutbox.status == "unknown").limit(limit)).all()]
+            EmailOutbox.status == "unknown",
+            sa.or_(EmailOutbox.next_attempt_at.is_(None),
+                   EmailOutbox.next_attempt_at <= utcnow()))
+            .limit(limit)).all()]
     finally:
         s.close()
     for oid in ids:

@@ -1,4 +1,5 @@
 """Shared context: which store, adapter, agent and task a tool call belongs to."""
+import os
 from contextvars import ContextVar
 
 AGENT: ContextVar[str] = ContextVar("agent", default="human")
@@ -17,3 +18,39 @@ class RT:
     max_campaign_messages = 25   # per approved outreach campaign
     campaign_days = 7             # campaign approval lifetime
     calls: dict = {}
+
+
+# ---------------------------------------------------------------------------
+# Model-call budgets. ADK's RunConfig.max_llm_calls caps LLM calls inside ONE
+# agent turn; specialists like Workforce and Safety legitimately need far more
+# than a research agent. Budgets are configurable per agent so a long
+# specialist turn is not killed by the generic default.
+# ---------------------------------------------------------------------------
+
+# Global default for every agent (SPORTLAUNCH_MAX_LLM_CALLS).
+MAX_LLM_CALLS = int(os.environ.get("SPORTLAUNCH_MAX_LLM_CALLS", "40"))
+
+# Agents whose workflows fan out over many dates/roles/checks get a higher
+# default; each can still be overridden individually.
+_AGENT_LLM_DEFAULTS = {
+    "director": 30,
+    "workforce": 80,
+    "safety": 80,
+    "operations": 40,
+    "tournament": 40,
+    "safeguarding": 60,
+}
+
+
+def llm_call_budget(agent: str) -> int:
+    """LLM calls allowed inside one turn for `agent`.
+
+    Resolution order: SPORTLAUNCH_LLM_CALLS_<AGENT> env, per-agent default,
+    then SPORTLAUNCH_MAX_LLM_CALLS."""
+    env = os.environ.get(f"SPORTLAUNCH_LLM_CALLS_{(agent or '').upper()}")
+    if env:
+        try:
+            return max(1, int(env))
+        except ValueError:
+            pass
+    return _AGENT_LLM_DEFAULTS.get(agent or "", MAX_LLM_CALLS)

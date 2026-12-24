@@ -145,6 +145,10 @@ def test_every_tool_on_every_agent(tmp_path):
             evidence_id=reply(medic), expires_at="2028-01-01")
         run("safety", "verify_medical_credentials", booking_id=booking_med, note="checked")
     run("safety", "check_medical_coverage", tournament="t")
+    # Batch coverage tool: every date already has a confirmed booking, so this
+    # must succeed as a no-op rather than duplicating coverage.
+    run("safety", "book_medical_coverage", tournament="t", contact_id=medic,
+        amount=3000, evidence_id=reply(medic))
     run("safety", "create_event_risk_assessment", tournament="t", hazards=[
         {"hazard": "heat", "likelihood": "medium", "severity": "high", "controls": "shade, water",
          "residual_risk": "low", "owner": "event lead"}])
@@ -201,6 +205,7 @@ def test_every_tool_on_every_agent(tmp_path):
     run("safety", "acknowledge_incident", incident_id=incident["id"], note="on site")
     run("safety", "record_incident_resolution", incident_id=incident["id"], resolution="first aid given")
     run("safety", "request_safety_signoff", tournament="t")
+    run("safety", "safety_readiness_plan", tournament="t")
 
     run("operations", "create_run_sheet", tournament="t")
     run("safety", "invalidate_safety_signoff", tournament="t", reason="test")
@@ -223,6 +228,12 @@ def test_every_tool_on_every_agent(tmp_path):
     run("impact", "generate_report", title="r", text="x")
 
     run("director", "assign_task", task_id=store.find("task", agent="venue")[0]["id"], agent="venue")
+    dep_task = store.add("task", agent="venue", objective="dep check",
+                         depends_on=[], status="pending", notes=[], attempts=0, summary="")
+    run("director", "set_task_dependencies", task_id=dep_task["id"],
+        depends_on=[], soft_depends_on=[store.find("task", agent="venue")[0]["id"]])
+    run("director", "waive_dependency", task_id=dep_task["id"],
+        dep_id=store.find("task", agent="venue")[0]["id"], reason="test waiver")
     run("director", "request_approval", action="a", details="d")
     for agent, cid in [("community", school), ("venue", ground), ("sponsorship", funder), ("workforce", person),
                        ("procurement", shop), ("safety", medic)]:
@@ -257,6 +268,10 @@ def test_every_tool_on_every_agent(tmp_path):
     run("safeguarding", "check_documents", participant_id=child)
     run("workforce", "check_qualification", contact_id=person)
     run("workforce", "find_replacement", role_category="umpire", excluding_contact_id=person)
+    run("workforce", "build_staffing_matrix", tournament="t")
+    run("workforce", "prepare_staffing_requests", tournament="t", contact_ids=[person])
+    run("workforce", "process_availability_responses", tournament="t")
+    run("workforce", "assign_available_staff", tournament="t")
     order = store.find("order")[0]["id"]
     run("procurement", "create_purchase_order", supplier="S", items="kit", amount=100)
     run("procurement", "track_delivery", order_id=order)

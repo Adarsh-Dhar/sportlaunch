@@ -368,14 +368,16 @@ def main():
     store = Store(args.db)
     pid = _pick_programme(store, args.programme)
     multi = len(_programmes(store)) > 1
-    if args.cmd in ("resume", "worker", "status", "approvals", "log", "answer") and pid is None and multi:
+    if args.cmd in ("resume", "status", "approvals", "log", "answer") and pid is None and multi:
         p.error("Multiple programmes in this database; pass --programme ID. "
                 + ", ".join(f"{x['id']} ({x.get('goal', '')[:40]})" for x in _programmes(store)))
     if args.cmd == "event" and pid is None and multi:
         p.error("Multiple programmes; pass --programme ID so the event reaches the right one.")
 
     scoped_cmds = ("resume", "worker", "event", "answer", "status", "approvals", "log")
-    engine_pid = pid if args.cmd in ("resume", "worker") else None
+    # worker is global by design: the ProgrammeScheduler advances every
+    # programme (or just --programme when given). Other commands stay scoped.
+    engine_pid = pid if args.cmd == "resume" else None
     engine = _engine(store, engine_pid, parallel=getattr(args, "parallel", 3))
     if pid and args.cmd in scoped_cmds:
         PROGRAMME.set(pid)
@@ -419,8 +421,11 @@ def main():
             store.add("event", source="human", text=args.text, task="", handled=False,
                       simulated=True)
     elif args.cmd == "worker":
-        cycles = args.cycles or None
-        asyncio.run(engine.worker(interval=args.interval, max_cycles=cycles))
+        from .scheduler import ProgrammeScheduler
+        sched = ProgrammeScheduler(store, parallel=getattr(args, "parallel", 3),
+                                   programme_ids=[pid] if pid else None)
+        asyncio.run(sched.run_forever(interval=args.interval,
+                                      max_cycles=args.cycles or None))
     elif args.cmd == "log":
         for x in store.find("audit"):
             print(x["created"], x["agent"], x["tool"], x["result"]["status"])

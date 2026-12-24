@@ -188,6 +188,7 @@ def test_reconcile_not_found_requeues_then_fails(tmp_path, monkeypatch):
     class _Svc:
         def users(self): return _Users()
     monkeypatch.setattr(mail, "_gmail_service_for", lambda s, a: _Svc())
+    monkeypatch.setattr(mail, "RECONCILE_WINDOW", 0)   # skip the safety window
     mail.reconcile_unknown(store)
     row = mail.get_outbox(store, row["id"])
     assert row["status"] == "queued"           # provider never saw it: safe retry

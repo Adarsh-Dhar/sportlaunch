@@ -78,7 +78,8 @@ def update_task(task_id: str, status: str, note: str) -> dict:
     if status not in ("pending", "cancelled"):
         raise Blocked("status must be pending or cancelled")
     task = RT.store.get(task_id)
-    return RT.store.update(task_id, status=status, notes=task["notes"] + [note])
+    return RT.store.update(task_id, status=status, attempts=0, revived_waiting=0,
+                           notes=task["notes"] + [note])
 
 
 @tool(1)
@@ -104,6 +105,62 @@ def _task_tournaments(task):
     text = " ".join([task.get("objective") or ""] + list(task.get("notes") or [])).lower()
     return [t for t in _tournaments()
             if re.search(r"(?<!\w)" + re.escape(t.lower()) + r"(?!\w)", text)]
+
+
+def _scope_ids(s, scope):
+    """Tournament record ids whose name/canonical_name is in `scope`."""
+    ids = set()
+    for t in s.find("tournament"):
+        if t.get("name") in scope or t.get("canonical_name") in scope:
+            ids.add(t["id"])
+    return ids
+
+
+def _rec_in_scope(rec, scope_names, scope_ids):
+    """A record belongs to the task's tournament scope when it names one of
+    them (by name or id). Records with no tournament field are programme-level
+    and handled by the caller."""
+    from . import domain
+    t = rec.get("tournament")
+    if t and domain._tname(t) in scope_names:
+        return True
+    return bool(rec.get("tournament_id")) and rec["tournament_id"] in scope_ids
+
+
+def _booking_dates(b):
+    ds = set()
+    if b.get("date"):
+        ds.add(b["date"])
+    ds.update(b.get("dates") or [])
+    return ds
+
+
+def _outstanding_blocking(bookings):
+    """Requested/hold bookings that still block completion. A stale hold or
+    request is superseded once every date it covers already has a CONFIRMED
+    booking — the date is secured, so the leftover request is moot (the agent
+    may still cancel it for hygiene, but it must not block 'done' forever)."""
+    confirmed_dates = set()
+    for b in bookings:
+        if b.get("status") == "confirmed":
+            confirmed_dates.update(_booking_dates(b))
+    out = []
+    for b in bookings:
+        if b.get("status") not in ("requested", "hold_requested"):
+            continue
+        ds = _booking_dates(b)
+        if ds and ds <= confirmed_dates:
+            continue
+        out.append(b["id"])
+    return out
+
+
+def _task_linked(rec, task_id):
+    """Programme-level evidence (no task stamp — operator, migration or
+    deterministic bootstrap records) counts for every task; a record stamped
+    with a DIFFERENT task id never satisfies this one."""
+    t = rec.get("task")
+    return not t or t == task_id
 
 
 def validate_task_completion(task_id):
@@ -150,8 +207,7 @@ def validate_task_completion(task_id):
                 usable = [b for b in relevant
                           if not dates or b.get("date") in dates
                           or any(d in dates for d in (b.get("dates") or []))]
-                outstanding = [b["id"] for b in usable
-                               if b.get("status") in ("requested", "hold_requested")]
+                outstanding = _outstanding_blocking(usable)
                 if outstanding:
                     blockers.append(f"{t}: bookings still awaiting confirmation: "
                                     + ", ".join(outstanding))
@@ -163,18 +219,36 @@ def validate_task_completion(task_id):
                     blockers.append(f"{t}: no confirmed booking for this tournament")
         else:
             bookings = s.find("booking")
-            # With no tournament scope, done still needs real evidence of work:
-            # a booking, or a venue that has progressed past mere identification
-            # (quote requested/received). An empty pipeline cannot be "done".
-            progressed = [v for v in s.find("venue")
-                          if v.get("stage") not in (None, "", "identified")
-                          or v.get("quote") is not None or v.get("quote_request_id")]
-            if not bookings and not progressed:
-                blockers.append("no bookings, tournaments or venue progress records exist to verify")
-            outstanding = [b["id"] for b in bookings if b.get("status") in ("requested", "hold_requested")]
+            # With no tournament scope, done still needs real evidence of work
+            # LINKED TO THIS TASK: a booking requested under it, or a venue
+            # this task progressed past mere identification. Records created
+            # by other tasks cannot satisfy this one.
+            def _booking_linked(b):
+                if _task_linked(b, task_id):
+                    return True
+                ri = s.get(b.get("request_interaction") or "")
+                return bool(ri and _task_linked(ri, task_id))
+
+            def _venue_linked(v):
+                if _task_linked(v, task_id):
+                    return True
+                qr = s.get(v.get("quote_request_id") or "")
+                return bool(qr and _task_linked(qr, task_id))
+
+            linked_bookings = [b for b in bookings if _booking_linked(b)]
+            progressed = [v for v in s.find("venue") if _venue_linked(v)
+                          and (v.get("stage") not in (None, "", "identified")
+                               or v.get("quote") is not None
+                               or v.get("quote_request_id"))]
+            if not linked_bookings and not progressed:
+                blockers.append("no bookings or venue progress records linked to "
+                                "this task exist to verify")
+            check_bookings = linked_bookings or bookings
+            outstanding = _outstanding_blocking(check_bookings)
             if outstanding:
                 blockers.append("bookings still awaiting confirmation: " + ", ".join(outstanding))
-            if bookings and not s.find("booking", status="confirmed"):
+            if check_bookings and not any(b.get("status") == "confirmed"
+                                          for b in check_bookings):
                 blockers.append("no booking has been confirmed")
     elif agent == "sponsorship":
         sponsors = s.find("sponsor")
@@ -184,28 +258,43 @@ def validate_task_completion(task_id):
         if not sponsors:
             blockers.append("no sponsor or grant prospects recorded")
         else:
+            # Task-scoped: records stamped with a DIFFERENT task never count;
+            # this task's own interactions count directly, and unscoped or
+            # this-task messages to sponsor-category contacts also count.
+            def _sponsor_contact(rec):
+                return (s.get(rec.get("contact") or "") or {}).get("category") == "sponsor"
             outreach = [i for i in s.find("interaction", direction="out")
-                        if i.get("task") == task_id
-                        or (s.get(i.get("contact") or "") or {}).get("category") == "sponsor"]
+                        if _task_linked(i, task_id)
+                        and (i.get("task") == task_id or _sponsor_contact(i))]
             notes = [n for n in s.find("note")
-                     if (s.get(n.get("contact") or "") or {}).get("category") == "sponsor"]
+                     if _task_linked(n, task_id)
+                     and (n.get("task") == task_id or _sponsor_contact(n))]
             if not outreach and not notes:
-                blockers.append("no sponsorship outreach recorded (no proposals sent or "
-                                "messages to funder contacts)")
+                blockers.append("no sponsorship outreach recorded for this task "
+                                "(no proposals sent, messages to funder contacts "
+                                "or logged notes)")
     elif agent == "community":
         orgs = s.find("organisation")
         if not orgs:
             blockers.append("no organisation records exist to verify outreach against")
         else:
+            # Task-scoped: records stamped with a DIFFERENT task never count.
+            # This task's own outreach counts directly; unscoped outreach counts
+            # when it reaches a contact in an organisation category.
             org_cats = {o.get("category") for o in orgs if o.get("category")}
+
+            def _org_contact(rec):
+                return (s.get(rec.get("contact") or "") or {}).get("category") in org_cats
             outreach = [i for i in s.find("interaction", direction="out")
-                        if i.get("task") == task_id
-                        or (s.get(i.get("contact") or "") or {}).get("category") in org_cats]
+                        if _task_linked(i, task_id)
+                        and (i.get("task") == task_id or _org_contact(i))]
             notes = [n for n in s.find("note")
-                     if (s.get(n.get("contact") or "") or {}).get("category") in org_cats]
+                     if _task_linked(n, task_id)
+                     and (n.get("task") == task_id or _org_contact(n))]
             if not outreach and not notes:
-                blockers.append("no outreach linked to the organisations or this task "
-                                "(no messages to their contacts or logged interactions)")
+                blockers.append("no outreach linked to this task or its "
+                                "organisations (no messages to their contacts "
+                                "or logged interactions)")
     elif agent == "tournament":
         if not tournaments:
             blockers.append("no tournament has teams or fixtures yet")
@@ -255,16 +344,23 @@ def validate_task_completion(task_id):
                             "supplier quote requests or supplier organisations)")
     elif agent == "impact":
         # A real impact report embeds the calculate_impact() metrics snapshot;
-        # free text containing a stray number is not evidence of calculated metrics.
+        # free text containing a stray number is not evidence of calculated
+        # metrics. The report must also belong to THIS task or its tournament
+        # scope — an unrelated report cannot satisfy a different impact task.
+        scope_ids = _scope_ids(s, scope)
         reports = [r for r in s.find("report")
                    if (r.get("text") or "").strip()
                    and isinstance(r.get("metrics"), dict)
                    and {"matches_completed", "approved_participants", "confirmed_bookings",
                         "money_received", "budget", "committed", "remaining"}
-                       <= set(r["metrics"])]
+                       <= set(r["metrics"])
+                   and (not r.get("task") or r.get("task") == task_id)
+                   and (not r.get("task") or r.get("task") == task_id
+                        or _rec_in_scope(r, scope, scope_ids))]
         if not reports:
             blockers.append("no impact report with a calculate_impact() metrics snapshot "
-                            "is stored; run calculate_impact and generate_report")
+                            "linked to this task or its tournament is stored; "
+                            "run calculate_impact and generate_report")
     elif agent == "safeguarding":
         named = set(scope)
         people = [p for p in s.find("participant")
@@ -456,6 +552,37 @@ def assign_task(task_id: str, agent: str) -> dict:
     return RT.store.update(task_id, agent=agent, status="pending", attempts=0)
 
 
+@tool(1)
+def set_task_dependencies(task_id: str, depends_on: list[str],
+                          soft_depends_on: list[str]) -> dict:
+    """Rewrite a task's dependencies. Hard deps (depends_on) must reach 'done';
+    soft deps (soft_depends_on) may be bypassed only via an audited
+    waive_dependency record."""
+    for d in list(depends_on or []) + list(soft_depends_on or []):
+        if not RT.store.get(d):
+            raise Blocked(f"unknown dependency {d}")
+    if task_id in (depends_on or []) or task_id in (soft_depends_on or []):
+        raise Blocked("a task cannot depend on itself")
+    return RT.store.update(task_id, depends_on=list(depends_on or []),
+                           soft_depends_on=list(soft_depends_on or []))
+
+
+@tool(1)
+def waive_dependency(task_id: str, dep_id: str, reason: str) -> dict:
+    """Auditably waive a SOFT dependency that ended blocked/failed/cancelled.
+    Hard dependencies can never be waived — only remediated and re-linked."""
+    t = RT.store.get(task_id)
+    d = RT.store.get(dep_id)
+    if not t or not d:
+        raise Blocked("unknown task or dependency")
+    if dep_id not in (t.get("soft_depends_on") or []):
+        raise Blocked("only soft dependencies can be waived; "
+                      "hard dependencies must reach done")
+    return RT.store.add("dependency_waiver", task=task_id, dep=dep_id,
+                        reason=reason, waived_by=AGENT.get() or "operator",
+                        at=now())
+
+
 @tool(4)
 def request_approval(action: str, details: str) -> dict:
     """Ask a human to decide something that no other tool covers."""
@@ -508,7 +635,8 @@ def get_weather(city: str, on_date: str) -> dict:
 @tool(1)
 def draft_message(contact_id: str, subject: str, body: str) -> dict:
     """Save a draft without sending it."""
-    return RT.store.add("draft", contact=contact_id, subject=subject, body=body)
+    return RT.store.add("draft", contact=contact_id, subject=subject, body=body,
+                        task=TASK.get())
 
 
 @tool(1)
@@ -530,13 +658,15 @@ def schedule_follow_up(contact_id: str, due_date: str, note: str) -> dict:
 def upsert_organisation(name: str, category: str, city: str) -> dict:
     """Save an organisation."""
     old = RT.store.find("organisation", name=name)
-    return old[0] if old else RT.store.add("organisation", name=name, category=category, city=city, stage="identified")
+    return old[0] if old else RT.store.add("organisation", name=name, category=category,
+                                           city=city, stage="identified",
+                                           task=TASK.get())
 
 
 @tool(1)
 def log_interaction(contact_id: str, note: str) -> dict:
     """Note a meeting or call."""
-    return RT.store.add("note", contact=contact_id, text=note)
+    return RT.store.add("note", contact=contact_id, text=note, task=TASK.get())
 
 
 @tool(1)
@@ -549,6 +679,8 @@ def set_pipeline_stage(organisation_id: str, stage: str, evidence_id: str) -> di
     return RT.store.update(organisation_id, stage=stage)
 
 
-PLANNING = [get_programme_state, create_task, update_task, assign_task, request_user_input, request_approval]
+PLANNING = [get_programme_state, create_task, update_task, assign_task,
+            set_task_dependencies, waive_dependency, request_user_input,
+            request_approval]
 DISCOVERY = [web_search, search_places, get_place_details, calculate_distance, get_weather]
 OUTREACH += [draft_message, classify_reply, schedule_follow_up, upsert_organisation, log_interaction, set_pipeline_stage]
