@@ -1,0 +1,751 @@
+"""Deterministic matchday readiness scoring.
+
+Every match is evaluated against the fourteen operational requirements from
+the matchday control tower spec. Mandatory safety requirements can never be
+overridden: any mandatory failure forces NO_GO regardless of anything else.
+
+All functions accept ``store=None`` (defaults to ``runtime.RT.store``) so the
+same logic runs against the live Store or an isolated rehearsal
+SnapshotStore. Only ``find``/``get`` are used, so any store-shaped object
+works.
+"""
+import re
+from datetime import date
+
+from ..runtime import RT
+from ..store import now
+from ..tools.domain import FRESH_DAYS, STAFFING
+
+# Requirement keys -> (display requirement, responsible agent, mandatory)
+REQUIREMENTS = {
+    "teams_schedule": ("Correct teams and schedule", "tournament", True),
+    "venue_confirmed": ("Confirmed venue", "venue", True),
+    "venue_documents": ("Venue safety documentation", "venue", True),
+    "participant_eligibility": ("Participant eligibility and safeguarding",
+                                "safeguarding", True),
+    "staffing": ("Required officials assigned and covered", "workforce", True),
+    "staffing_qualification": ("Qualifications and availability verified",
+                               "workforce", True),
+    "medical_booking": ("Medical booking for the exact match date",
+                        "safety", True),
+    "medical_credentials": ("Medical credential verification", "safety", True),
+    "weather": ("Weather verification", "safety", True),
+    "equipment": ("Equipment availability", "procurement", False),
+    "spending_approval": ("Applicable spending approval", "finance", False),
+    "emergency_plan": ("Emergency plan and contacts", "safety", True),
+    "run_sheet": ("Valid run sheet", "operations", False),
+}
+
+PLACEHOLDERS = {"", "tbd", "tbc", "to be decided", "to be confirmed", "?",
+                "winner sf1", "winner sf2", "winner sf3", "1st", "2nd", "3rd", "4th"}
+
+
+def _s(store):
+    return store or RT.store
+
+
+def _find(store, kind, **match):
+    return _s(store).find(kind, **match)
+
+
+def _get(store, rid):
+    return _s(store).get(rid) if rid else None
+
+
+# -- tournament resolution (store-param equivalents of domain._tname/_tid) ----
+
+def _tournament_rec(store, ref):
+    if not ref:
+        return None
+    recs = _find(store, "tournament")
+    for rec in recs:
+        if ref in (rec.get("id"), rec.get("name"), rec.get("canonical_name")) \
+                or ref in (rec.get("aliases") or []):
+            return rec
+    return recs[0] if len(recs) == 1 else None
+
+
+def _tname(store, ref):
+    rec = _tournament_rec(store, ref)
+    return (rec.get("name") or rec.get("canonical_name") or rec["id"]) if rec else ref
+
+
+def _tid(store, ref):
+    rec = _tournament_rec(store, ref)
+    return rec["id"] if rec else ""
+
+
+def _sport(store):
+    goal = (_find(store, "programme") or [{}])[0].get("goal", "").lower()
+    return "cricket" if "cricket" in goal else "football"
+
+
+def _first_match_date(store, tname):
+    dates = sorted(m.get("date", "") for m in _find(store, "match", tournament=tname)
+                   if m.get("date"))
+    return dates[0] if dates else None
+
+
+def _participant_cleared(store, p, tname):
+    if not (p.get("approved") and p.get("consent") == "verified"
+            and p.get("consent_verified_at") and p.get("dob_verified_at")):
+        return False
+    check = p.get("age_check") or {}
+    first = _first_match_date(store, tname)
+    return bool(check.get("eligible")) and (not first or check.get("on_date") == first)
+
+
+# -- evidence helpers ---------------------------------------------------------
+
+def _freshness(*timestamps, fresh_days=FRESH_DAYS):
+    """freshness label from evidence timestamps (ISO strings)."""
+    stamps = [t for t in timestamps if t]
+    if not stamps:
+        return "missing", None
+    latest = max(stamps)
+    try:
+        age = (date.today() - date.fromisoformat(latest[:10])).days
+    except (ValueError, TypeError):
+        return "unknown", latest
+    return ("fresh" if age <= fresh_days else "stale"), latest
+
+
+def _chk(key, ok, reason="", evidence=None, evidence_at=None, freshness=None,
+         action="", mandatory=None):
+    requirement, agent, mand = REQUIREMENTS[key]
+    if mandatory is not None:
+        mand = mandatory
+    if freshness is None:
+        freshness, _ = _freshness(evidence_at)
+    return {
+        "key": key,
+        "requirement": requirement,
+        "status": "pass" if ok else "fail",
+        "mandatory": mand,
+        "reason": reason,
+        "responsible_agent": agent,
+        "required_evidence": evidence or "",
+        "current_status": "verified" if ok else "missing",
+        "recommended_action": action,
+        "evidence_freshness": freshness,
+        "evidence_at": evidence_at,
+    }
+
+
+# -- per-tournament context ---------------------------------------------------
+
+def _ctx(store, tname):
+    st = _s(store)
+    matches = sorted(_find(store, "match", tournament=tname),
+                     key=lambda m: (m.get("date", ""), m.get("slot", 0), m["id"]))
+    match_ids = {m["id"] for m in matches}
+    match_dates = {m.get("date") for m in matches if m.get("date")}
+    bookings = [b for b in _find(store, "booking")
+                if b.get("tournament") == tname
+                or (not b.get("tournament") and b.get("date") in match_dates)
+                or any(d in match_dates for d in (b.get("dates") or []))]
+    return {
+        "store": st,
+        "tname": tname,
+        "tid": _tid(store, tname),
+        "matches": matches,
+        "match_ids": match_ids,
+        "match_dates": match_dates,
+        "bookings": bookings,
+        "venue_docs": _find(store, "venue_doc", tournament=tname),
+        "participants": _find(store, "participant", tournament=tname),
+        "assignments": [a for a in _find(store, "assignment")
+                        if a.get("tournament") == tname or a.get("match") in match_ids],
+        "medical": _find(store, "medical_booking"),
+        "medical_credentials": _find(store, "medical_credential"),
+        "weather": _find(store, "weather_check", tournament=tname),
+        "weather_decisions": _find(store, "weather_decision", tournament=tname),
+        "emergency_plans": _find(store, "emergency_plan", tournament=tname),
+        "emergency_contacts": _find(store, "emergency_contacts", tournament=tname),
+        "incidents": _find(store, "incident", tournament=tname),
+        "run_sheets": _find(store, "run_sheet", tournament=tname),
+        "signoffs": _find(store, "signoff", tournament=tname),
+        "orders": [o for k in ("order", "po") for o in _find(store, k)
+                  if o.get("tournament") in (tname, None, "")],
+        "budget": _find(store, "budget"),
+        "commitments": _find(store, "commitment"),
+        "approvals": _find(store, "approval"),
+        "interactions": _find(store, "interaction"),
+        "contacts": {c["id"]: c for c in _find(store, "contact")},
+        "venues": {v["id"]: v for v in _find(store, "venue")},
+        "sport": _sport(store),
+    }
+
+
+# -- individual requirement evaluations ---------------------------------------
+
+def _booking_covers_date(ctx, on_date):
+    """Confirmed venue booking covering this match date."""
+    for b in ctx["bookings"]:
+        if b.get("status") != "confirmed":
+            continue
+        dates = {b.get("date"), *(b.get("dates") or [])} - {None}
+        if on_date in dates:
+            return b
+    return None
+
+
+def _check_teams_schedule(ctx, m):
+    problems = []
+    for side in ("team_a", "team_b"):
+        name = (m.get(side) or "").strip()
+        if name.lower() in PLACEHOLDERS:
+            problems.append(f"{side} is not a confirmed team ({name or 'empty'})")
+    try:
+        date.fromisoformat(m.get("date") or "")
+    except ValueError:
+        problems.append("match date is missing or invalid")
+    if m.get("status") in ("cancelled", "postponed"):
+        problems.append(f"match status is {m.get('status')}")
+    ok = not problems
+    return _chk("teams_schedule", ok, "; ".join(problems),
+                evidence=m["id"], evidence_at=m.get("created"),
+                action="Confirm teams and reschedule via the tournament schedule.")
+
+
+def _check_venue(ctx, m):
+    b = _booking_covers_date(ctx, m.get("date"))
+    if b:
+        return _chk("venue_confirmed", True, f"Booking {b['id']} confirmed",
+                    evidence=b["id"], evidence_at=b.get("created"),
+                    freshness=_freshness(b.get("confirmed_at"), b.get("created"))[0])
+    outstanding = [x["id"] for x in ctx["bookings"]
+                   if x.get("status") in ("requested", "hold_requested")
+                   and m.get("date") in ({x.get("date"), *(x.get("dates") or [])} - {None})]
+    reason = (f"Booking still awaiting confirmation ({', '.join(outstanding)})"
+              if outstanding else "No confirmed venue booking covers this date")
+    return _chk("venue_confirmed", False, reason,
+                action="Confirm a venue booking for this match date.")
+
+
+def _check_venue_docs(ctx, m):
+    docs = ctx["venue_docs"]
+    today = date.today().isoformat()
+    verified = [d for d in docs if d.get("verified")]
+    if not docs:
+        return _chk("venue_documents", False, "No venue safety documents on file",
+                    action="Obtain and verify venue safety documents.")
+    expired = [d["id"] for d in docs if d.get("expires_at") and d["expires_at"] < today]
+    unverified = [d["id"] for d in docs if not d.get("verified")]
+    problems = []
+    if unverified:
+        problems.append(f"{len(unverified)} document(s) unverified")
+    if expired:
+        problems.append(f"{len(expired)} document(s) expired")
+    latest = max((d.get("verified_at") or d.get("created") or "" for d in verified),
+                 default="")
+    return _chk("venue_documents", not problems, "; ".join(problems),
+                evidence=",".join(d["id"] for d in docs), evidence_at=latest or None,
+                action="Verify current venue safety documents.")
+
+
+def _check_participants(ctx, m):
+    teams = {m.get("team_a"), m.get("team_b")} - PLACEHOLDERS - {None}
+    kids = [p for p in ctx["participants"]
+            if p.get("team") in teams or p.get("team_id") in teams]
+    if not kids:
+        return _chk("participant_eligibility", True, "No participants rostered",
+                    freshness="not_applicable")
+    uncleared = [p["id"] for p in kids if not _participant_cleared(ctx["store"], p, ctx["tname"])]
+    return _chk("participant_eligibility", not uncleared,
+                f"{len(uncleared)} participant(s) not cleared" if uncleared else "All rostered participants cleared",
+                evidence=",".join(p["id"] for p in kids[:5]) or None,
+                action="Complete guardian consent, age verification and approval.")
+
+
+def _reply_covers(store, out_id, contact_id, on_date, role, tname):
+    """Mirror of domain._availability_request_ok for store-param use."""
+    out = _get(store, out_id)
+    if not out or out.get("direction") != "out" or out.get("contact") != contact_id:
+        return False
+    if "Availability" not in (out.get("subject") or ""):
+        return False
+    body = out.get("body") or ""
+    if on_date not in body:
+        return False
+    if not re.search(r"(?<!\w)" + re.escape(role) + r"(?!\w)", body):
+        return False
+    named = re.findall(r"tournament '([^']+)'", body) or re.findall(r"tournament ([\w-]+)", body)
+    if named:
+        return bool(tname) and tname in named
+    return not tname
+
+
+def _usable_assignment(store, ctx, a, m):
+    """Assignment counts only with a real availability reply and, for
+    qualified roles, verified human qualification + credential."""
+    if a.get("match"):
+        if a["match"] != m["id"]:
+            return False
+    elif not (a.get("tournament") == ctx["tname"] and a.get("date") == m.get("date")):
+        return False
+    ev = _get(store, a.get("evidence") or "")
+    if not ev or ev.get("direction") != "in":
+        return False
+    if not _reply_covers(store, ev.get("reply_to_interaction_id"),
+                         a.get("contact"), a.get("date"), a.get("role"),
+                         a.get("tournament") or ctx["tname"]):
+        return False
+    if a.get("role") in (m.get("qualified_roles") or []):
+        c = ctx["contacts"].get(a.get("contact")) or _get(store, a.get("contact"))
+        if not c or a["role"] not in (c.get("qualified_roles") or []):
+            return False
+        if c.get("qualification_verified_by") != "human":
+            return False
+        creds = _find(store, "staff_credential", contact=a.get("contact"), role=a["role"])
+        if not any(x.get("verified") for x in creds):
+            return False
+    return True
+
+
+def _covering_assignments(store, ctx, m):
+    return [a for a in ctx["assignments"]
+            if a.get("status") == "assigned" and _usable_assignment(store, ctx, a, m)]
+
+
+def _check_staffing(store, ctx, m):
+    roles = m.get("required_roles") or STAFFING.get(ctx["sport"], STAFFING["football"])["roles"]
+    covering = _covering_assignments(store, ctx, m)
+    problems = []
+    for role, need in roles.items():
+        have = len({a["contact"] for a in covering if a.get("role") == role})
+        if have < need:
+            problems.append(f"{role}: need {need}, have {have}")
+    latest = max((a.get("created") or "" for a in covering), default="")
+    ok = not problems
+    return [_chk("staffing", ok, "; ".join(problems) or "All required roles covered",
+                 evidence=",".join(sorted({a["id"] for a in covering})) or None,
+                 evidence_at=latest or None,
+                 action="Assign officials for every required role on this date.")]
+
+
+def _check_staffing_qualification(store, ctx, m):
+    """Every covering assignee in a qualified role must hold a verified
+    human qualification and a verified credential for that role."""
+    qualified_roles = set(m.get("qualified_roles") or [])
+    covering = _covering_assignments(store, ctx, m)
+    problems = []
+    for a in covering:
+        role = a.get("role")
+        if role not in qualified_roles:
+            continue
+        c = ctx["contacts"].get(a.get("contact")) or _get(store, a.get("contact"))
+        name = (c or {}).get("name") or a.get("contact")
+        if not c or role not in (c.get("qualified_roles") or []):
+            problems.append(f"{name}: {role} not in qualified roles")
+        elif c.get("qualification_verified_by") != "human":
+            problems.append(f"{name}: {role} qualification not human-verified")
+        else:
+            creds = _find(store, "staff_credential", contact=a.get("contact"), role=role)
+            if not any(x.get("verified") for x in creds):
+                problems.append(f"{name}: no verified {role} credential")
+    latest = max((a.get("created") or "" for a in covering), default="")
+    return [_chk("staffing_qualification", not problems,
+                 "; ".join(problems) or "Qualifications verified",
+                 evidence=",".join(sorted({a["id"] for a in covering})) or None,
+                 evidence_at=latest or None,
+                 action="Verify staff credentials and re-assign qualified officials.")]
+
+
+def _credential_ok(c, on_date):
+    exp = c.get("expires_at") or ""
+    return c.get("verified") and (not exp or exp >= on_date)
+
+
+def _medical_problems(store, ctx, booking, on_date):
+    """Mirror of domain._booking_covers for store-param use."""
+    problems = []
+    if booking.get("status") != "confirmed":
+        problems.append("booking is not confirmed")
+    if not booking.get("human_confirmed"):
+        problems.append("booking was not human-confirmed")
+    if booking.get("on_date") != on_date:
+        problems.append(f"booking is for {booking.get('on_date')}, not {on_date}")
+    if booking.get("tournament") != ctx["tname"]:
+        problems.append("booking belongs to another tournament")
+    contact = _get(store, booking.get("provider_contact") or "")
+    if not contact:
+        problems.append("provider is not a verified CRM contact")
+    coverage = (booking.get("coverage") or "").lower().replace("_", " ")
+    if "first aid" not in coverage and "medical" not in coverage:
+        problems.append("booking does not include first-aid coverage")
+    creds = [c for c in ctx["medical_credentials"] if c.get("booking") == booking["id"]]
+    if not creds:
+        problems.append("no supporting credentials")
+    elif not all(_credential_ok(c, on_date) for c in creds):
+        problems.append("credentials missing, unverified or expired for this date")
+    elif not booking.get("credentials_verified"):
+        problems.append("credentials not human-verified")
+    return problems
+
+
+def _check_medical(store, ctx, m):
+    on_date = m.get("date")
+    cands = [b for b in ctx["medical"]
+             if b.get("tournament") == ctx["tname"] and b.get("on_date") == on_date
+             and b.get("status") == "confirmed"]
+    best = None
+    for b in cands:
+        problems = _medical_problems(store, ctx, b, on_date)
+        if not problems:
+            latest = max((c.get("verified_at") or c.get("created") or ""
+                          for c in ctx["medical_credentials"]
+                          if c.get("booking") == b["id"]), default=b.get("created") or "")
+            fresh, _ = _freshness(latest)
+            return (
+                _chk("medical_booking", True, f"Booking {b['id']} covers {on_date}",
+                     evidence=b["id"], evidence_at=latest or None, freshness=fresh),
+                _chk("medical_credentials", True, "Credentials verified",
+                     evidence=b["id"], evidence_at=latest or None, freshness=fresh),
+            )
+        if best is None or len(problems) < len(best[1]):
+            best = (b, problems)
+    if best:
+        b, problems = best
+        return (
+            _chk("medical_booking", False, f"{on_date}: " + "; ".join(problems),
+                 evidence=b["id"], evidence_at=b.get("created"),
+                 action="Re-book and verify medical cover for this date."),
+            _chk("medical_credentials", False, "; ".join(problems),
+                 evidence=b["id"], evidence_at=b.get("created"),
+                 action="Verify medical provider credentials."),
+        )
+    reason = f"No confirmed medical booking for {on_date}"
+    return (
+        _chk("medical_booking", False, reason,
+             action="Book and verify medical coverage for this match date."),
+        _chk("medical_credentials", False, reason,
+             action="Book and verify medical coverage for this match date."),
+    )
+
+
+def _check_weather(store, ctx, m, live_mode):
+    d = m.get("date")
+    checks = [c for c in ctx["weather"] if c.get("on_date") == d]
+    if not checks:
+        return _chk("weather", False, f"No weather check recorded for {d}",
+                    action="Record a weather check for this match date.")
+    latest = max(checks, key=lambda c: c.get("retrieved_at") or "")
+    gap = None
+    try:
+        gap = (date.fromisoformat(d) - date.fromisoformat(
+            (latest.get("retrieved_at") or "")[:10])).days
+    except ValueError:
+        pass
+    forecast = latest.get("forecast") or {}
+    problems = []
+    if gap is None or gap > FRESH_DAYS:
+        problems.append(f"forecast is stale (retrieved {(latest.get('retrieved_at') or '')[:10]})")
+    if gap is not None and gap < 0:
+        problems.append("forecast retrieved after the match date")
+    if latest.get("beyond_forecast") or "beyond_forecast_window" in (forecast.get("alerts") or []):
+        problems.append("forecast beyond the reliable window")
+    if forecast.get("date") != d or not forecast.get("source"):
+        problems.append("no forecast data for this date")
+    if live_mode and latest.get("simulated"):
+        problems.append("weather data is simulated on a live programme")
+    material = [a for a in (forecast.get("alerts") or []) if a != "lightning_data_unavailable"]
+    decision = None
+    if material:
+        decision = next((x for x in ctx["weather_decisions"]
+                         if x.get("on_date") == d
+                         and x.get("decision") in ("proceed", "mitigate")), None)
+        if not decision:
+            problems.append(f"weather alert {material} needs a human safety decision")
+    fresh, _ = _freshness(latest.get("retrieved_at"))
+    return _chk("weather", not problems, "; ".join(problems) or "Weather verified",
+                evidence=latest["id"], evidence_at=latest.get("retrieved_at"),
+                freshness=fresh if not problems else "stale",
+                action="Re-check weather and record a human safety decision.")
+
+
+def _check_equipment(ctx, m):
+    usable = [o for o in ctx["orders"]
+              if o.get("status") in ("confirmed", "ordered", "in_transit", "delivered")]
+    return _chk("equipment", bool(usable),
+                f"{len(usable)} procurement order(s) on file" if usable
+                else "No confirmed equipment orders on file",
+                evidence=",".join(o["id"] for o in usable[:5]) or None,
+                evidence_at=max((o.get("created") or "" for o in usable), default="") or None,
+                action="Confirm equipment orders and delivery for match day.")
+
+
+def _check_spending(ctx, m):
+    total = sum(b.get("amount", 0) for b in ctx["budget"])
+    committed = sum(c.get("amount", 0) for c in ctx["commitments"])
+    remaining = total - committed
+    pending = [a for a in ctx["approvals"]
+               if a.get("decision") == "pending" and not a.get("superseded")
+               and (a.get("tier") or 0) >= 3]
+    problems = []
+    if total and remaining < 0:
+        problems.append(f"committed {committed} exceeds budget {total}")
+    ok = not problems
+    reason = "; ".join(problems) if problems else (
+        f"Budget healthy (remaining {remaining:.0f})" if total else "No budget recorded")
+    if pending:
+        reason += f"; {len(pending)} approval(s) still pending"
+    return _chk("spending_approval", ok, reason,
+                evidence=",".join(a["id"] for a in pending[:5]) or None,
+                action="Resolve pending financial approvals and budget pressure.")
+
+
+def _check_emergency(ctx, m):
+    plans = ctx["emergency_plans"]
+    contacts = ctx["emergency_contacts"]
+    problems = []
+    if not plans:
+        problems.append("no emergency response plan")
+    if not contacts:
+        problems.append("no emergency contacts recorded")
+    latest = max((p.get("created") or "" for p in plans + contacts), default="")
+    return _chk("emergency_plan", not problems, "; ".join(problems) or "Plan and contacts on file",
+                evidence=",".join([p["id"] for p in plans[:3]] + [c["id"] for c in contacts[:3]]) or None,
+                evidence_at=latest or None,
+                action="Record the emergency plan and contacts.")
+
+
+def _check_run_sheet(ctx, m):
+    sheets = [s for s in ctx["run_sheets"] if not s.get("invalidated")]
+    current = [s for s in ctx["signoffs"]
+               if not s.get("invalidated")
+               and s.get("fingerprint") == _fingerprint(store=ctx["store"], ctx=ctx)]
+    valid = [s for s in sheets if s.get("signoff_id") in {x["id"] for x in current}]
+    if valid:
+        s = valid[-1]
+        return _chk("run_sheet", True, f"Run sheet {s['id']} linked to current sign-off",
+                    evidence=s["id"], evidence_at=s.get("created"),
+                    action="")
+    reason = ("Run sheet missing or invalidated" if sheets or ctx["run_sheets"]
+              else "No run sheet created")
+    if ctx["run_sheets"] and not sheets:
+        reason = "All run sheets invalidated by a material change"
+    return _chk("run_sheet", False, reason,
+                evidence=(sheets or ctx["run_sheets"] or [{}])[-1].get("id"),
+                action="Re-validate safety and generate a fresh run sheet.")
+
+
+def _fingerprint(store=None, ctx=None):
+    """Byte-for-byte mirror of domain._fingerprint so stored sign-off
+    fingerprints compare equal. Uses the domain's exact record filters."""
+    if ctx is None:
+        return ""
+    import hashlib, json
+    from ..policy import _digest
+    st = ctx["store"]
+    tname = ctx["tname"]
+    match_dates = {m["date"] for m in ctx["matches"] if m.get("date")}
+    bookings = sorted((b["id"], b.get("venue"), b.get("date"), b.get("status"), b.get("amount"))
+                      for b in st.find("booking")
+                      if b.get("tournament") == tname
+                      or (not b.get("tournament") and b.get("date") in match_dates))
+    venue_ids = {b[1] for b in bookings if b[1]}
+    venues = sorted((v["id"], v.get("name"), v.get("stage"))
+                    for v in st.find("venue") if v["id"] in venue_ids)
+    matches = sorted((m["id"], m.get("date"), m.get("stage"), m.get("team_a"), m.get("team_b"))
+                     for m in ctx["matches"])
+    return _digest("fingerprint", tname, matches, venues, bookings)
+
+
+def match_checks(store, ctx, m, live_mode=None):
+    """All requirement checks for one match."""
+    if live_mode is None:
+        adapter = getattr(RT, "adapter", None)
+        live_mode = bool(adapter is not None and not getattr(adapter, "simulated", True))
+    checks = []
+    checks.append(_check_teams_schedule(ctx, m))
+    checks.append(_check_venue(ctx, m))
+    checks.append(_check_venue_docs(ctx, m))
+    checks.append(_check_participants(ctx, m))
+    checks.extend(_check_staffing(store, ctx, m))
+    checks.extend(_check_staffing_qualification(store, ctx, m))
+    checks.extend(_check_medical(store, ctx, m))
+    checks.append(_check_weather(store, ctx, m, live_mode))
+    checks.append(_check_equipment(ctx, m))
+    checks.append(_check_spending(ctx, m))
+    checks.append(_check_emergency(ctx, m))
+    checks.append(_check_run_sheet(ctx, m))
+    return checks
+
+
+def _rollup(checks):
+    if any(c["mandatory"] and c["status"] == "fail" for c in checks):
+        return "NO_GO"
+    if any(c["status"] == "fail" for c in checks):
+        return "AT_RISK"
+    return "GO"
+
+
+def _blockers(checks):
+    return [c for c in checks if c["status"] == "fail"]
+
+
+# -- public API ----------------------------------------------------------------
+
+def calculate_match_readiness(match_id, store=None, live_mode=None):
+    """Full readiness evaluation for one match."""
+    st = _s(store)
+    m = st.get(match_id)
+    if not m or st.kind_of(match_id) != "match":
+        raise KeyError(f"unknown match {match_id!r}")
+    tname = _tname(store, m.get("tournament") or m.get("tournament_id"))
+    ctx = _ctx(store, tname)
+    checks = match_checks(store, ctx, m, live_mode=live_mode)
+    return {
+        "match_id": match_id,
+        "tournament": tname,
+        "tournament_id": ctx["tid"],
+        "date": m.get("date"),
+        "slot": m.get("slot"),
+        "stage": m.get("stage"),
+        "team_a": m.get("team_a"),
+        "team_b": m.get("team_b"),
+        "status": _rollup(checks),
+        "checks": checks,
+        "blockers": _blockers(checks),
+        "computed_at": now(),
+    }
+
+
+def get_match_readiness_blockers(match_id, store=None, live_mode=None):
+    return calculate_match_readiness(match_id, store=store, live_mode=live_mode)["blockers"]
+
+
+def _tournament_matches(store, tournament):
+    tname = _tname(store, tournament)
+    tid = _tid(store, tournament)
+    if not tname and not tid:
+        return None, None, []
+    matches = sorted(_find(store, "match", tournament=tname),
+                     key=lambda m: (m.get("date", ""), m.get("slot", 0), m["id"]))
+    # adopt matches linked by tournament_id even if the name differs
+    extra = [m for m in _find(store, "match")
+             if m.get("tournament_id") == tid and m.get("tournament") != tname]
+    seen = {m["id"] for m in matches}
+    matches += [m for m in extra if m["id"] not in seen]
+    matches.sort(key=lambda m: (m.get("date", ""), m.get("slot", 0), m["id"]))
+    return tname, tid, matches
+
+
+def calculate_tournament_readiness(tournament, store=None, live_mode=None):
+    """Aggregate readiness for every match in a tournament."""
+    st = _s(store)
+    tname, tid, matches = _tournament_matches(store, tournament)
+    if tname is None:
+        raise KeyError(f"unknown tournament {tournament!r}")
+    if not matches:
+        trec = _tournament_rec(store, tournament) or {}
+        return {
+            "tournament": tname, "tournament_id": tid or trec.get("id", ""),
+            "status": "NO_GO", "matches": [], "summary": _summary([]),
+            "sections": _sections(st, tname or tournament, tid or trec.get("id", "")),
+            "computed_at": now(),
+        }
+    ctx = _ctx(store, tname)
+    per = []
+    for m in matches:
+        checks = match_checks(store, ctx, m, live_mode=live_mode)
+        per.append({
+            "match_id": m["id"], "date": m.get("date"), "slot": m.get("slot"),
+            "stage": m.get("stage"), "team_a": m.get("team_a"),
+            "team_b": m.get("team_b"), "match_status": m.get("status"),
+            "status": _rollup(checks), "checks": checks, "blockers": _blockers(checks),
+        })
+    statuses = [p["status"] for p in per]
+    overall = "NO_GO" if "NO_GO" in statuses else ("AT_RISK" if "AT_RISK" in statuses else "GO")
+    return {
+        "tournament": tname, "tournament_id": tid or ctx["tid"],
+        "status": overall, "matches": per, "summary": _summary(per),
+        "sections": _sections(st, tname, ctx["tid"]),
+        "computed_at": now(),
+    }
+
+
+def _summary(per):
+    return {
+        "total": len(per),
+        "go": sum(1 for p in per if p["status"] == "GO"),
+        "at_risk": sum(1 for p in per if p["status"] == "AT_RISK"),
+        "no_go": sum(1 for p in per if p["status"] == "NO_GO"),
+        "critical_blockers": sum(1 for p in per for c in p["blockers"] if c["mandatory"]),
+        "blockers": sum(len(p["blockers"]) for p in per),
+        "next_match": next((p["match_id"] for p in per
+                            if p.get("date") and p["date"] >= date.today().isoformat()),
+                           per[0]["match_id"] if per else None),
+    }
+
+
+def _sections(store, tname, tid):
+    """Control-tower rollups: staffing, medical, venue, weather, safeguarding,
+    equipment and outstanding approvals — all from real records."""
+    ctx = _ctx(store, tname)
+    staffing_gaps = []
+    medical_gaps = []
+    weather_alerts = []
+    venue_dates = set()
+    for m in ctx["matches"]:
+        for c in match_checks(store, ctx, m):
+            if c["status"] == "fail":
+                if c["key"] == "staffing":
+                    staffing_gaps.append({"match_id": m["id"], "date": m.get("date"),
+                                          "reason": c["reason"]})
+                if c["key"] in ("medical_booking", "medical_credentials"):
+                    medical_gaps.append({"match_id": m["id"], "date": m.get("date"),
+                                         "reason": c["reason"]})
+                if c["key"] == "weather":
+                    weather_alerts.append({"match_id": m["id"], "date": m.get("date"),
+                                           "reason": c["reason"]})
+        b = _booking_covers_date(ctx, m.get("date"))
+        if b:
+            venue_dates.add(m.get("date"))
+    uncleared = [p["id"] for p in ctx["participants"]
+                 if not _participant_cleared(store, p, tname)]
+    pending = [a for a in ctx["approvals"]
+               if a.get("decision") == "pending" and not a.get("superseded")]
+    open_incidents = [i for i in ctx["incidents"]
+                      if i.get("severity") == "critical" and not i.get("resolved")]
+    return {
+        "staffing": {"gaps": staffing_gaps,
+                     "covered_matches": len(ctx["matches"]) - len({g["match_id"] for g in staffing_gaps}),
+                     "total_matches": len(ctx["matches"])},
+        "medical": {"gaps": medical_gaps},
+        "venue": {"confirmed_dates": sorted(d for d in venue_dates if d),
+                  "match_dates": sorted(ctx["match_dates"])},
+        "weather": {"alerts": weather_alerts},
+        "safeguarding": {"uncleared_participants": uncleared,
+                         "total_participants": len(ctx["participants"])},
+        "equipment": {"orders": [{"id": o["id"], "status": o.get("status"),
+                                  "supplier": o.get("supplier") or o.get("contact")}
+                                 for o in ctx["orders"]]},
+        "approvals": {"pending": [{"id": a["id"], "tool": a.get("tool"),
+                                   "tier": a.get("tier"), "agent": a.get("agent")}
+                                  for a in pending]},
+        "incidents": {"open_critical": [{"id": i["id"], "description": i.get("description")}
+                                        for i in open_incidents]},
+    }
+
+
+def get_tournament_readiness_summary(tournament, store=None, live_mode=None):
+    full = calculate_tournament_readiness(tournament, store=store, live_mode=live_mode)
+    per = full["matches"]
+    upcoming = [p for p in per if p.get("date") and p["date"] >= date.today().isoformat()]
+    return {
+        "tournament": full["tournament"],
+        "tournament_id": full["tournament_id"],
+        "status": full["status"],
+        "summary": full["summary"],
+        "critical_blockers": [
+            {"match_id": p["match_id"], "date": p["date"],
+             "team_a": p["team_a"], "team_b": p["team_b"],
+             "blocker": c["requirement"], "reason": c["reason"],
+             "agent": c["responsible_agent"], "action": c["recommended_action"]}
+            for p in per for c in p["blockers"] if c["mandatory"]
+        ][:50],
+        "next_upcoming": upcoming[0]["match_id"] if upcoming else None,
+        "computed_at": full["computed_at"],
+    }
