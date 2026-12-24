@@ -85,5 +85,16 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  web:
+    build: ./frontend
+    restart: unless-stopped
+    environment:
+      # Browser talks only to this service; it proxies /api/* to the API.
+      SPORTLAUNCH_API_URL: http://api:8000
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    depends_on:
+      - api
+
 volumes:
   sportlaunch_pgdata:

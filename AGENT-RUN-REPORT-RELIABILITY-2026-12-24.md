@@ -147,13 +147,25 @@ All work is in the working tree (uncommitted) on `main`.
 - `email_outbox` += `claimed_by`, `lease_until`, `last_heartbeat`
 - new `leases` table (name PK, owner, lease_until, heartbeat_at, created)
 - Idempotent column/table checks; verified `upgrade head` on empty Postgres
-  (0001→0006) and re-run is a no-op.
+  and re-run is a no-op.
+
+`alembic/versions/0007_task_leases.py` (second round)
+- new `task_leases` table: authoritative per-task worker leases with
+  monotonically increasing `fencing_token`; verified `upgrade head`
+  0001→0007 on empty Postgres and on the compose database.
 
 ## Tests
 
 ```
 ./.venv/bin/python -m pytest tests/ -x -q
-159 passed in ~73s        (was 138 before this round; +21 new)
+190 passed, 6 skipped (PG file) in ~61s   (196 collected total)
+```
+
+With `SPORTLAUNCH_TEST_PG_URL` pointed at a migrated PostgreSQL database:
+
+```
+pytest tests/test_pg_concurrency.py -x -q
+6 passed in ~1s
 ```
 
 New `tests/test_reliability.py` (18 tests) covers: 11-task bootstrap,
@@ -165,19 +177,54 @@ inconclusive reconcile stays unknown, expired outbox lease→unknown,
 multi-programme scheduler, programme lease exclusion, unrelated-record
 validator rejection, impact report task matching.
 
+`tests/test_execution_safety.py` covers the second audit round: atomic task
+claims (4–8 thread races), stale-worker heartbeat/update rejection, agent
+cancellation on lease loss, hard+soft dependencies, R1 idempotency
+(including concurrent identical writes and concurrent failed-retry claims),
+live-lease fail-closed on non-running tasks, owner-only `release_task`,
+conditional heartbeat writes, mirrored owner/fencing validation in
+`still_owns`, and guarded-update/takeover race coherence.
+
 ## PostgreSQL verification (real DB, not SQLite)
 
-Against a scratch database on the compose Postgres (`sportlaunch_verify`,
-dropped afterwards):
+`tests/test_pg_concurrency.py` runs the lease/idempotency suite against real
+PostgreSQL when `SPORTLAUNCH_TEST_PG_URL` is set (verified 2026-12-24 against
+a scratch `sl_pgtest` database on the compose Postgres, migrations 0001→0007
+applied via `python -m sportlaunch migrate`):
 
-- `python -m sportlaunch migrate`: 0001→0006 clean on empty Postgres; idempotent re-run.
-- `ensure_required_tasks` on Postgres: 11 tasks created, second pass creates 0.
 - 8-thread `claim_task` race on one task → exactly 1 winner.
-- `heartbeat_task`/`owns` honour `attempt_id`; expired lease →
-  `recover_expired` returns task to `pending`; live lease untouched.
-- `claim_lease` mutual exclusion per programme; other programme unaffected.
-- Outbox `claim_next` stamps `claimed_by`/`lease_until`; second claim → None.
-- `has_runnable_work` correct per programme.
+- `heartbeat_task`/`guarded_task_update` honour `attempt_id` + fencing token;
+  stale worker rejected after takeover; `FOR UPDATE` row lock on the lease
+  row serialises takeover vs protected writes.
+- `claim_task` fails closed on a live lease row even when the task data says
+  `pending`; the owner's heartbeat releases the lease on detecting the move.
+- Concurrent identical R1 `policy.execute` calls → side effect runs exactly
+  once (atomic claim via `idempotency_keys` unique constraint).
+- Expired task recovered exactly once across 4 concurrent recoverers.
+- `claim_lease`/`heartbeat_lease`/`release_lease` mutual exclusion and
+  owner-only release.
+
+## Second audit round — concurrency hardening (2026-12-24)
+
+Independent audit follow-ups, all implemented and tested:
+
+- **Atomic R1 idempotency** (`policy.py`, `store.py`): the check-then-insert
+  race is closed. First execution claims via `Store.add_unique` (unique
+  `idempotency_keys` row); `failed`→`started` retries go through the new
+  `Store.update_where` conditional UPDATE. `started`/`unknown`/`abandoned`
+  states block instead of re-running.
+- **Task lease edge cases** (`leases.py`): `heartbeat_task`'s task-data
+  UPDATE is conditional on status/attempt/owner/fencing token and releases
+  the lease row when the task moved on; `claim_task` fails closed on any
+  live lease row (explicit release or expiry required); new
+  `release_task()` for owner-initiated release.
+- **Lease consistency** (`leases.py`): `still_owns()` also validates the
+  mirrored `claimed_by`/`fencing_token`; `guarded_task_update()` reads the
+  lease row `WITH FOR UPDATE` so a takeover cannot interleave with a
+  protected write.
+- **SQLite concurrency** (`db.py`): `busy_timeout`, WAL journal mode and
+  `synchronous=NORMAL` so multi-worker SQLite doesn't hit
+  `database is locked`.
 
 ## Changed files
 
@@ -196,16 +243,13 @@ dropped afterwards):
 
 ## Remaining blockers / not done
 
-- **No live end-to-end run was performed in this session.** The full
-  11-agent tournament run requires `GOOGLE_API_KEY` and real time; the
-  scripted driver exists for that (`python demo_driver.py --mode scripted`).
-  Free-tier daily quota remains an external capacity limit — the system now
-  pauses via `retry_wait` + circuit breakers instead of failing tasks, but a
-  full run may still take hours or span a quota reset.
-- **Postgres pytest suite**: tests still run on the SQLite adapter; Postgres
-  was verified via the migration + targeted smoke script above, not by
-  re-running pytest against Postgres (tests are hardcoded to `tmp_path`
-  SQLite files).
-- Real ten-account Gmail delivery and a production Postgres deployment test
-  remain unexercised (need live credentials/infra).
+- **No live end-to-end run was performed.** The full 11-agent tournament run
+  requires `GOOGLE_API_KEY` and real time; the scripted driver exists for
+  that (`python demo_driver.py --mode scripted`). Free-tier daily quota
+  remains an external capacity limit — the system now pauses via
+  `retry_wait` + circuit breakers instead of failing tasks, but a full run
+  may still take hours or span a quota reset.
+- Real ten-account Gmail delivery remains unexercised (needs live
+  credentials/infra), as do staffing coverage, safety sign-off, run-sheet
+  generation and impact reporting on a live programme.
 - Changes are uncommitted; review `git diff` before committing.

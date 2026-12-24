@@ -15,6 +15,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from . import auth as authn
 from . import mail as mailinfra
 from .adapters import Live, Simulator
+from .api import router as api_v1
 from .engine import Engine
 from .policy import decide
 from .runtime import PROGRAMME, RT
@@ -27,6 +28,30 @@ app.add_middleware(SessionMiddleware, secret_key=authn.session_secret(),
                    same_site="lax",
                    https_only=os.environ.get("SPORTLAUNCH_HTTPS", "").lower()
                    in ("1", "true", "yes"))
+app.include_router(api_v1)
+
+
+@app.middleware("http")
+async def origin_check(request: Request, call_next):
+    """CSRF defence-in-depth for cookie-authenticated writes: when a browser
+    sends an Origin header it must match the Host. Requests without Origin
+    (CLI, Pub/Sub push, server-to-server) are unaffected; SameSite=Lax on the
+    session cookie already blocks cross-site cookie POSTs."""
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        origin = request.headers.get("origin")
+        if origin:
+            from urllib.parse import urlparse
+            host = request.headers.get("host", "")
+            allowed = {host}
+            for o in os.environ.get("SPORTLAUNCH_ALLOWED_ORIGINS", "").split(","):
+                o = o.strip()
+                if not o:
+                    continue
+                allowed.add(urlparse(o).netloc if "://" in o else o)
+            if urlparse(origin).netloc not in allowed:
+                from fastapi.responses import JSONResponse
+                return JSONResponse({"detail": "origin mismatch"}, status_code=403)
+    return await call_next(request)
 locks = {}
 locks_guard = threading.Lock()
 running = set()
