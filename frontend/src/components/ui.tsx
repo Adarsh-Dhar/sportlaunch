@@ -73,8 +73,9 @@ const STATUS_STYLES: Record<string, string> = {
   live: "bg-emerald-50 text-emerald-700 ring-emerald-600/20",
 };
 
-export function StatusBadge({ status, className }: { status?: string | null; className?: string }) {
-  const key = (status || "pending").toLowerCase().replace(/\s+/g, "_");
+export function StatusBadge({ status, className }: { status?: unknown; className?: string }) {
+  const text = status == null || status === "" ? "pending" : String(status);
+  const key = text.toLowerCase().replace(/\s+/g, "_");
   return (
     <span
       className={cn(
@@ -83,7 +84,7 @@ export function StatusBadge({ status, className }: { status?: string | null; cla
         className,
       )}
     >
-      {(status || "unknown").replace(/_/g, " ")}
+      {text.replace(/_/g, " ")}
     </span>
   );
 }

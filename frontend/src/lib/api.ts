@@ -442,7 +442,7 @@ export interface FinanceState {
 export interface SafetyState {
   tournament: Rec | null;
   tournament_ref?: string;
-  checklist: Record<string, string>;
+  checklist: Record<string, unknown>;
   readiness_plan?: { missing?: string[]; match_dates?: string[] } | null;
   medical_coverage?: unknown;
   risk_assessments: Rec[];

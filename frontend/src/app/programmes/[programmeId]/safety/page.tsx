@@ -28,7 +28,15 @@ export default function SafetyPage() {
   if (q.isLoading) return <Skeleton className="h-72" />;
   if (q.isError) return <ErrorState error={q.error} />;
   const d = q.data!;
-  const checklist = Object.entries(d.checklist ?? {});
+  // The checklist payload also carries non-status keys (e.g. staffing_gaps);
+  // only string values are check statuses.
+  const rawChecklist = d.checklist ?? {};
+  const checklist = Object.entries(rawChecklist).filter(
+    (e): e is [string, string] => typeof e[1] === "string",
+  );
+  const staffingGaps = Array.isArray((rawChecklist as Record<string, unknown>).staffing_gaps)
+    ? ((rawChecklist as Record<string, unknown>).staffing_gaps as string[])
+    : [];
   const missing = d.readiness_plan?.missing ?? [];
 
   return (
@@ -60,6 +68,14 @@ export default function SafetyPage() {
                 ))}
                 {!checklist.length && <li className="text-sm text-slate-400">No tournament yet.</li>}
               </ul>
+              {staffingGaps.length > 0 && (
+                <div className="mt-3 rounded-md border border-amber-200 bg-amber-50 p-3">
+                  <p className="mb-1 text-xs font-semibold text-amber-800">Staffing gaps ({staffingGaps.length})</p>
+                  <ul className="max-h-40 space-y-0.5 overflow-y-auto text-xs text-amber-900">
+                    {staffingGaps.map((g, i) => <li key={i}>{g}</li>)}
+                  </ul>
+                </div>
+              )}
             </CardContent>
           </Card>
           {missing.length > 0 && (
