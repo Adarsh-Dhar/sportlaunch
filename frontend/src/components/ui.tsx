@@ -228,5 +228,5 @@ export function fmtDate(value?: string | null) {
 
 export function fmtMoney(value?: number | null) {
   if (value == null) return "—";
-  return new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 0 }).format(value);
+  return new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(value);
 }
