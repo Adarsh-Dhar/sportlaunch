@@ -3,8 +3,9 @@ import re
 from datetime import date
 from math import asin, cos, radians, sin, sqrt
 
+from .. import leases
 from ..policy import tool, Blocked, campaign, REGISTRY
-from ..runtime import AGENT, CALL, TASK, RT
+from ..runtime import AGENT, CALL, LEASE, TASK, RT
 from ..store import now
 
 SPECIALISTS = ["community", "venue", "sponsorship", "tournament", "workforce", "safeguarding",
@@ -423,6 +424,16 @@ def submit_result(status: str, summary: str) -> dict:
         if not ok:
             status = "blocked"
             summary = summary + " Blocked: " + "; ".join(blockers)
+    lease = LEASE.get()
+    if lease and lease.get("task_id") == task_id and lease.get("attempt_id"):
+        # Atomic lease-checked write: a stale worker cannot submit a result,
+        # and leaving 'running' expires the lease in the same transaction.
+        updated = leases.guarded_task_update(
+            RT.store, task_id, lease["attempt_id"], lease.get("owner"),
+            lease.get("fencing_token"), status=status, summary=summary)
+        if updated is None:
+            raise Blocked("Task lease lost; result not recorded.")
+        return updated
     return RT.store.update(task_id, status=status, summary=summary)
 
 

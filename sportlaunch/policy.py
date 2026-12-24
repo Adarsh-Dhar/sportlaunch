@@ -7,8 +7,8 @@ R3 money/booking/terms (approval of the exact arguments), R4 human decision.
 import functools, hashlib, inspect, json, os
 from datetime import datetime, timedelta, timezone
 
-from . import mail
-from .runtime import AGENT, CALL, PROGRAMME, TASK, RT
+from . import leases, mail
+from .runtime import AGENT, CALL, LEASE, PROGRAMME, TASK, RT
 from .store import now
 
 REGISTRY = {}
@@ -31,26 +31,66 @@ def _digest(*parts):
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
+def _lease_precondition(tier):
+    """A worker executing under a task lease must still own it before any
+    side effect. Returns a blocked envelope when the lease was lost — the
+    agent may keep calling tools, but nothing may be written."""
+    if tier < 1:
+        return None                          # R0 reads need no lease
+    lease = LEASE.get()
+    if not lease or not lease.get("task_id"):
+        return None                          # no lease context (human/CLI path)
+    if lease["task_id"] != TASK.get():
+        return None
+    if not leases.still_owns(RT.store, lease["task_id"],
+                             lease.get("attempt_id"),
+                             lease.get("fencing_token"),
+                             owner=lease.get("owner")):
+        return envelope("blocked",
+                        error="Task lease lost; refusing further side effects.")
+    return None
+
+
 def execute(name, args, nonce=""):
     """Run an already authorised call exactly once, and audit it.
 
     ``nonce`` distinguishes executions authorised by different approvals: a
-    human approving the same tool args a second time (e.g. re-verifying a
+    human approving the same tool call a second time (e.g. re-verifying a
     safety check that was re-opened) must actually re-run the tool, not replay
-    the first approval's cached result."""
+    the first approval's cached result. For R1 writes the nonce is folded
+    into the operation key for the same reason.
+
+    Idempotency: R2+ keys include the campaign identity (unchanged);
+    R1 internal writes are keyed on tenant programme + task + tool +
+    canonical arguments + logical operation key, so a provider retry that
+    replays the same tool call cannot duplicate assignments, organisations
+    or other internal records. R0 reads are never recorded."""
     fn, tier = REGISTRY[name]
-    key = _digest(name, args) if tier >= 2 else None
-    if tier == 2:
+    held = _lease_precondition(tier)
+    if held is not None:
+        return held
+    pid = PROGRAMME.get() or "global"
+    task_id = TASK.get() or ""
+    logical = ""
+    if tier == 1:
+        # Reserved, non-signature key: an explicit new logical operation is
+        # the ONLY way to intentionally repeat an identical R1 write.
+        logical = str(args.pop("logical_operation_key", "") or "")
+    if tier >= 2:
         # The campaign (recipients + template + content + sender mailbox) is
         # part of the action identity: the same tool call approved under a
         # different campaign must actually run, not replay a cached result.
         try:
             key = _digest(name, args, campaign(args, name)["campaign_id"])
         except Exception:
-            pass
+            key = _digest(name, args)
+    elif tier == 1:
+        canonical = json.dumps(args, sort_keys=True, default=str)
+        key = _digest("r1", pid, task_id, name, canonical, logical, nonce)
+    else:
+        key = None
     # Action ids are globally unique, so include the programme: identical calls
     # in two programmes must not collide on the same action record.
-    pid = PROGRAMME.get() or "global"
     action_id = f"action-{pid}-{key}" if key else None
     if key:
         prior = RT.store.get(action_id)
@@ -64,24 +104,44 @@ def execute(name, args, nonce=""):
         reapproved = bool(nonce) and prior is not None \
             and prior.get("authorised_by") != nonce
         if prior and not reapproved:
-            if prior["state"] == "succeeded":
+            state = prior.get("state")
+            if state == "succeeded":
                 return prior["result"]
-            if prior["state"] == "started":
-                return envelope("blocked", error="Outcome of an earlier attempt is unknown. A human must check.",
-                                action_id=action_id, idempotency_key=key)
-        RT.store.add("action", id=action_id, state="started", authorised_by=nonce or None)
+            if state in ("started", "unknown"):
+                return envelope(
+                    "blocked",
+                    error="Outcome of an earlier attempt is unknown. A human must reconcile it.",
+                    action_id=action_id, idempotency_key=key)
+            # state == "failed": the write never landed; a safe retry is allowed.
+        RT.store.add("action", id=action_id, state="started",
+                     authorised_by=nonce or None)
     try:
         result = envelope("succeeded", fn(**args), action_id=action_id, idempotency_key=key)
     except (Blocked, KeyError, ValueError) as exc:
         result = envelope("blocked", error=str(exc), action_id=action_id, idempotency_key=key)
     except Exception as exc:     # e.g. network error: outcome unknown, so the action stays "started"
         RT.store.add("audit", agent=AGENT.get(), task=TASK.get(), tool=name, args=args, result={"status": "failed"})
+        if key:
+            RT.store.update(action_id, state="unknown")
         return envelope("failed", error=f"{type(exc).__name__}: {exc}", action_id=action_id, idempotency_key=key)
     entry = RT.store.add("audit", agent=AGENT.get(), task=TASK.get(), tool=name, args=args, result=result)
     result["audit_entry_id"] = entry["id"]
     if key:
         RT.store.update(action_id, state="succeeded" if result["ok"] else "failed", result=result)
     return result
+
+
+def reconcile_action(action_id, outcome, result=None):
+    """Human-only: resolve an action record stuck in 'started'/'unknown' after
+    a crash or ambiguous failure. outcome: 'succeeded' (with the stored
+    result), 'failed' (safe to retry) or 'abandoned' (never retry this key)."""
+    a = RT.store.get(action_id)
+    if not a:
+        raise ValueError("unknown action id")
+    if a.get("state") not in ("started", "unknown"):
+        raise ValueError(f"action is {a.get('state')}, not reconcilable")
+    RT.store.update(action_id, state=outcome, result=result)
+    return RT.store.get(action_id)
 
 
 def _resolve_email(ref):
@@ -247,7 +307,14 @@ def tool(tier, check=None):
 
         @functools.wraps(fn)
         def guarded(*a, **kw):
+            kw = dict(kw)
+            # Reserved escape hatch for R1 idempotency: an intentional repeat
+            # of an identical internal write must pass a NEW logical operation
+            # key, or the policy gate replays the stored result instead.
+            logical = kw.pop("logical_operation_key", None) if tier == 1 else None
             args = dict(inspect.signature(fn).bind(*a, **kw).arguments)
+            if logical is not None:
+                args["logical_operation_key"] = logical
             token = CALL.set((name, args))
             try:
                 return _guarded(fn, name, args, tier, check)

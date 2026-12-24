@@ -639,21 +639,107 @@ def list_outbox(store, programme_id=None, status=None, limit=200):
         s.close()
 
 
-def retry_outbox(store, outbox_id):
-    """Human action: requeue a failed/unknown message for another attempt."""
+def _retry_preflight(store, s, row):
+    """Everything that must still be true before a failed message may be
+    requeued: the approved campaign is live and still covers this exact
+    recipient, the recipient is not suppressed or opted out, and the bound
+    mailbox is still connected. Returns an error string, or None."""
+    if row.campaign_id:
+        camp = s.get(EmailCampaign, row.campaign_id)
+        if camp is None or camp.status != "approved":
+            return "The approved campaign for this message no longer exists or is not approved."
+        if camp.expires_at is not None:
+            exp = camp.expires_at
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            if exp <= utcnow():
+                return "The approved campaign for this message has expired."
+        if row.recipient.lower() not in \
+                {str(r).lower() for r in (camp.recipients or [])}:
+            return "This recipient is no longer covered by the approved campaign."
+        rcpt = s.scalar(select(EmailRecipient).where(
+            EmailRecipient.outbox_id == row.id))
+        if rcpt is not None and \
+                (rcpt.address or "").lower() != row.recipient.lower():
+            return "The approved recipient for this message has changed."
+    if row.contact_id:
+        contact = store.get(row.contact_id)
+        if contact is not None and contact.get("opted_out"):
+            return "The contact has opted out; the message cannot be retried."
+    if row.recipient and is_suppressed(store, row.recipient, row.programme_id):
+        return "The recipient is suppressed; the message cannot be retried."
+    if row.mail_account_id:
+        acct = s.get(MailAccount, row.mail_account_id)
+        if acct is not None and acct.status != "connected":
+            return f"Mailbox {acct.email} is {acct.status}; reconnect it before retrying."
+    return None
+
+
+def retry_outbox(store, outbox_id, operator=None, reason=""):
+    """Human action: requeue a message for another attempt.
+
+    Only ``delivery_failed`` rows may be manually retried — a ``sent`` or
+    ``sending`` message can never be requeued, and an ``unknown`` message must
+    first be reconciled against its provider (confirmed sent stays sent,
+    inconclusive stays unknown). The requeue itself is one conditional UPDATE
+    so a concurrent worker cannot flip the row between the check and the
+    write. Returns the outbox dict; on refusal the dict carries
+    ``retry_error`` describing why."""
+    probe = get_outbox(store, outbox_id)
+    if probe is None:
+        return None
+    status = probe.get("status")
+    if status == "unknown":
+        # Provider reconciliation first: found -> recorded sent; confirmed
+        # absent after the window -> already requeued by _reconcile;
+        # inconclusive -> stays unknown and is not retryable.
+        _reconcile(store, probe)
+        probe = get_outbox(store, outbox_id)
+        if probe is None:
+            return None
+        status = probe.get("status")
+        if status == "unknown":
+            return {**probe, "retry_error":
+                    "Outcome is unknown and provider reconciliation was "
+                    "inconclusive; the message stays unknown until the "
+                    "provider confirms sent or confirmed-absent."}
+        if status == "queued":
+            return {**probe, "retry_error":
+                    "Reconciliation already requeued this message."}
+        if status == "sent":
+            return {**probe, "retry_error":
+                    "The provider confirmed this message was sent."}
+    if status != "delivery_failed":
+        return {**probe, "retry_error":
+                f"Only delivery_failed messages can be retried "
+                f"(current status: {status})."}
     s = _fresh_session(store)
     try:
         row = s.get(EmailOutbox, outbox_id)
         if row is None:
             return None
-        row.status = "queued"
-        row.next_attempt_at = None
-        row.last_error = None
+        problem = _retry_preflight(store, s, row)
+        if problem:
+            return {**_outbox_dict(row), "retry_error": problem}
+        res = s.execute(update(EmailOutbox).where(
+            EmailOutbox.id == outbox_id,
+            EmailOutbox.status == "delivery_failed",
+            EmailOutbox.attempts < EmailOutbox.max_attempts).values(
+            status="queued", next_attempt_at=None, last_error=None))
+        if res.rowcount != 1:
+            s.rollback()
+            fresh = s.get(EmailOutbox, outbox_id)
+            return {**_outbox_dict(fresh), "retry_error":
+                    "Retry refused: the message is no longer an eligible "
+                    f"delivery_failed row (status: "
+                    f"{fresh.status if fresh else 'missing'})."}
         s.add(EmailEvent(id=_id("evt"), outbox_id=row.id,
                          programme_id=row.programme_id, kind="retry",
-                         detail={}, created=utcnow()))
+                         detail={"operator": operator or "human",
+                                 "reason": reason or "manual retry"},
+                         created=utcnow()))
         s.commit()
-        return _outbox_dict(row)
+        return _outbox_dict(s.get(EmailOutbox, outbox_id))
     finally:
         s.close()
 

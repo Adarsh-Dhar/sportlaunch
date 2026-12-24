@@ -406,7 +406,8 @@ def test_signoff_invalidated_by_each_evidence_category(tmp_path):
         sub.mkdir()
         store = _signed_off(sub)
         mutate(store, kind)
-        assert domain.create_run_sheet("t")["status"] == "blocked", kind
+        assert domain.create_run_sheet(
+            "t", logical_operation_key=f"check-{kind}")["status"] == "blocked", kind
 
 
 # --- Emergency contacts ------------------------------------------------------------

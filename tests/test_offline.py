@@ -389,12 +389,15 @@ def test_safety_signoff_invalidated_by_change(tmp_path):
     assert domain.create_run_sheet("t")["status"] == "succeeded"
     # An unrelated venue does NOT invalidate this tournament's sign-off
     store.add("venue", name="Brand New Ground", contact="x", stage="identified")
-    assert domain.create_run_sheet("t")["status"] == "succeeded"
+    assert domain.create_run_sheet(
+        "t", logical_operation_key="after-unrelated-venue")["status"] == "succeeded"
     # A material change to this tournament's evidence does
     domain.record_incident("stray ball", tournament="t")
-    assert domain.create_run_sheet("t")["status"] == "blocked"
+    assert domain.create_run_sheet(
+        "t", logical_operation_key="after-incident")["status"] == "blocked"
     domain.invalidate_safety_signoff("t", "incident")
-    assert domain.create_run_sheet("t")["status"] == "blocked"
+    assert domain.create_run_sheet(
+        "t", logical_operation_key="after-invalidate")["status"] == "blocked"
 
 
 def test_safety_critical_incident_blocks_signoff(tmp_path):
@@ -441,14 +444,16 @@ def test_signoff_invalidated_by_new_evidence(tmp_path):
     store = _signed_off(tmp_path)
     # A new incident after sign-off changes the assessment version.
     domain.record_incident("stray ball", tournament="t")
-    assert domain.create_run_sheet("t")["status"] == "blocked"
+    assert domain.create_run_sheet(
+        "t", logical_operation_key="post-incident")["status"] == "blocked"
 
 
 def test_signoff_rechecks_readiness(tmp_path):
     store = _signed_off(tmp_path)
     # Un-verifying a check after sign-off blocks the run sheet even with matching ids.
     domain._set_check("t", "emergency_plan", "failed")
-    assert domain.create_run_sheet("t")["status"] == "blocked"
+    assert domain.create_run_sheet(
+        "t", logical_operation_key="post-unverify")["status"] == "blocked"
 
 
 def test_weather_needs_every_event_date(tmp_path):

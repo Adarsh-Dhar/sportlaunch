@@ -340,6 +340,25 @@ class Lease(Base):
     created = mapped_column(sa.DateTime(timezone=True), nullable=False)
 
 
+class TaskLease(Base):
+    """Authoritative per-task worker lease.
+
+    One row per task, created on first claim and never deleted: ``expires_at``
+    moving into the past makes the lease claimable again while
+    ``fencing_token`` keeps increasing monotonically so a stale worker can
+    never heartbeat, update or release a lease a newer worker now owns.
+    """
+    __tablename__ = "task_leases"
+    task_id = mapped_column(sa.String, sa.ForeignKey("tasks.id"), primary_key=True)
+    programme_id = mapped_column(sa.String, nullable=True, index=True)
+    owner = mapped_column(sa.String, nullable=False, default="")
+    attempt_id = mapped_column(sa.String, nullable=False, default="")
+    fencing_token = mapped_column(sa.Integer, nullable=False, default=0)
+    expires_at = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    heartbeat_at = mapped_column(sa.DateTime(timezone=True), nullable=True)
+    created_at = mapped_column(sa.DateTime(timezone=True), nullable=False)
+
+
 class IdempotencyKey(Base):
     """Database-level dedupe for add_unique / action idempotency, scoped per programme."""
     __tablename__ = "idempotency_keys"

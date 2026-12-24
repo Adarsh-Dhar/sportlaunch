@@ -1046,7 +1046,8 @@ def test_reapproval_reexecutes_when_prior_run_was_unauthenticated(tmp_path):
 
     # Legacy/live-approval executions carry no nonce: simulate that row state.
     action = [a for a in store.find("action")
-              if (a.get("result") or {}).get("data", {}).get("check") == "weather"]
+              if isinstance(((a.get("result") or {}).get("data") or {}), dict)
+              and ((a.get("result") or {}).get("data") or {}).get("check") == "weather"]
     assert action
     store.update(action[0]["id"], authorised_by=None)
 

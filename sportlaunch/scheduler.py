@@ -59,7 +59,11 @@ class ProgrammeScheduler:
             hb = None
             try:
                 # Keep the programme lease alive for the duration of the pass.
+                # The heartbeat is raced against engine.run(): the moment it
+                # reports lease loss the whole programme pass is cancelled —
+                # a stale worker must not keep executing side effects.
                 stop = asyncio.Event()
+                errors = {"n": 0}
 
                 async def _beat():
                     while not stop.is_set():
@@ -71,17 +75,35 @@ class ProgrammeScheduler:
                         if stop.is_set():
                             return
                         try:
-                            leases.heartbeat_lease(
+                            ok = leases.heartbeat_lease(
                                 self.store, name, self.worker_id)
+                            errors["n"] = 0
                         except Exception:
-                            pass
+                            # Bounded grace for transient DB errors, then
+                            # fail closed rather than run lease-less forever.
+                            errors["n"] += 1
+                            ok = errors["n"] < 3
+                        if not ok:
+                            return                 # lease lost
 
                 hb = asyncio.create_task(_beat())
                 engine = Engine(self.store, self._adapter_for(prog),
                                 model=self.model, parallel=self.parallel,
                                 programme_id=pid, worker_id=self.worker_id)
-                await engine.run()
-                ran.append(pid)
+                run_task = asyncio.create_task(engine.run())
+                done, _ = await asyncio.wait(
+                    {run_task, hb}, return_when=asyncio.FIRST_COMPLETED)
+                if not run_task.done():
+                    # heartbeat finished first: programme lease lost.
+                    run_task.cancel()
+                    try:
+                        await run_task
+                    except BaseException:
+                        pass
+                    print(f"  programme {pid}: lease lost; pass cancelled")
+                else:
+                    await run_task            # propagate engine errors
+                    ran.append(pid)
             finally:
                 if hb is not None:
                     # stop the heartbeat before releasing

@@ -6,6 +6,10 @@ AGENT: ContextVar[str] = ContextVar("agent", default="human")
 TASK: ContextVar[str] = ContextVar("task", default="")
 CALL: ContextVar[tuple] = ContextVar("call", default=(None, {}))
 PROGRAMME: ContextVar[str | None] = ContextVar("programme", default=None)
+# Set by Engine.work while a task lease is held: {"task_id", "attempt_id",
+# "fencing_token", "owner"}. The policy gate refuses side effects when the
+# lease has been lost, even if the agent keeps calling tools.
+LEASE: ContextVar[dict | None] = ContextVar("lease", default=None)
 
 
 class RT:

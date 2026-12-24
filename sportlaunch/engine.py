@@ -8,7 +8,7 @@ from google.adk.runners import InMemoryRunner
 from google.genai import types
 
 from . import agents, leases
-from .runtime import AGENT, PROGRAMME, TASK, RT, llm_call_budget
+from .runtime import AGENT, LEASE, PROGRAMME, TASK, RT, llm_call_budget
 
 # Comma-separated list: free-tier quotas are per-model, so rotating across
 # models multiplies the effective requests/minute.
@@ -198,21 +198,37 @@ class Engine:
                 return m
         return None
 
-    async def _heartbeat(self, task, attempt_id, stop):
-        every = max(10.0, leases.TASK_LEASE_SECONDS / 3)
+    async def _heartbeat(self, task, attempt_id, fencing_token, stop):
+        """Renew the task lease while the agent turn runs.
+
+        Returns False the moment ownership is lost (or after a bounded grace
+        period of consecutive database errors — transient failures are not
+        proof of ownership, but a dead database must not run forever either).
+        The caller races this against the agent turn and cancels it on loss.
+        """
+        every = max(1.0, leases.TASK_LEASE_SECONDS / 3)
+        errors = 0
+        grace = 3
         while not stop.is_set():
             try:
                 await asyncio.wait_for(stop.wait(), timeout=every)
             except asyncio.TimeoutError:
                 pass
             if stop.is_set():
-                return
+                return True
             try:
-                if not leases.heartbeat_task(self.store, task["id"], attempt_id,
-                                             self.worker_id):
-                    return                  # lease lost; guarded writes will refuse
+                ok = leases.heartbeat_task(
+                    self.store, task["id"], attempt_id, self.worker_id,
+                    fencing_token=fencing_token)
             except Exception:
-                pass
+                errors += 1
+                if errors >= grace:
+                    return False            # fail closed after bounded grace
+                continue
+            errors = 0
+            if not ok:
+                return False                # lease lost; cancel the turn
+        return True
 
     async def ask(self, name, prompt, task_id=""):
         """One fresh ADK session per turn; all memory comes from the database.
@@ -451,10 +467,13 @@ class Engine:
 
     def _apply_dependency_blocks(self):
         """pending + hard dep terminally failed/blocked/cancelled -> blocked
-        (dep_blocked flag); dep_blocked tasks whose deps all completed ->
-        pending again. A blocked hard dependency keeps downstream work
-        blocked; only the Director's remediation (new task + dep rewrite)
-        unblocks it."""
+        (dep_blocked flag); pending + soft dep terminally failed WITHOUT an
+        audited waiver -> blocked too (a soft dep that merely has not finished
+        yet does NOT block — the task simply is not ready). dep_blocked tasks
+        whose hard AND soft deps are all satisfied -> pending again. A blocked
+        dependency keeps downstream work blocked; only the Director's
+        remediation (new task + dep rewrite) or an audited waiver unblocks it.
+        """
         for t in self.store.find("task", status="pending"):
             bad = self._hard_deps_blocked(t)
             if bad:
@@ -465,22 +484,42 @@ class Engine:
                     summary=f"Hard dependency not satisfied: {names}",
                     notes=list(t.get("notes") or []) +
                     [f"Blocked: hard dependencies failed or were cancelled: {names}"])
+                continue
+            soft_bad = []
+            for dep_id in t.get("soft_depends_on") or []:
+                d = self.store.get(dep_id)
+                if d is not None \
+                        and d["status"] in ("blocked", "failed", "cancelled") \
+                        and not self.dep_satisfied(t, dep_id):
+                    soft_bad.append(dep_id)
+            if soft_bad:
+                names = ", ".join(f"{d}({(self.store.get(d) or {}).get('status', 'missing')})"
+                                  for d in soft_bad)
+                self.store.update(
+                    t["id"], status="blocked", dep_blocked=True,
+                    summary=f"Soft dependency failed without waiver: {names}",
+                    notes=list(t.get("notes") or []) +
+                    [f"Blocked: soft dependencies failed and were not waived: {names}"])
         for t in self.store.find("task", status="blocked"):
             if not t.get("dep_blocked"):
                 continue
-            if all(self.dep_satisfied(t, d) for d in (t.get("depends_on") or [])):
+            deps = list(t.get("depends_on") or []) + \
+                list(t.get("soft_depends_on") or [])
+            if all(self.dep_satisfied(t, d) for d in deps):
                 self.store.update(t["id"], status="pending", dep_blocked=False,
                                   attempts=0,
                                   notes=list(t.get("notes") or []) +
-                                  ["Hard dependencies now satisfied; resuming."])
+                                  ["Dependencies now satisfied; resuming."])
 
     # -- task execution ---------------------------------------------------------
 
-    def _guarded_update(self, task, attempt_id, **changes):
-        """Write task state only while this worker still holds the lease."""
-        if attempt_id and not leases.owns(self.store, task["id"], attempt_id):
-            return None
-        return self.store.update(task["id"], **changes)
+    def _guarded_update(self, task, attempt_id, fencing_token=None, **changes):
+        """Write task state only while this worker still holds the lease —
+        atomically: the UPDATE re-asserts owner/attempt/status so a stale
+        worker cannot overwrite the new owner's task (no TOCTOU)."""
+        return leases.guarded_task_update(
+            self.store, task["id"], attempt_id, self.worker_id,
+            fencing_token=fencing_token, **changes)
 
     async def work(self, task):
         async with self.limit:
@@ -489,8 +528,15 @@ class Engine:
                 return                          # another worker owns it / not runnable
             task = claimed
             attempt_id = task.get("attempt_id")
+            fencing_token = task.get("fencing_token")
             stop = asyncio.Event()
-            hb = asyncio.create_task(self._heartbeat(task, attempt_id, stop))
+            hb = asyncio.create_task(
+                self._heartbeat(task, attempt_id, fencing_token, stop))
+            agent = None
+            lease_ctx = LEASE.set({"task_id": task["id"],
+                                   "attempt_id": attempt_id,
+                                   "fencing_token": fencing_token,
+                                   "owner": self.worker_id})
             try:
                 history = [f"{i['subject']} -> {i['contact']}" for i in
                            self.store.find("interaction", task=task["id"], direction="out")]
@@ -508,17 +554,35 @@ class Engine:
                     "replies": replies, "dependency_results": done})
                 # A business attempt begins only when the agent turn actually
                 # runs; ProviderOutage restores the counter below.
-                self._guarded_update(task, attempt_id, attempts=task.get("attempts", 0) + 1)
+                self._guarded_update(task, attempt_id, fencing_token,
+                                     attempts=task.get("attempts", 0) + 1)
                 error = "agent ended without submit_result"
+                # Race the ADK turn against the lease heartbeat: the moment
+                # the heartbeat reports lease loss the agent is cancelled —
+                # a stale worker must never keep sending mail, assigning
+                # referees or writing records another worker now owns.
+                agent = asyncio.create_task(
+                    self.ask(task["agent"], prompt, task["id"]))
                 try:
-                    await self.ask(task["agent"], prompt, task["id"])
+                    await asyncio.wait({agent, hb},
+                                       return_when=asyncio.FIRST_COMPLETED)
+                    if not agent.done():
+                        agent.cancel()              # heartbeat finished: lease lost
+                        try:
+                            await agent
+                        except BaseException:
+                            pass
+                        print(f"  [{task['agent']}] lease lost; "
+                              "abandoned agent turn")
+                        return
+                    await agent
                 except ProviderOutage as exc:
                     # Infrastructure failure: retry_wait, not a business attempt.
                     wait = min(MAX_RETRY_WAIT, max(15.0, exc.retry_after))
                     naa = (datetime.now(timezone.utc) +
                            timedelta(seconds=wait + random.uniform(0, 15))).isoformat()
                     self._guarded_update(
-                        task, attempt_id, status="retry_wait",
+                        task, attempt_id, fencing_token, status="retry_wait",
                         attempts=task.get("attempts", 0),
                         next_attempt_at=naa, claimed_by="", lease_until="",
                         infra_retries=task.get("infra_retries", 0) + 1,
@@ -536,14 +600,26 @@ class Engine:
                     attempts = cur.get("attempts", task.get("attempts", 0) + 1)
                     status = ("needs_approval" if held
                               else "pending" if attempts < 3 else "failed")
-                    self.store.update(task["id"], status=status, summary=error,
-                                      claimed_by="", lease_until="")
+                    # Atomic: refuses to write if the lease was lost meanwhile.
+                    self._guarded_update(task, attempt_id, fencing_token,
+                                         status=status, summary=error,
+                                         claimed_by="", lease_until="")
                 cur = self.store.get(task["id"]) or {}
                 print(f"  [{task['agent']}] {cur.get('status')}: "
                       f"{(cur.get('summary') or '')[:100]}")
             finally:
+                LEASE.reset(lease_ctx)
                 stop.set()
                 hb.cancel()
+                if agent is not None and not agent.done():
+                    agent.cancel()
+                for t in (hb, agent):
+                    if t is None:
+                        continue
+                    try:
+                        await t
+                    except BaseException:
+                        pass
 
     def _correlate(self, e):
         """Find the outgoing interaction a reply belongs to. Returns (interaction, "") or (None, reason).
@@ -828,7 +904,9 @@ class Engine:
                                "Stuck tasks: " + json.dumps(slim))
             self._apply_dependency_blocks()
             ready = [t for t in self.store.find("task", status="pending")
-                     if all(self.dep_satisfied(t, d) for d in t["depends_on"])]
+                     if all(self.dep_satisfied(t, d)
+                            for d in list(t.get("depends_on") or [])
+                            + list(t.get("soft_depends_on") or []))]
             if not ready:
                 if not self.adapter.poll():
                     break
