@@ -776,6 +776,37 @@ def assign_shift(contact_id: str, on_date: str, role: str, evidence_id: str,
                       "unclear answer cannot be used as evidence.")
     out = RT.store.get(reply.get("reply_to_interaction_id") or "")
     _availability_request_ok(out, contact_id, on_date, role, tournament)
+    # One official cannot be in two places at once: reject the assignment when
+    # this contact already holds an active assignment covering a match at the
+    # same date and slot (or, for a date-wide assignment, any match that day).
+    tname = _tname(tournament)
+    matches = RT.store.find("match", tournament=tname)
+    by_id = {m["id"]: m for m in matches}
+
+    def covered(a):
+        if a.get("match"):
+            return [by_id[a["match"]]] if a["match"] in by_id else []
+        return [m for m in matches
+                if m.get("date") == a.get("date")
+                and (not a.get("tournament") or a.get("tournament") == tname)]
+
+    target = by_id.get(match_id) if match_id else None
+    for other in RT.store.find("assignment"):
+        if other.get("status") != "assigned" or other.get("contact") != contact_id:
+            continue
+        for om in covered(other):
+            if om.get("date") != on_date:
+                continue
+            if target is not None:
+                if om["id"] != target["id"] and om.get("slot") == target.get("slot"):
+                    raise Blocked(f"{contact_id} is already assigned to {om['id']} "
+                                  f"at the same date and slot; one official cannot cover "
+                                  "two simultaneous matches.")
+            elif match_id == "":
+                # date-wide assignment: conflicts with any other cover that day
+                if om.get("slot") is not None:
+                    raise Blocked(f"{contact_id} is already assigned to {om['id']} "
+                                  "on this date; one official cannot cover two matches.")
     return RT.store.add("assignment", contact=contact_id, date=on_date, role=role,
                         tournament=_tname(tournament), tournament_id=_tid(tournament),
                         match=match_id, status="assigned", evidence=evidence_id)
@@ -1388,8 +1419,17 @@ def verify_safety_check(tournament: str, check: str, note: str = "") -> dict:
     """A human verifies the evidence behind a check. This is the only path to 'verified'."""
     if check not in CHECKS:
         raise Blocked(f"check must be one of {CHECKS}")
-    return _set_check(tournament, check, "verified", verified_by="human", verified_at=now(),
-                      details=note or (_check(tournament, check) or {}).get("details", ""))
+    saved = _set_check(tournament, check, "verified", verified_by="human", verified_at=now(),
+                       details=note or (_check(tournament, check) or {}).get("details", ""))
+    if check == "risk_assessment":
+        # Human verification of the risk-assessment check IS the approval of
+        # the recorded assessment — stamp it so readiness can distinguish an
+        # approved assessment from a merely recorded one.
+        for rec in RT.store.find("risk_assessment", tournament=_tname(tournament)):
+            if rec.get("review_status") != "approved":
+                RT.store.update(rec["id"], review_status="approved",
+                                approved_by="human", approved_at=now())
+    return saved
 
 
 @tool(0)
@@ -2070,59 +2110,122 @@ def _sorted_records(records):
     return sorted(records, key=lambda r: r.get("id", ""))
 
 
+def _evidence_parts(s, tname, tid=""):
+    """Every material input the safety sign-off and run sheet depend on.
+
+    Both ``_assessment_version`` and ``_fingerprint`` digest this same parts
+    mapping (under different labels), so ANY change to risk assessments,
+    venues/bookings/documents, staffing (assignments, credentials, availability
+    replies), participant eligibility/consent, medical evidence, weather,
+    emergency readiness, equipment orders, teams or active disruptions
+    produces a new digest and stale sign-offs/run sheets stop counting.
+    Sign-offs and run sheets themselves are deliberately excluded — they are
+    the output, not an input.
+    """
+    match_rows = _sorted_records(s.find("match", tournament=tname))
+    match_ids = {m["id"] for m in match_rows}
+    match_dates = {m.get("date") for m in match_rows} - {None}
+    med_bookings = _sorted_records([b for b in s.find("medical_booking")
+                                    if b.get("tournament") in (tname, "", None)
+                                    or b.get("tournament_id") == tid])
+    med_booking_ids = {b["id"] for b in med_bookings}
+    venue_bookings = _sorted_records([b for b in s.find("booking")
+                                      if b.get("tournament") in (tname, "", None)
+                                      or b.get("tournament_id") == tid
+                                      or (not b.get("tournament")
+                                          and b.get("date") in match_dates)])
+    venue_ids = {b.get("venue") for b in venue_bookings if b.get("venue")}
+    staffing = _sorted_records([a for a in s.find("assignment")
+                                if a.get("tournament") in (tname, "", None)
+                                or a.get("tournament_id") == tid
+                                or a.get("match") in match_ids])
+    participants = _sorted_records(s.find("participant", tournament=tname))
+    emergency_contacts = _sorted_records(s.find("emergency_contacts", tournament=tname))
+    orders = _sorted_records([r for k in ("order", "po") for r in s.find(k)
+                              if r.get("tournament") in (tname, "", None)
+                              or r.get("tournament_id") == tid
+                              or match_ids & set(r.get("match_ids") or [])])
+    teams = _sorted_records([t for t in s.find("team")
+                             if t.get("tournament") == tname
+                             or t.get("tournament_id") == tid])
+    disruptions_rows = _sorted_records([d for d in s.find("disruption")
+                                        if tname in (d.get("affected_tournaments") or [])
+                                        or any(m.get("tournament") in (tname, "")
+                                               for m in d.get("affected_matches") or [])])
+    # Contacts whose records feed readiness: assignees, medical providers,
+    # guardians and named emergency contacts.
+    contact_ids = {a.get("contact") for a in staffing if a.get("contact")}
+    contact_ids |= {b.get("provider_contact") for b in med_bookings
+                    if b.get("provider_contact")}
+    contact_ids |= {p.get("guardian") for p in participants if p.get("guardian")}
+    for ec in emergency_contacts:
+        for e in ec.get("contacts") or []:
+            if isinstance(e, dict) and e.get("contact_id"):
+                contact_ids.add(e["contact_id"])
+    contacts = _sorted_records([c for cid in contact_ids
+                                if (c := s.get(cid)) and s.kind_of(cid) == "contact"])
+    # Workforce evidence beyond the assignment row itself: credentials and
+    # the availability replies that justify each assignment.
+    staff_credentials = _sorted_records([c for c in s.find("staff_credential")
+                                         if c.get("contact") in contact_ids])
+    interactions = {i["id"]: i for i in s.find("interaction")}
+    avail_ids = set()
+    for a in staffing:
+        ev = interactions.get(a.get("evidence") or "")
+        if ev:
+            avail_ids.add(ev["id"])
+            out_id = ev.get("reply_to_interaction_id")
+            if out_id in interactions:
+                avail_ids.add(out_id)
+    availability_evidence = _sorted_records([interactions[i] for i in avail_ids])
+    return {
+        "matches": match_rows,
+        "teams": teams,
+        "venues": _sorted_records([v for v in s.find("venue") if v["id"] in venue_ids]),
+        "venue_bookings": venue_bookings,
+        "risk_assessments": _sorted_records(s.find("risk_assessment", tournament=tname)),
+        "safety_checks": _sorted_records(s.find("safety", tournament=tname)),
+        "medical_quotes": _sorted_records([q for q in s.find("medical_quote")
+                                           if q.get("tournament") in (tname, "", None)]),
+        "medical_bookings": med_bookings,
+        "medical_credentials": _sorted_records([c for c in s.find("medical_credential")
+                                                if c.get("booking") in med_booking_ids]),
+        "venue_documents": _sorted_records(s.find("venue_doc", tournament=tname)),
+        "weather": _sorted_records(s.find("weather_check", tournament=tname)),
+        "weather_decisions": _sorted_records(s.find("weather_decision", tournament=tname)),
+        "emergency_plans": _sorted_records(s.find("emergency_plan", tournament=tname)),
+        "emergency_contacts": emergency_contacts,
+        "incidents": _sorted_records(s.find("incident", tournament=tname)),
+        "staffing": staffing,
+        "participants": participants,
+        "staff_credentials": staff_credentials,
+        "availability_evidence": availability_evidence,
+        "equipment_orders": orders,
+        "contacts": contacts,
+        "disruptions": disruptions_rows,
+    }
+
+
 def _assessment_version(tournament):
     """Canonical digest of every piece of tournament safety evidence, with full
     field contents. Any material change - new incident, booking, credential,
     document, forecast, plan, contact, staffing or safeguarding record - produces
     a different version and invalidates the sign-off."""
-    s = RT.store
-    match_ids = {m["id"] for m in s.find("match", tournament=_tname(tournament))}
-    match_dates = {m["date"] for m in _live_matches(tournament)}
-    med_bookings = _sorted_records([b for b in s.find("medical_booking")
-                                    if b.get("tournament") == tournament])
-    med_booking_ids = {b["id"] for b in med_bookings}
-    venue_bookings = _sorted_records([b for b in s.find("booking")
-                                      if b.get("tournament") == tournament or
-                                      (not b.get("tournament") and b.get("date") in match_dates)])
-    venue_ids = {b.get("venue") for b in venue_bookings if b.get("venue")}
-    parts = {
-        "matches": _sorted_records(s.find("match", tournament=_tname(tournament))),
-        "venues": _sorted_records([v for v in s.find("venue") if v["id"] in venue_ids]),
-        "venue_bookings": venue_bookings,
-        "risk_assessments": _sorted_records(s.find("risk_assessment", tournament=_tname(tournament))),
-        "safety_checks": _sorted_records(s.find("safety", tournament=_tname(tournament))),
-        "medical_quotes": _sorted_records([q for q in s.find("medical_quote")
-                                           if q.get("tournament") == tournament]),
-        "medical_bookings": med_bookings,
-        "medical_credentials": _sorted_records([c for c in s.find("medical_credential")
-                                                if c.get("booking") in med_booking_ids]),
-        "venue_documents": _sorted_records(s.find("venue_doc", tournament=_tname(tournament))),
-        "weather": _sorted_records(s.find("weather_check", tournament=_tname(tournament))),
-        "weather_decisions": _sorted_records(s.find("weather_decision", tournament=_tname(tournament))),
-        "emergency_plans": _sorted_records(s.find("emergency_plan", tournament=_tname(tournament))),
-        "emergency_contacts": _sorted_records(s.find("emergency_contacts", tournament=_tname(tournament))),
-        "incidents": _sorted_records(s.find("incident", tournament=_tname(tournament))),
-        "staffing": _sorted_records([a for a in s.find("assignment")
-                                     if a.get("tournament") == tournament or a.get("match") in match_ids]),
-        "participants": _sorted_records(s.find("participant", tournament=_tname(tournament))),
-    }
-    return _digest("assessment", tournament, parts)
+    tname = _tname(tournament)
+    return _digest("assessment", tname,
+                   _evidence_parts(RT.store, tname, _tid(tournament)))
 
 
 def _fingerprint(tournament):
-    """Material conditions the sign-off depends on, scoped to THIS tournament:
-    its matches, the venues it booked and those bookings."""
-    matches = sorted((m["id"], m["date"], m["stage"], m.get("team_a"), m.get("team_b"))
-                     for m in RT.store.find("match", tournament=_tname(tournament)))
-    match_dates = {m["date"] for m in _live_matches(tournament)}
-    bookings = sorted((b["id"], b.get("venue"), b["date"], b["status"], b.get("amount"))
-                      for b in RT.store.find("booking")
-                      if b.get("tournament") == tournament or
-                      (not b.get("tournament") and b.get("date") in match_dates))
-    venue_ids = {b[1] for b in bookings if b[1]}
-    venues = sorted((v["id"], v["name"], v.get("stage"))
-                    for v in RT.store.find("venue") if v["id"] in venue_ids)
-    return _digest("fingerprint", tournament, matches, venues, bookings)
+    """Material safety fingerprint over the same evidence parts as the
+    assessment version, digested under its own label. Any change to risk
+    assessment, venue, documents, bookings, staffing, qualifications,
+    availability, participants, consent, medical, credentials, weather,
+    emergency readiness, equipment or scheduling changes both digests and
+    invalidates sign-offs and run sheets."""
+    tname = _tname(tournament)
+    return _digest("fingerprint", tname,
+                   _evidence_parts(RT.store, tname, _tid(tournament)))
 
 
 def _open_critical_incidents(tournament):

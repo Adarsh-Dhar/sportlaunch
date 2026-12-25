@@ -38,6 +38,8 @@ services:
       # `environment` overrides env_file, so point at the compose Postgres.
       DATABASE_URL: postgresql+psycopg://sportlaunch:${POSTGRES_PASSWORD}@postgres:5432/sportlaunch
       SPORTLAUNCH_ALLOW_REMOTE: "1"
+      # CSRF origin check: the browser origin (web service port) must be allowed.
+      SPORTLAUNCH_ALLOWED_ORIGINS: ${SPORTLAUNCH_ALLOWED_ORIGINS:-},http://localhost:${WEB_PORT:-3000}
       GMAIL_CLIENT_SECRET_FILE: /root/.config/sportlaunch/gmail_credentials.json
     command: python -m sportlaunch.ui --host 0.0.0.0 --port 8000
     ports:
@@ -86,7 +88,11 @@ services:
         condition: service_completed_successfully
 
   web:
-    build: ./frontend
+    build:
+      context: ./frontend
+      args:
+        # Baked into the Next.js rewrite table at image build time.
+        SPORTLAUNCH_API_URL: http://api:8000
     restart: unless-stopped
     environment:
       # Browser talks only to this service; it proxies /api/* to the API.

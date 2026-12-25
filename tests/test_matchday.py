@@ -178,13 +178,46 @@ def order(store, pid):
         PROGRAMME.reset(tok)
 
 
+def roster(store, pid, team, count=7):
+    """A full cleared roster for one team (football minimum is 7)."""
+    tok = scoped(pid)
+    try:
+        out = []
+        for i in range(count):
+            out.append(store.add(
+                "participant", tournament=TNAME, team=team,
+                name=f"{team} Player {i + 1}",
+                dob=(date.today() - timedelta(days=365 * 14)).isoformat(),
+                approved=True, consent="verified", consent_verified_at=now(),
+                dob_verified_at=now(),
+                age_check={"eligible": True, "on_date": MDATE}))
+        return out
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def risk_assessment(store, pid):
+    tok = scoped(pid)
+    try:
+        rec = store.add("risk_assessment", tournament=TNAME,
+                        hazards=[{"hazard": "rain", "likelihood": "medium",
+                                  "severity": "minor", "controls": "cover",
+                                  "residual_risk": "low", "owner": "safety"}],
+                        review_status="approved", approved_by="human",
+                        approved_at=now())
+        store.add("safety", tournament=TNAME, check="risk_assessment",
+                  status="verified", verified_by="human", verified_at=now())
+        return rec
+    finally:
+        PROGRAMME.reset(tok)
+
+
 def fully_ready(store, pid):
     store.add("budget", label="programme", amount=100000)
     venue_and_docs(store, pid)
-    store.add("participant", tournament=TNAME, team="Rovers", name="Player One",
-              dob=(date.today() - timedelta(days=365 * 14)).isoformat(),
-              approved=True, consent="verified", consent_verified_at=now(),
-              dob_verified_at=now(), age_check={"eligible": True, "on_date": MDATE})
+    roster(store, pid, "Rovers")
+    roster(store, pid, "Wanderers")
+    risk_assessment(store, pid)
     medical(store, pid)
     weather(store, pid)
     emergency(store, pid)
@@ -239,14 +272,17 @@ def test_match_readiness_at_risk_nonmandatory(env):
     fully_ready(store, pid)
     tok = scoped(pid)
     try:
-        # remove the only order -> equipment becomes the sole failure (AT_RISK)
-        for o in store.find("order"):
-            store.delete(o["id"])
+        # a pending NON-financial approval is a warning, not a blocker —
+        # approval records are not safety evidence, so the run sheet stays
+        # current and the match is AT_RISK rather than NO_GO.
+        store.add("approval", scope="exact:test", tool="notify_team", tier=3,
+                  args={}, decision="pending", requested_by="agent")
         r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
     finally:
         PROGRAMME.reset(tok)
     assert r["status"] == "AT_RISK"
-    assert [c["key"] for c in r["blockers"]] == ["equipment"]
+    spend = next(c for c in r["checks"] if c["key"] == "spending_approval")
+    assert spend["status"] == "pass" and spend.get("warning")
 
 
 def test_readiness_rejects_cross_venue_documents_and_unconfirmed_booking(env):
@@ -390,14 +426,37 @@ def test_unlinked_or_undated_equipment_order_is_not_ready(env):
     fully_ready(store, pid)
     tok = scoped(pid)
     try:
+        # equipment is required for this match; an unlinked, undated order
+        # must not satisfy it — and being mandatory, the failure is NO_GO.
+        store.update(mid, equipment_required=True)
         for o in store.find("order"):
             store.update(o["id"], tournament="", match_ids=[], expected_delivery="")
+        run_sheet(store, pid)  # re-sign after the material change
         r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
     finally:
         PROGRAMME.reset(tok)
     equipment = next(c for c in r["checks"] if c["key"] == "equipment")
-    assert equipment["status"] == "fail" and "not linked" in equipment["reason"]
-    assert r["status"] == "AT_RISK"
+    assert equipment["status"] == "fail" and equipment["mandatory"]
+    assert r["status"] == "NO_GO"
+
+
+def test_equipment_not_required_is_explicitly_not_applicable(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        for o in store.find("order"):
+            store.delete(o["id"])
+        store.update(mid, equipment_required=False)
+        run_sheet(store, pid)
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    equipment = next(c for c in r["checks"] if c["key"] == "equipment")
+    assert equipment["status"] == "pass"
+    assert equipment["applicability"] == "not_applicable"
+    assert r["status"] == "GO", [c for c in r["checks"] if c["status"] == "fail"]
 
 
 def test_incomplete_emergency_plan_is_no_go(env):
@@ -461,6 +520,389 @@ def test_tournament_summary_critical_blockers(env):
     assert s["status"] == "NO_GO"
     assert s["summary"]["total"] == 1
     assert s["critical_blockers"]
+
+
+# -- Phase 1: readiness defect coverage -----------------------------------------
+
+def test_risk_assessment_missing_blocks_go(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        for r in store.find("risk_assessment"):
+            store.delete(r["id"])
+        for s in store.find("safety"):
+            if s.get("check") == "risk_assessment":
+                store.delete(s["id"])
+        run_sheet(store, pid)
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    check = next(c for c in r["checks"] if c["key"] == "risk_assessment")
+    assert check["status"] == "fail" and check["mandatory"]
+    assert r["status"] == "NO_GO"
+
+
+def test_risk_assessment_unapproved_or_stale_blocks_go(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        # recorded but never human-approved
+        for r in store.find("risk_assessment"):
+            store.update(r["id"], review_status="pending_human_review",
+                         approved_by=None, approved_at=None)
+        run_sheet(store, pid)
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+        assert r["status"] == "NO_GO"
+        assert any(c["key"] == "risk_assessment" and c["status"] == "fail"
+                   for c in r["checks"])
+        # approved record but the human verification lapsed before match day
+        for r in store.find("risk_assessment"):
+            store.update(r["id"], review_status="approved", approved_by="human",
+                         approved_at=now())
+        for s in store.find("safety"):
+            if s.get("check") == "risk_assessment":
+                store.update(s["id"], expires_at="2000-01-01")
+        run_sheet(store, pid)
+        r2 = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+        assert r2["status"] == "NO_GO"
+        assert any(c["key"] == "risk_assessment" and c["status"] == "fail"
+                   for c in r2["checks"])
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def test_risk_assessment_scoped_to_other_match_does_not_apply(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        t = store.find("tournament")[0]
+        other = store.add("match", tournament=TNAME, tournament_id=t["id"],
+                          stage="Group A", team_a="Rovers", team_b="Wanderers",
+                          date=MDATE, slot=2, status="scheduled",
+                          required_roles={"referee": 1, "assistant_referee": 1},
+                          qualified_roles=["referee", "assistant_referee"])
+        for r in store.find("risk_assessment"):
+            store.update(r["id"], match_ids=[other["id"]])
+        run_sheet(store, pid)
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    check = next(c for c in r["checks"] if c["key"] == "risk_assessment")
+    assert check["status"] == "fail" and "no risk assessment" in check["reason"]
+    assert r["status"] == "NO_GO"
+
+
+def test_simultaneous_matches_cannot_share_an_official(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        t = store.find("tournament")[0]
+        # a second simultaneous match (same date+slot) needing the same roles
+        m2 = store.add("match", tournament=TNAME, tournament_id=t["id"],
+                       stage="Group B", team_a="Rovers", team_b="Wanderers",
+                       date=MDATE, slot=1, status="scheduled",
+                       required_roles={"referee": 1, "assistant_referee": 1},
+                       qualified_roles=["referee", "assistant_referee"])
+        # give the new match its own teams? same teams are double-booked too —
+        # that is a teams_schedule failure; use distinct registered teams.
+        store.add("team", tournament=TNAME, tournament_id=t["id"], name="Rovers B")
+        store.add("team", tournament=TNAME, tournament_id=t["id"], name="Wanderers B")
+        store.update(m2["id"], team_a="Rovers B", team_b="Wanderers B")
+        roster(store, pid, "Rovers B")
+        roster(store, pid, "Wanderers B")
+        run_sheet(store, pid)
+        r = readiness.calculate_match_readiness(m2["id"], store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    staffing = next(c for c in r["checks"] if c["key"] == "staffing")
+    assert staffing["status"] == "fail" and "simultaneous" in staffing["reason"]
+    assert r["status"] == "NO_GO"
+
+
+def test_assign_shift_rejects_simultaneous_double_booking(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    official(store, pid, "Ref One", "referee")
+    tok = scoped(pid)
+    try:
+        t = store.find("tournament")[0]
+        m2 = store.add("match", tournament=TNAME, tournament_id=t["id"],
+                       stage="Group B", team_a="Rovers", team_b="Wanderers",
+                       date=MDATE, slot=1, status="scheduled",
+                       required_roles={"referee": 1},
+                       qualified_roles=["referee"])
+        RT.store, RT.adapter = store, engine_adapter(store)
+        contact = store.find("assignment")[0]["contact"]
+        cemail = store.get(contact)["email"]
+        out = store.add("interaction", direction="out", contact=contact,
+                        subject="Availability request",
+                        body=f"Are you available as referee on {MDATE} for tournament '{TNAME}'?",
+                        task="")
+        ev = store.add("interaction", direction="in", contact=contact,
+                       source=cemail, reply_to_interaction_id=out["id"],
+                       text="Yes, available.", task="")
+        res = dm.assign_shift(contact, MDATE, "referee", ev["id"],
+                              tournament=TNAME, match_id=m2["id"])
+        assert not res.get("ok") or res.get("status") in ("blocked", "failed"), res
+        assert "simultaneous" in str(res.get("error") or res.get("data") or ""), res
+        assert not store.find("assignment", match=m2["id"])
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def test_participant_roster_must_cover_both_teams(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        # remove the entire away roster — home roster alone must not pass
+        for p in store.find("participant"):
+            if p.get("team") == "Wanderers":
+                store.delete(p["id"])
+        run_sheet(store, pid)
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    check = next(c for c in r["checks"] if c["key"] == "participant_eligibility")
+    assert check["status"] == "fail" and "Wanderers" in check["reason"]
+    assert r["status"] == "NO_GO"
+
+
+def test_participant_roster_below_competition_minimum_fails(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        rostered = [p for p in store.find("participant") if p.get("team") == "Rovers"]
+        for p in rostered[6:]:  # leave 6 — below the football minimum of 7
+            store.delete(p["id"])
+        run_sheet(store, pid)
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    check = next(c for c in r["checks"] if c["key"] == "participant_eligibility")
+    assert check["status"] == "fail" and "minimum" in check["reason"]
+    assert r["status"] == "NO_GO"
+
+
+def test_participant_without_guardian_consent_fails(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        p = next(p for p in store.find("participant") if p.get("team") == "Rovers")
+        store.update(p["id"], consent="received", consent_verified_at=None)
+        run_sheet(store, pid)
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    check = next(c for c in r["checks"] if c["key"] == "participant_eligibility")
+    assert check["status"] == "fail" and r["status"] == "NO_GO"
+
+
+def test_unregistered_or_duplicate_teams_fail(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        store.update(mid, team_b="Ghost FC")
+        run_sheet(store, pid)
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+        assert r["status"] == "NO_GO"
+        assert any(c["key"] == "teams_schedule" and c["status"] == "fail"
+                   for c in r["checks"])
+        store.update(mid, team_b="Rovers")  # same team both sides
+        run_sheet(store, pid)
+        r2 = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+        assert r2["status"] == "NO_GO"
+        assert any("same team" in c["reason"] for c in r2["checks"]
+                   if c["key"] == "teams_schedule")
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def test_double_booked_team_same_slot_fails(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        t = store.find("tournament")[0]
+        store.add("team", tournament=TNAME, tournament_id=t["id"], name="Rovers B")
+        store.add("team", tournament=TNAME, tournament_id=t["id"], name="Wanderers B")
+        # Wanderers plays twice at the same slot — impossible fixture
+        m2 = store.add("match", tournament=TNAME, tournament_id=t["id"],
+                       stage="Group B", team_a="Rovers B", team_b="Wanderers",
+                       date=MDATE, slot=1, status="scheduled",
+                       required_roles={"referee": 1, "assistant_referee": 1},
+                       qualified_roles=["referee", "assistant_referee"])
+        roster(store, pid, "Rovers B")
+        run_sheet(store, pid)
+        for match in (mid, m2["id"]):
+            r = readiness.calculate_match_readiness(match, store=store, live_mode=False)
+            assert r["status"] == "NO_GO"
+            assert any(c["key"] == "teams_schedule" and "double-booked" in c["reason"]
+                       for c in r["checks"])
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def test_material_evidence_change_invalidates_signoff_and_run_sheet(env):
+    """Every material evidence class must change the safety fingerprint:
+    credential, availability reply, order, weather, medical, participant,
+    venue document, risk assessment, disruption."""
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        ctx = readiness._ctx(store, TNAME)
+        fp0 = readiness._fingerprint(ctx=ctx)
+        av0 = readiness._assessment_version(ctx=ctx)
+        # credential revocation
+        cred = store.find("staff_credential")[0]
+        store.update(cred["id"], verified=False)
+        ctx = readiness._ctx(store, TNAME)
+        assert readiness._fingerprint(ctx=ctx) != fp0
+        assert readiness._assessment_version(ctx=ctx) != av0
+        store.update(cred["id"], verified=True)
+        # availability reply text change
+        a = store.find("assignment")[0]
+        ev = store.get(a["evidence"])
+        store.update(ev["id"], text="Yes, available, confirmed.")
+        ctx = readiness._ctx(store, TNAME)
+        assert readiness._fingerprint(ctx=ctx) != fp0
+        store.update(ev["id"], text="Yes, available.")
+        # equipment order change
+        o = store.find("order")[0]
+        store.update(o["id"], status="in_transit")
+        ctx = readiness._ctx(store, TNAME)
+        assert readiness._fingerprint(ctx=ctx) != fp0
+        store.update(o["id"], status="delivered")
+        # participant consent change
+        p = store.find("participant")[0]
+        store.update(p["id"], consent="received")
+        ctx = readiness._ctx(store, TNAME)
+        assert readiness._fingerprint(ctx=ctx) != fp0
+        store.update(p["id"], consent="verified")
+        # venue document change
+        doc = store.find("venue_doc")[0]
+        store.update(doc["id"], verified=False)
+        ctx = readiness._ctx(store, TNAME)
+        assert readiness._fingerprint(ctx=ctx) != fp0
+        store.update(doc["id"], verified=True)
+        # weather forecast change
+        w = store.find("weather_check")[0]
+        store.update(w["id"], forecast={**(w.get("forecast") or {}),
+                                        "alerts": ["storm_warning"]})
+        ctx = readiness._ctx(store, TNAME)
+        assert readiness._fingerprint(ctx=ctx) != fp0
+        store.update(w["id"], forecast={**(w.get("forecast") or {}), "alerts": []})
+        # risk assessment change
+        ra = store.find("risk_assessment")[0]
+        store.update(ra["id"], review_status="pending_human_review")
+        ctx = readiness._ctx(store, TNAME)
+        assert readiness._fingerprint(ctx=ctx) != fp0
+        store.update(ra["id"], review_status="approved")
+        # the untouched digest must be stable again
+        ctx = readiness._ctx(store, TNAME)
+        assert readiness._fingerprint(ctx=ctx) == fp0
+        assert readiness._assessment_version(ctx=ctx) == av0
+        # and a live readiness call still reports GO with the original sign-off
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+        assert r["status"] == "GO"
+    finally:
+        PROGRAMME.reset(tok)
+
+
+# -- Phase 2: mandatory policy ----------------------------------------------------
+
+def test_each_mandatory_failure_independently(env):
+    """Each mandatory requirement is sabotaged on a fresh fully-ready
+    fixture: every failure must force NO_GO — a score or partial pass can
+    never override a hard blocker."""
+    cases = {
+        "teams_schedule": lambda s, pid, mid: s.update(mid, team_b="Ghost FC"),
+        "venue_confirmed": lambda s, pid, mid: s.update(
+            s.find("booking", status="confirmed")[0]["id"], status="cancelled"),
+        "venue_documents": lambda s, pid, mid: s.update(
+            s.find("venue_doc")[0]["id"], verified=False),
+        "risk_assessment": lambda s, pid, mid: s.update(
+            s.find("risk_assessment")[0]["id"], review_status="pending_human_review"),
+        "participant_eligibility": lambda s, pid, mid: [
+            s.update(p["id"], consent="received")
+            for p in s.find("participant") if p.get("team") == "Rovers"],
+        "staffing": lambda s, pid, mid: [
+            s.update(a["id"], status="cancelled")
+            for a in s.find("assignment") if a.get("role") == "referee"],
+        # an invalid credential makes the assignment unusable, so the
+        # staffing requirement fails (staffing_qualification verifies the
+        # same evidence for covering assignees)
+        "staffing_qualification": (lambda s, pid, mid: s.update(
+            s.find("staff_credential")[0]["id"], verified=False),
+            {"staffing", "staffing_qualification"}),
+        "medical_booking": lambda s, pid, mid: s.update(
+            s.find("medical_booking")[0]["id"], status="cancelled"),
+        "medical_credentials": lambda s, pid, mid: s.update(
+            s.find("medical_credential")[0]["id"], verified=False),
+        "weather": lambda s, pid, mid: s.update(
+            s.find("weather_check")[0]["id"],
+            forecast={"date": MDATE, "source": "sim", "alerts": ["storm_warning"]}),
+        "emergency_plan": lambda s, pid, mid: s.update(
+            s.find("emergency_plan")[0]["id"], evacuation=""),
+    }
+    # case -> (sabotage, acceptable blocker keys)
+    cases = {k: (v, {k}) if not isinstance(v, tuple) else v for k, v in cases.items()}
+    import tempfile
+    from pathlib import Path as _P
+    for key, (sabotage, blocker_keys) in cases.items():
+        with tempfile.TemporaryDirectory() as td:
+            st, eng = fresh(_P(td))
+            ui._STORE = st
+            try:
+                pid, _, mid = seed(st)
+                fully_ready(st, pid)
+                sabotage(st, pid, mid)
+                run_sheet(st, pid)
+                tok = scoped(pid)
+                try:
+                    r = readiness.calculate_match_readiness(mid, store=st,
+                                                            live_mode=False)
+                finally:
+                    PROGRAMME.reset(tok)
+                assert r["status"] == "NO_GO", (key, r["status"])
+                assert any(c["key"] in blocker_keys and c["mandatory"]
+                           for c in r["blockers"]), (key, r["checks"])
+            finally:
+                ui._STORE = None
+
+
+def test_no_false_go_when_only_warnings_exist(env):
+    """GO requires every mandatory check — a passing-but-warned check
+    downgrades to AT_RISK, never silently GO."""
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        store.add("approval", scope="exact:w", tool="notify_team", tier=3,
+                  args={}, decision="pending", requested_by="agent")
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    assert r["status"] == "AT_RISK"
 
 
 # -- disruptions -----------------------------------------------------------------
@@ -881,6 +1323,9 @@ def test_weather_disruption_postpones_and_revalidates(env):
         assert res["result"]["status"] == "succeeded"
         new_date = store.get(mid)["date"]
         assert new_date != MDATE
+        # a real postponement extends the tournament window too
+        trec = store.find("tournament")[0]
+        store.update(trec["id"], end_date=new_date)
         # every date-bound requirement now fails until re-evidenced
         after = _readiness(store, pid, mid)
         assert after["status"] == "NO_GO"
@@ -933,6 +1378,7 @@ def test_supplier_disruption_recovers_delivery(env):
     sup = store.add("contact", name="Alt Supplies", category="supplier",
                     email="alt@example.com", role="representative",
                     opted_out=False)
+    run_sheet(store, pid)  # order status is material evidence: re-sign
     assert _readiness(store, pid, mid)["status"] == "GO"
     tok = scoped(pid)
     try:
@@ -1012,6 +1458,189 @@ def test_medical_disruption_recovers_to_go(env):
         back = _readiness(store, pid, mid)
         assert back["status"] == "GO", \
             [c for c in back["checks"] if c["status"] == "fail"]
+    finally:
+        PROGRAMME.reset(tok)
+
+
+# -- recovery scenario matrix: rejection / stale / failed / duplicate -------------
+
+def _scenario_setup(store, pid, scenario):
+    """Seed fully-ready evidence plus the scenario-specific extras and report
+    the disruption. Returns (disruption, plan)."""
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        if scenario == "official_unavailable":
+            ref = next(a for a in store.find("assignment") if a.get("role") == "referee")
+            _eligible_replacement(store, pid)
+            d = disruptions.report_disruption(
+                scenario, store=store, contact_id=ref["contact"], role="referee",
+                on_date=MDATE, tournament=TNAME)
+        elif scenario == "venue_cancelled":
+            store.add("budget", label="topup", amount=50000)
+            vc = store.add("contact", name="Backup Manager", category="venue",
+                           email="backup@example.com", role="representative",
+                           opted_out=False)
+            v2 = store.add("venue", name="Backup Ground", city="Pune",
+                           stage="identified", quote=4000)
+            store.update(v2["id"], contact=vc["id"])
+            booking = store.find("booking", status="confirmed")[0]
+            d = disruptions.report_disruption(scenario, store=store,
+                                              booking_id=booking["id"],
+                                              tournament=TNAME)
+        elif scenario == "medical_cancelled":
+            booking_id = store.find("medical_booking")[0]["id"]
+            d = disruptions.report_disruption(scenario, store=store,
+                                              booking_id=booking_id,
+                                              tournament=TNAME)
+        elif scenario == "weather_warning":
+            d = disruptions.report_disruption(scenario, store=store,
+                                              on_date=MDATE, tournament=TNAME,
+                                              alert="storm_warning")
+        elif scenario == "supplier_delayed":
+            oid = store.find("order")[0]["id"]
+            store.add("contact", name="Alt Supplies", category="supplier",
+                      email="alt@example.com", role="representative",
+                      opted_out=False)
+            d = disruptions.report_disruption(scenario, store=store,
+                                              order_id=oid, tournament=TNAME)
+        else:
+            raise AssertionError(scenario)
+        plan = recovery.generate_recovery_plan(d["id"], store=store)
+        return d, plan
+    finally:
+        PROGRAMME.reset(tok)
+
+
+SCENARIOS = ["official_unavailable", "venue_cancelled", "medical_cancelled",
+             "weather_warning", "supplier_delayed"]
+
+
+def _first_action_key(plan, types=None):
+    for alt in plan["alternatives"]:
+        for i, act in enumerate(alt["actions"]):
+            if types is None or act["type"] in types:
+                return f"{alt['key']}:{i}", act
+    raise AssertionError("no matching action")
+
+
+def test_recovery_rejection_all_scenarios(env):
+    """Rejecting the proposed action must change nothing for every scenario."""
+    for scenario in SCENARIOS:
+        store, _ = env
+        pid, _, mid = seed(store)
+        d, plan = _scenario_setup(store, pid, scenario)
+        tok = scoped(pid)
+        try:
+            key, act = _first_action_key(plan)
+            ap = recovery.request_recovery_approval(plan["id"], key, store=store)
+            res = recovery.decide_recovery_approval(ap["id"], False, store=store)
+            assert res["ok"] is False and res["decision"] == "rejected"
+            # no recovery side effects
+            assert not store.find("assignment", source="recovery")
+            assert store.get(plan["id"]).get("executed") in (None, {})
+            assert store.get(d["id"])["status"] != "resolved"
+        finally:
+            PROGRAMME.reset(tok)
+
+
+def test_recovery_duplicate_execution_all_scenarios(env):
+    """Executing the same approved action twice returns the stored result —
+    idempotent for every scenario."""
+    safe_action = {
+        "official_unavailable": ("cancel_assignment", "assign_replacement"),
+        "venue_cancelled": ("reschedule_check",),
+        "medical_cancelled": ("escalate",),
+        "weather_warning": ("reschedule_match",),
+        "supplier_delayed": ("update_order", "escalate"),
+    }
+    for scenario in SCENARIOS:
+        store, _ = env
+        pid, _, mid = seed(store)
+        d, plan = _scenario_setup(store, pid, scenario)
+        tok = scoped(pid)
+        try:
+            # pick an action type that exists for this plan
+            key, act = None, None
+            for alt in plan["alternatives"]:
+                for i, a in enumerate(alt["actions"]):
+                    if a["type"] in safe_action[scenario]:
+                        key, act = f"{alt['key']}:{i}", a
+                        break
+                if key:
+                    break
+            assert key, (scenario, plan["alternatives"])
+            ap = recovery.request_recovery_approval(plan["id"], key, store=store)
+            res = recovery.decide_recovery_approval(ap["id"], True, store=store)
+            assert res.get("ok") or res["result"].get("status") in (
+                "needs_approval", "simulated"), (scenario, res)
+            again = recovery.execute_recovery_action(plan["id"], key, store=store)
+            assert again.get("deduplicated"), (scenario, again)
+        finally:
+            PROGRAMME.reset(tok)
+
+
+def test_recovery_stale_plan_revalidates_before_execution(env):
+    """A plan approved against evidence that has since changed must not
+    execute blindly: the replacement's credential is revoked after planning,
+    so execution is blocked and no assignment is written."""
+    store, _ = env
+    pid, _, mid = seed(store)
+    d, plan = _scenario_setup(store, pid, "official_unavailable")
+    tok = scoped(pid)
+    try:
+        key, act = _first_action_key(plan, {"assign_replacement"})
+        # stale the plan: the chosen replacement loses its verified credential
+        cred = next(c for c in store.find("staff_credential")
+                    if c.get("contact") == act["contact_id"])
+        store.update(cred["id"], verified=False)
+        ap = recovery.request_recovery_approval(plan["id"], key, store=store)
+        res = recovery.decide_recovery_approval(ap["id"], True, store=store)
+        assert res["result"]["status"] == "blocked"
+        assert "not qualified" in res["result"]["error"]
+        assert not store.find("assignment", contact=act["contact_id"],
+                              source="recovery")
+        # disruption is NOT resolved by a blocked execution
+        assert store.get(d["id"])["status"] != "resolved"
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def test_recovery_failed_execution_writes_nothing(env):
+    """A failed recovery execution leaves no partial writes and the plan
+    records the failure for audit."""
+    store, _ = env
+    pid, _, mid = seed(store)
+    d, plan = _scenario_setup(store, pid, "official_unavailable")
+    tok = scoped(pid)
+    try:
+        key, act = _first_action_key(plan, {"assign_replacement"})
+        # sabotage availability evidence after planning
+        for i in store.find("interaction", direction="in",
+                            contact=act["contact_id"]):
+            store.update(i["id"], text="Sorry, I can't make it.")
+        ap = recovery.request_recovery_approval(plan["id"], key, store=store)
+        res = recovery.decide_recovery_approval(ap["id"], True, store=store)
+        assert res["result"]["status"] == "blocked"
+        assert not store.find("assignment", source="recovery")
+        executed = store.get(plan["id"]).get("executed") or {}
+        assert key in executed and executed[key]["status"] == "blocked"
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def test_recovery_unknown_action_and_plan_are_rejected(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    d, plan = _scenario_setup(store, pid, "official_unavailable")
+    tok = scoped(pid)
+    try:
+        with pytest.raises(KeyError):
+            recovery.request_recovery_approval(plan["id"], "bogus:0", store=store)
+        with pytest.raises(KeyError):
+            recovery.execute_recovery_action(plan["id"], "bogus:0", store=store)
+        with pytest.raises(KeyError):
+            recovery.get_recovery_plan("recovery_plan-nope", store=store)
     finally:
         PROGRAMME.reset(tok)
 

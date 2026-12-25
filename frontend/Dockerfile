@@ -9,8 +9,10 @@ FROM node:22-alpine AS build
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
-# SPORTLAUNCH_API_URL is read when the standalone server starts, so the
-# in-cluster value (http://api:8000) can be supplied at runtime.
+# Next.js bakes rewrite destinations at build time, so the API target must be
+# supplied as a build arg (compose passes http://api:8000).
+ARG SPORTLAUNCH_API_URL=http://127.0.0.1:8000
+ENV SPORTLAUNCH_API_URL=$SPORTLAUNCH_API_URL
 RUN npm run build
 
 FROM node:22-alpine AS run

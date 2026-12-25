@@ -21,6 +21,7 @@ REQUIREMENTS = {
     "teams_schedule": ("Correct teams and schedule", "tournament", True),
     "venue_confirmed": ("Confirmed venue", "venue", True),
     "venue_documents": ("Venue safety documentation", "venue", True),
+    "risk_assessment": ("Current human-approved risk assessment", "safety", True),
     "participant_eligibility": ("Participant eligibility and safeguarding",
                                 "safeguarding", True),
     "staffing": ("Required officials assigned and covered", "workforce", True),
@@ -33,7 +34,7 @@ REQUIREMENTS = {
     "equipment": ("Equipment availability", "procurement", False),
     "spending_approval": ("Applicable spending approval", "finance", False),
     "emergency_plan": ("Emergency plan and contacts", "safety", True),
-    "run_sheet": ("Valid run sheet", "operations", False),
+    "run_sheet": ("Valid run sheet", "operations", True),
 }
 
 PLACEHOLDERS = {"", "tbd", "tbc", "to be decided", "to be confirmed", "?",
@@ -151,11 +152,39 @@ def _age_eligible_on(store, p, tname, on_date):
 
 
 def _participant_cleared(store, p, tname, on_date=None):
-    if not (p.get("approved") and p.get("consent") == "verified"
-            and p.get("consent_verified_at") and p.get("dob_verified_at")):
+    # Guardian consent is required for every registered participant unless the
+    # record explicitly marks the participant as not requiring it (e.g. an
+    # adult self-consenting entrant).
+    consent_ok = p.get("consent") == "verified" and p.get("consent_verified_at")
+    if p.get("consent_required") is False:
+        consent_ok = True
+    if not (p.get("approved") and consent_ok and p.get("dob_verified_at")):
         return False
     day = on_date or _first_match_date(store, tname)
     return bool(day) and _age_eligible_on(store, p, tname, day)
+
+
+# Minimum roster sizes by sport when neither the tournament nor the team
+# configures one. Football requires seven players to start a match; cricket
+# requires eleven. These are the competition-rule floor, not a target.
+DEFAULT_MIN_ROSTER = {"football": 7, "cricket": 11}
+
+
+def _roster_min(ctx, team_name=None):
+    """Configured roster minimum: tournament record wins, then the team
+    record, then the sport default. Returns None only when explicitly
+    disabled (0/None configured values are ignored, not honoured)."""
+    trec = _tournament_rec(ctx["store"], ctx["tname"]) or {}
+    team_rec = next((t for t in ctx["teams"] if t.get("name") == team_name), {})
+    for rec in (trec, team_rec or {}):
+        for key in ("min_roster", "squad_size", "players_per_team", "min_players",
+                    "team_size"):
+            try:
+                if rec.get(key) is not None:
+                    return max(0, int(rec[key]))
+            except (TypeError, ValueError):
+                pass
+    return DEFAULT_MIN_ROSTER.get(ctx.get("sport") or "football", 1)
 
 
 # -- evidence helpers ---------------------------------------------------------
@@ -174,7 +203,7 @@ def _freshness(*timestamps, fresh_days=FRESH_DAYS):
 
 
 def _chk(key, ok, reason="", evidence=None, evidence_at=None, freshness=None,
-         action="", mandatory=None):
+         action="", mandatory=None, applicability=None):
     requirement, agent, mand = REQUIREMENTS[key]
     if mandatory is not None:
         mand = mandatory
@@ -184,6 +213,7 @@ def _chk(key, ok, reason="", evidence=None, evidence_at=None, freshness=None,
         "key": key,
         "requirement": requirement,
         "status": "pass" if ok else "fail",
+        "applicability": applicability or "applicable",
         "mandatory": mand,
         "reason": reason,
         "responsible_agent": agent,
@@ -199,6 +229,7 @@ def _chk(key, ok, reason="", evidence=None, evidence_at=None, freshness=None,
 
 def _ctx(store, tname):
     st = _s(store)
+    ctx_tid = _tid(store, tname)
     matches = sorted(_find(store, "match", tournament=tname),
                      key=lambda m: (m.get("date", ""), m.get("slot", 0), m["id"]))
     match_ids = {m["id"] for m in matches}
@@ -210,11 +241,14 @@ def _ctx(store, tname):
     return {
         "store": st,
         "tname": tname,
-        "tid": _tid(store, tname),
+        "tid": ctx_tid,
         "matches": matches,
         "match_ids": match_ids,
         "match_dates": match_dates,
         "bookings": bookings,
+        "risk_assessments": _find(store, "risk_assessment", tournament=tname),
+        "teams": [t for t in _find(store, "team")
+                  if t.get("tournament") == tname or t.get("tournament_id") == ctx_tid],
         "venue_docs": _find(store, "venue_doc", tournament=tname),
         "participants": _find(store, "participant", tournament=tname),
         "assignments": [a for a in _find(store, "assignment")
@@ -292,16 +326,48 @@ def _booking_covers_date(ctx, on_date):
 
 def _check_teams_schedule(ctx, m):
     problems = []
+    names = {}
     for side in ("team_a", "team_b"):
         name = (m.get(side) or "").strip()
+        names[side] = name
         if name.lower() in PLACEHOLDERS:
             problems.append(f"{side} is not a confirmed team ({name or 'empty'})")
+    ta, tb = names["team_a"], names["team_b"]
+    if ta and tb and ta.lower() != "" and ta.lower() == tb.lower():
+        problems.append("team_a and team_b are the same team")
+    # Both teams must be registered in THIS tournament — a name that merely
+    # appears on the fixture is not evidence of membership.
+    registered = {t.get("name") for t in ctx["teams"] if t.get("name")}
+    if not registered:
+        problems.append("tournament has no registered teams on file")
+    else:
+        for side, name in names.items():
+            if name and name.lower() not in PLACEHOLDERS and name not in registered:
+                problems.append(f"{side} '{name}' is not registered in this tournament")
     try:
-        date.fromisoformat(m.get("date") or "")
+        day = date.fromisoformat(m.get("date") or "")
     except ValueError:
+        day = None
         problems.append("match date is missing or invalid")
+    trec = _tournament_rec(ctx["store"], ctx["tname"]) or {}
+    for bound, label in ((trec.get("start_date"), "start"), (trec.get("end_date"), "end")):
+        if bound and day and ((label == "start" and day < date.fromisoformat(bound))
+                              or (label == "end" and day > date.fromisoformat(bound))):
+            problems.append(f"match date is outside the tournament {label} date {bound}")
     if m.get("status") in ("cancelled", "postponed"):
         problems.append(f"match status is {m.get('status')}")
+    # Fixture conflicts: the same team cannot play two matches at the same
+    # date and slot (simultaneous fixtures are impossible).
+    for side, name in names.items():
+        if not name or name.lower() in PLACEHOLDERS:
+            continue
+        for other in ctx["matches"]:
+            if other["id"] == m["id"] or other.get("status") == "cancelled":
+                continue
+            if other.get("date") == m.get("date") and other.get("slot") == m.get("slot") \
+                    and name in (other.get("team_a"), other.get("team_b")):
+                problems.append(f"{name} is double-booked: {m['id']} and {other['id']} "
+                                "are simultaneous")
     ok = not problems
     return _chk("teams_schedule", ok, "; ".join(problems),
                 evidence=m["id"], evidence_at=m.get("created"),
@@ -376,21 +442,83 @@ def _check_venue_docs(ctx, m):
                 action="Verify current venue safety documents for every required type.")
 
 
+def _check_risk_assessment(ctx, m):
+    """A current, completed, human-approved risk assessment must apply to this
+    match. 'Applicable' means the assessment is tournament-wide or explicitly
+    scoped to this match/date; approval means a human verified the
+    risk_assessment safety check (which stamps review_status='approved') and
+    the verification has not lapsed before the match date."""
+    applicable = []
+    for r in ctx["risk_assessments"]:
+        mids = r.get("match_ids") or []
+        dates = {r.get("on_date"), *(r.get("dates") or [])} - {None}
+        if mids and m["id"] not in mids:
+            continue
+        if dates and m.get("date") not in dates:
+            continue
+        applicable.append(r)
+    problems = []
+    if not applicable:
+        problems.append("no risk assessment recorded for this tournament/match")
+    else:
+        complete = [r for r in applicable if r.get("hazards")]
+        if not complete:
+            problems.append("risk assessment has no recorded hazards")
+        elif not any(r.get("review_status") == "approved" for r in complete):
+            problems.append("risk assessment is not human-approved")
+    verified = _safety_check_verified(ctx, "risk_assessment", m.get("date"))
+    if not verified:
+        problems.append("risk_assessment safety check is not human-verified "
+                        f"for {m.get('date') or 'the match date'}")
+    latest = max([*(r.get("approved_at") or r.get("created") or ""
+                    for r in applicable),
+                  *((verified or {}).get("verified_at") or "")], default="")
+    return _chk("risk_assessment", not problems, "; ".join(problems)
+                or "Risk assessment current and human-approved",
+                evidence=",".join(r["id"] for r in applicable[:3]) or None,
+                evidence_at=latest or None,
+                action="Record a structured risk assessment and have a human "
+                       "verify the risk_assessment safety check.")
+
+
 def _check_participants(ctx, m):
-    teams = {m.get("team_a"), m.get("team_b")} - PLACEHOLDERS - {None}
-    kids = [p for p in ctx["participants"]
-            if p.get("team") in teams or p.get("team_id") in teams]
-    if not kids:
+    """Each side's roster is validated independently: the team must have a
+    non-empty registered roster that meets the configured competition minimum,
+    and every registered participant must be cleared (approved, consent,
+    verified DOB, age-eligible) for THIS match date. An empty or incomplete
+    roster can never pass."""
+    teams = [t for t in dict.fromkeys(
+        [(m.get("team_a") or "").strip(), (m.get("team_b") or "").strip()])
+        if t and t.lower() not in PLACEHOLDERS]
+    if not teams:
         return _chk("participant_eligibility", False,
-                    "No verified participant roster for this match",
-                    action="Complete participant registration, age verification and safeguarding clearance.")
-    uncleared = [p["id"] for p in kids
-                 if not _participant_cleared(ctx["store"], p, ctx["tname"], m.get("date"))]
-    return _chk("participant_eligibility", not uncleared,
-                f"{len(uncleared)} participant(s) not cleared for {m.get('date')}" if uncleared
-                else "All rostered participants cleared for this match date",
-                evidence=",".join(p["id"] for p in kids[:5]) or None,
-                action="Complete guardian consent, age verification and approval for this match date.")
+                    "Match teams are unresolved; no roster can be verified",
+                    action="Confirm both teams before checking participant eligibility.")
+    problems = []
+    evidence_ids = []
+    for team in teams:
+        roster = [p for p in ctx["participants"]
+                  if p.get("team") == team or p.get("team_id") == team]
+        if not roster:
+            problems.append(f"{team}: no registered roster")
+            continue
+        minimum = _roster_min(ctx, team)
+        if minimum and len(roster) < minimum:
+            problems.append(f"{team}: roster has {len(roster)} registered "
+                            f"participant(s), minimum is {minimum}")
+        uncleared = [p["id"] for p in roster
+                     if not _participant_cleared(ctx["store"], p, ctx["tname"],
+                                                 m.get("date"))]
+        if uncleared:
+            problems.append(f"{team}: {len(uncleared)} participant(s) not "
+                            f"cleared for {m.get('date')}")
+        evidence_ids.extend(p["id"] for p in roster[:5])
+    ok = not problems
+    return _chk("participant_eligibility", ok, "; ".join(problems)
+                or "Both rosters registered and cleared for this match date",
+                evidence=",".join(evidence_ids) or None,
+                action="Complete registration, roster size, age verification, "
+                       "guardian consent and approval for both teams.")
 
 
 def _reply_covers(store, out_id, contact_id, on_date, role, tname):
@@ -453,10 +581,26 @@ def _covering_assignments(store, ctx, m):
             if a.get("status") == "assigned" and _usable_assignment(store, ctx, a, m)]
 
 
+def _simultaneous_conflicts(store, ctx):
+    """Contacts whose usable assignments cover two matches at the same date
+    and slot — one official cannot be in two places at once. Mirrors the
+    conflict detection in domain._staffing_gaps but only counts assignments
+    that are actually usable (verified availability + qualifications)."""
+    per_contact = {}
+    for om in ctx["matches"]:
+        for a in _covering_assignments(store, ctx, om):
+            key = (a.get("contact"), om.get("date"), om.get("slot"))
+            per_contact.setdefault(key, set()).add(om["id"])
+    return [f"{contact} is assigned to simultaneous matches "
+            f"{', '.join(sorted(ids))} on {d} slot {slot}"
+            for (contact, d, slot), ids in sorted(per_contact.items(), key=str)
+            if len(ids) > 1]
+
+
 def _check_staffing(store, ctx, m):
     roles = m.get("required_roles") or STAFFING.get(ctx["sport"], STAFFING["football"])["roles"]
     covering = _covering_assignments(store, ctx, m)
-    problems = []
+    problems = _simultaneous_conflicts(store, ctx)
     for role, need in roles.items():
         have = len({a["contact"] for a in covering if a.get("role") == role})
         if have < need:
@@ -676,7 +820,26 @@ def _equipment_problems(ctx, o, m):
     return problems
 
 
+def _equipment_requirement(ctx, m):
+    """Whether equipment is required for this match. Explicit flags on the
+    match or tournament win; otherwise the existence of linked procurement
+    orders means equipment was needed. Returns (required, reason)."""
+    trec = _tournament_rec(ctx["store"], ctx["tname"]) or {}
+    for src, label in ((m, "match"), (trec, "tournament")):
+        for key in ("equipment_required", "requires_equipment"):
+            v = src.get(key)
+            if v is True or (isinstance(v, str) and v.strip().lower() in ("true", "yes", "required")):
+                return True, f"equipment required by {label} record"
+            if v is False or (isinstance(v, str) and v.strip().lower() in ("false", "no", "none")):
+                return False, f"equipment explicitly not required by {label} record"
+    linked = [o for o in ctx["orders"] if _equipment_linked(ctx, o, m)]
+    if linked:
+        return True, "procurement orders are linked to this match/tournament"
+    return False, "no equipment requirement configured for this match"
+
+
 def _check_equipment(ctx, m):
+    required, why_required = _equipment_requirement(ctx, m)
     orders = [o for o in ctx["orders"]
               if o.get("status") in ("confirmed", "ordered", "in_transit", "delivered")
               and _equipment_linked(ctx, o, m)
@@ -688,12 +851,17 @@ def _check_equipment(ctx, m):
         if probs and (o.get("status") in ("confirmed", "ordered", "in_transit", "delivered")
                       or _equipment_linked(ctx, o, m)):
             problems.append(f"{o['id']}: {'; '.join(probs[:3])}")
+    if not required:
+        return _chk("equipment", True, f"Not applicable: {why_required}",
+                    applicability="not_applicable", mandatory=False,
+                    action="")
     return _chk("equipment", bool(ready),
-                f"{len(ready)} linked procurement order(s) ready" if ready
+                f"{len(ready)} linked procurement order(s) ready ({why_required})" if ready
                 else "No compatible equipment order ready" +
                      (f"; issues: {'; '.join(problems[:4])}" if problems else "; no orders on file"),
                 evidence=",".join(o["id"] for o in ready[:5]) or None,
                 evidence_at=max((o.get("created") or "" for o in ready), default="") or None,
+                mandatory=True,
                 action="Link a compatible order to this match with a delivery date on or before match day.")
 
 
@@ -705,10 +873,15 @@ def _check_spending(ctx, m):
                if a.get("decision") == "pending" and not a.get("superseded")
                and (a.get("tier") or 0) >= 3]
     pending_spend = [a for a in pending if a.get("tool") in SPEND_APPROVAL_TOOLS]
+    # Financial approval is mandatory only when a relevant expenditure exists:
+    # a recorded budget, commitments, spend-bearing orders or pending spend
+    # approvals. A programme with no money movement at all is not_applicable.
+    relevant = bool(ctx["budget"] or ctx["commitments"] or pending_spend
+                    or any((o.get("amount") or 0) > 0 for o in ctx["orders"]))
     problems = []
-    if not total:
+    if relevant and not total:
         problems.append("no programme budget recorded")
-    elif remaining < 0:
+    elif relevant and remaining < 0:
         problems.append(f"committed {committed} exceeds budget {total}")
     if committed and not total:
         problems.append("commitments exist without a recorded budget")
@@ -717,13 +890,24 @@ def _check_spending(ctx, m):
                         f"({', '.join(sorted({a.get('tool') for a in pending_spend}))})")
     ok = not problems
     reason = "; ".join(problems) if problems else (
-        f"Budget healthy (remaining {remaining:.0f})" if total else "No budget recorded")
+        f"Budget healthy (remaining {remaining:.0f})" if total
+        else "No budget recorded")
     other_pending = len(pending) - len(pending_spend)
     if other_pending:
         reason += f"; {other_pending} non-financial approval(s) still pending"
-    return _chk("spending_approval", ok, reason,
-                evidence=",".join(a["id"] for a in pending_spend[:5]) or None,
-                action="Record the budget, resolve pending financial approvals and reduce overspending.")
+    if not relevant:
+        return _chk("spending_approval", True,
+                    "Not applicable: no budget, commitments, orders or pending "
+                    "financial approvals", applicability="not_applicable",
+                    mandatory=False, action="")
+    chk = _chk("spending_approval", ok, reason,
+               evidence=",".join(a["id"] for a in pending_spend[:5]) or None,
+               mandatory=True,
+               action="Record the budget, resolve pending financial approvals and reduce overspending.")
+    if ok and other_pending:
+        # Pending non-financial approvals are warnings, not blockers.
+        chk["warning"] = True
+    return chk
 
 
 EMERGENCY_PLAN_FIELDS = ("location", "entrance", "coordinator", "first_aid_contact",
@@ -865,77 +1049,34 @@ def _check_run_sheet(ctx, m):
                 action="Re-validate safety and generate a fresh run sheet for this match.")
 
 
+def _evidence_parts(store, ctx):
+    """Single source of truth for the safety digest inputs — delegates to
+    ``domain._evidence_parts`` so the live store and rehearsal snapshots
+    compute byte-identical digests."""
+    from ..tools import domain as _domain
+    return _domain._evidence_parts(ctx["store"], ctx["tname"], ctx["tid"])
+
+
 def _fingerprint(store=None, ctx=None):
-    """Byte-for-byte mirror of domain._fingerprint so stored sign-off
-    fingerprints compare equal. Uses the domain's exact record filters."""
+    """Material safety fingerprint: same evidence parts as the assessment
+    version under its own digest label (see domain._fingerprint)."""
     if ctx is None:
         return ""
-    import hashlib, json
     from ..policy import _digest
-    st = ctx["store"]
-    tname = ctx["tname"]
-    match_dates = {m["date"] for m in ctx["matches"] if m.get("date")}
-    bookings = sorted((b["id"], b.get("venue"), b.get("date"), b.get("status"), b.get("amount"))
-                      for b in st.find("booking")
-                      if b.get("tournament") == tname
-                      or (not b.get("tournament") and b.get("date") in match_dates))
-    venue_ids = {b[1] for b in bookings if b[1]}
-    venues = sorted((v["id"], v.get("name"), v.get("stage"))
-                    for v in st.find("venue") if v["id"] in venue_ids)
-    matches = sorted((m["id"], m.get("date"), m.get("stage"), m.get("team_a"), m.get("team_b"))
-                     for m in ctx["matches"])
-    return _digest("fingerprint", tname, matches, venues, bookings)
-
-
-def _sorted_records(records):
-    return sorted(records, key=lambda r: r.get("id", ""))
+    return _digest("fingerprint", ctx["tname"], _evidence_parts(store, ctx))
 
 
 def _assessment_version(store=None, ctx=None):
-    """Store-param mirror of ``domain._assessment_version``: a canonical digest
-    of every piece of tournament safety evidence. Any material change — new
-    incident, booking, credential, document, forecast, plan, contact, staffing
-    or safeguarding record — yields a different version, so stale sign-offs and
-    run sheets stop counting. Uses the tournament's resolved name as the digest
-    key, matching the domain function when it is called with the canonical name.
-    """
+    """Assessment version over the same evidence parts (see
+    domain._assessment_version). Any material change to risk assessment,
+    venue, documents, bookings, staffing, credentials, availability,
+    participants, consent, medical, weather, emergency, equipment, teams,
+    contacts or active disruptions yields a new version and stale
+    sign-offs/run sheets stop counting."""
     if ctx is None:
         return ""
     from ..policy import _digest
-    st = ctx["store"]
-    tname = ctx["tname"]
-    match_ids = {m["id"] for m in st.find("match", tournament=tname)}
-    match_dates = {m["date"] for m in st.find("match", tournament=tname)}
-    med_bookings = _sorted_records([b for b in st.find("medical_booking")
-                                    if b.get("tournament") == tname])
-    med_booking_ids = {b["id"] for b in med_bookings}
-    venue_bookings = _sorted_records([b for b in st.find("booking")
-                                      if b.get("tournament") == tname
-                                      or (not b.get("tournament")
-                                          and b.get("date") in match_dates)])
-    venue_ids = {b.get("venue") for b in venue_bookings if b.get("venue")}
-    parts = {
-        "matches": _sorted_records(st.find("match", tournament=tname)),
-        "venues": _sorted_records([v for v in st.find("venue") if v["id"] in venue_ids]),
-        "venue_bookings": venue_bookings,
-        "risk_assessments": _sorted_records(st.find("risk_assessment", tournament=tname)),
-        "safety_checks": _sorted_records(st.find("safety", tournament=tname)),
-        "medical_quotes": _sorted_records([q for q in st.find("medical_quote")
-                                           if q.get("tournament") == tname]),
-        "medical_bookings": med_bookings,
-        "medical_credentials": _sorted_records([c for c in st.find("medical_credential")
-                                                if c.get("booking") in med_booking_ids]),
-        "venue_documents": _sorted_records(st.find("venue_doc", tournament=tname)),
-        "weather": _sorted_records(st.find("weather_check", tournament=tname)),
-        "weather_decisions": _sorted_records(st.find("weather_decision", tournament=tname)),
-        "emergency_plans": _sorted_records(st.find("emergency_plan", tournament=tname)),
-        "emergency_contacts": _sorted_records(st.find("emergency_contacts", tournament=tname)),
-        "incidents": _sorted_records(st.find("incident", tournament=tname)),
-        "staffing": _sorted_records([a for a in st.find("assignment")
-                                     if a.get("tournament") == tname or a.get("match") in match_ids]),
-        "participants": _sorted_records(st.find("participant", tournament=tname)),
-    }
-    return _digest("assessment", tname, parts)
+    return _digest("assessment", ctx["tname"], _evidence_parts(store, ctx))
 
 
 def match_checks(store, ctx, m, live_mode=None):
@@ -947,6 +1088,7 @@ def match_checks(store, ctx, m, live_mode=None):
     checks.append(_check_teams_schedule(ctx, m))
     checks.append(_check_venue(ctx, m))
     checks.append(_check_venue_docs(ctx, m))
+    checks.append(_check_risk_assessment(ctx, m))
     checks.append(_check_participants(ctx, m))
     checks.extend(_check_staffing(store, ctx, m))
     checks.extend(_check_staffing_qualification(store, ctx, m))
@@ -959,10 +1101,21 @@ def match_checks(store, ctx, m, live_mode=None):
     return checks
 
 
+def _warnings(checks):
+    """Non-blocking warnings: a check that passes but rests on stale evidence,
+    or that explicitly flags a warning (e.g. pending non-financial
+    approvals)."""
+    return [c for c in checks
+            if c["status"] == "pass"
+            and (c.get("evidence_freshness") == "stale" or c.get("warning"))]
+
+
 def _rollup(checks):
+    # A score never overrides a hard blocker: any failed mandatory
+    # requirement is NO_GO regardless of everything else.
     if any(c["mandatory"] and c["status"] == "fail" for c in checks):
         return "NO_GO"
-    if any(c["status"] == "fail" for c in checks):
+    if any(c["status"] == "fail" for c in checks) or _warnings(checks):
         return "AT_RISK"
     return "GO"
 

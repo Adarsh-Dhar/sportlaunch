@@ -1,4 +1,4 @@
-import { defineConfig } from "@playwright/test";
+import { defineConfig, devices } from "@playwright/test";
 
 /**
  * E2E tests run against the dev stack:
@@ -18,4 +18,9 @@ export default defineConfig({
     trace: "retain-on-failure",
   },
   globalSetup: "./e2e/global-setup.ts",
+  projects: [
+    { name: "chromium", use: { ...devices["Desktop Chrome"] } },
+    // Mobile smoke coverage: core workspace pages at phone viewport.
+    { name: "mobile", testMatch: "smoke.spec.ts", use: { ...devices["Pixel 7"] } },
+  ],
 });

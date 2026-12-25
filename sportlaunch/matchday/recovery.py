@@ -92,6 +92,30 @@ def _has_availability_reply(store, contact_id, on_date, role, tname):
     return ""
 
 
+def _official_double_booked(store, contact_id, on_date, match_id, tname):
+    """True when `contact_id` already holds an active assignment covering a
+    DIFFERENT match at the same date and slot (or, for a date-wide shift, any
+    match that day). One official cannot be in two places at once."""
+    matches = _find(store, "match", tournament=tname)
+    by_id = {m["id"]: m for m in matches}
+    target = by_id.get(match_id or "")
+    for a in _find(store, "assignment"):
+        if a.get("status") != "assigned" or a.get("contact") != contact_id:
+            continue
+        if a.get("match"):
+            covered = [by_id[a["match"]]] if a["match"] in by_id else []
+        else:
+            covered = [m for m in matches
+                       if m.get("date") == a.get("date")
+                       and (not a.get("tournament") or a.get("tournament") == tname)]
+        for om in covered:
+            if om.get("date") != on_date or om["id"] == (match_id or ""):
+                continue
+            if target is None or om.get("slot") == target.get("slot"):
+                return True
+    return False
+
+
 def _replacement_candidates(store, role, on_date, tname, exclude_contact=""):
     """Contacts that satisfy qualification AND availability for the shift."""
     out = []
@@ -184,7 +208,9 @@ def _plan_official_unavailable(store, d, fields):
     candidates_by_shift = {}
     for (dt, r, mid), tn in needed.items():
         cands = _replacement_candidates(store, r, dt, tn, exclude_contact=contact)
-        eligible = [c for c in cands if c["eligible"]]
+        eligible = [c for c in cands
+                    if c["eligible"]
+                    and not _official_double_booked(store, c["contact_id"], dt, mid, tn)]
         candidates_by_shift[(dt, r, mid)] = {"all": cands, "eligible": eligible}
 
     # Alternative 1: direct replacement where a fully eligible candidate exists
@@ -533,9 +559,14 @@ def _exec_assign_replacement(store, a, ctx):
     if not ok:
         return {"ok": False, "status": "blocked", "error": f"replacement not qualified: {why}"}
     avail = a.get("evidence") or _has_availability_reply(store, contact_id, on_date, role, tname)
-    if not avail:
+    ev = _get(store, avail) if avail else None
+    if not ev or ev.get("direction") != "in" \
+            or not _reply_confirms_availability(ev):
         return {"ok": False, "status": "blocked",
-                "error": "no availability evidence for this contact/date/role"}
+                "error": "availability evidence missing or no longer confirms availability"}
+    if _official_double_booked(store, contact_id, on_date, a.get("match_id"), tname):
+        return {"ok": False, "status": "blocked",
+                "error": "replacement is already assigned to a simultaneous match"}
     rec = store.add("assignment", id=rid, contact=contact_id, date=on_date, role=role,
                     tournament=tname, tournament_id=_tid(store, tname),
                     match=a.get("match_id") or "", status="assigned",
