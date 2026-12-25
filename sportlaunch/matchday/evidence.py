@@ -8,10 +8,15 @@ exported file can be checked for later tampering.
 """
 import hashlib
 import json
+from datetime import date
 
 from ..runtime import RT
 from ..store import now
-from .readiness import _find, _get, _s, _tname, _tid, _participant_cleared, _ctx
+from ..tools.domain import STAFFING, _reply_confirms_availability
+from .readiness import (_find, _get, _s, _tname, _tid, _participant_cleared,
+                        _ctx, _assessment_version, _credential_valid_on,
+                        _reply_covers, _sport)
+from .portal import _verified_score
 
 VERIFIED = "verified"
 PROVISIONAL = "provisional"
@@ -30,6 +35,63 @@ def _section(title, items, missing_notes=None):
         counts[i["status"]] = counts.get(i["status"], 0) + 1
     return {"title": title, "items": items, "counts": counts,
             "missing": missing_notes or [i["label"] for i in items if i["status"] == MISSING]}
+
+
+def _ctx_for(st, tname, cache):
+    """Lazily built readiness context per tournament name (for version and
+    staffing checks). Returns None when the tournament can't be resolved."""
+    if tname not in cache:
+        try:
+            cache[tname] = _ctx(st, tname) if tname else None
+        except Exception:
+            cache[tname] = None
+    return cache[tname]
+
+
+def _assignment_verified(st, ctx, a):
+    """An assignment is verified evidence of cover only when the stored
+    availability reply actually confirms availability for this person, date
+    and role, and — for sport-qualified roles — the contact's qualification
+    is human-verified with a credential valid on the shift date. Mirrors the
+    readiness staffing rules; a bare evidence id is not enough."""
+    if a.get("status") != "assigned" or not a.get("evidence"):
+        return False
+    ev = _get(st, a.get("evidence"))
+    if not ev or ev.get("direction") != "in":
+        return False
+    if not _reply_confirms_availability(ev):
+        return False
+    tname = a.get("tournament") or (ctx or {}).get("tname") or ""
+    if not _reply_covers(st, ev.get("reply_to_interaction_id"),
+                         a.get("contact"), a.get("date"), a.get("role"), tname):
+        return False
+    qualified = set((STAFFING.get((ctx or {}).get("sport") or _sport(st),
+                                  STAFFING["football"])["qualified_roles"]))
+    if a.get("role") in qualified:
+        contact = _get(st, a.get("contact") or "")
+        if not contact or a["role"] not in (contact.get("qualified_roles") or []):
+            return False
+        if contact.get("qualification_verified_by") != "human":
+            return False
+        if not _credential_valid_on(st, a.get("contact"), a.get("role"),
+                                    a.get("date")):
+            return False
+    return True
+
+
+def _signoff_current(st, s, cache):
+    """A sign-off counts as verified evidence only while it is neither
+    invalidated nor stale: its stored assessment_version must equal the
+    version recomputed from the tournament's CURRENT safety evidence."""
+    if s.get("invalidated") or s.get("approved_by") != "human":
+        return False
+    tname = s.get("tournament") or ""
+    if not tname or not s.get("assessment_version"):
+        return False
+    ctx = _ctx_for(st, tname, cache)
+    if ctx is None:
+        return False
+    return s.get("assessment_version") == _assessment_version(ctx=ctx)
 
 
 def build_evidence_pack(store=None, tournament=None, generated_by=""):
@@ -52,11 +114,14 @@ def build_evidence_pack(store=None, tournament=None, generated_by=""):
     sections = {}
 
     # -- programme details -----------------------------------------------------
+    # A stored record is not independent verification: programme and
+    # tournament metadata are self-declared, so they are PROVISIONAL.
     items = []
     for p in programmes[:1]:
-        items.append(_item("programme", p["id"], p.get("goal") or p["id"], VERIFIED,
+        items.append(_item("programme", p["id"], p.get("goal") or p["id"], PROVISIONAL,
                            {"goal": p.get("goal"), "budget": p.get("budget"),
-                            "mode": p.get("mode"), "status": p.get("status")},
+                            "mode": p.get("mode"), "status": p.get("status"),
+                            "note": "Self-declared programme record; not independently verified."},
                            p.get("created")))
     if not items:
         items.append(_item("programme", "", "Programme record", MISSING))
@@ -64,9 +129,11 @@ def build_evidence_pack(store=None, tournament=None, generated_by=""):
 
     # -- tournaments -------------------------------------------------------------
     items = [_item("tournament", t["id"], t.get("name") or t.get("canonical_name") or t["id"],
-                   VERIFIED, {"start_date": t.get("start_date"),
-                               "end_date": t.get("end_date"),
-                               "status": t.get("status")}, t.get("created"))
+                   PROVISIONAL, {"start_date": t.get("start_date"),
+                                 "end_date": t.get("end_date"),
+                                 "status": t.get("status"),
+                                 "note": "Self-declared tournament record; not independently verified."},
+                   t.get("created"))
              for t in tournaments]
     if not items:
         items.append(_item("tournament", "", "Tournament record", MISSING))
@@ -76,17 +143,28 @@ def build_evidence_pack(store=None, tournament=None, generated_by=""):
                                            for t in tournaments} - {None})
 
     # -- venue confirmations -----------------------------------------------------
+    # "confirmed" alone is not proof: verified requires the human confirmation
+    # markers (confirmed_by/confirmed_at) AND the stored reply evidence.
     items = []
     for b in _find(st, "booking"):
         if tname and b.get("tournament") not in (tname, None, ""):
             continue
-        status = VERIFIED if b.get("status") == "confirmed" else (
-            PROVISIONAL if b.get("status") in ("requested", "hold_requested") else MISSING)
+        human_ok = bool(b.get("confirmed_by") == "human" and b.get("confirmed_at")
+                        and b.get("evidence"))
+        status = (VERIFIED if b.get("status") == "confirmed" and human_ok
+                  else PROVISIONAL if b.get("status") in ("confirmed", "requested",
+                                                         "hold_requested")
+                  else MISSING)
         items.append(_item("booking", b["id"],
                            f"Venue booking {b.get('venue') or ''} on {b.get('date') or ''}".strip(),
                            status, {"venue": b.get("venue"), "date": b.get("date"),
                                     "dates": b.get("dates"), "amount": b.get("amount"),
-                                    "status": b.get("status")}, b.get("created")))
+                                    "status": b.get("status"),
+                                    "confirmed_by": b.get("confirmed_by"),
+                                    "has_reply_evidence": bool(b.get("evidence")),
+                                    "note": ("" if status == VERIFIED else
+                                             "Status alone is not confirmation; human confirmation and reply evidence required.")},
+                           b.get("confirmed_at") or b.get("created")))
     if not items:
         items.append(_item("booking", "", "Venue confirmation", MISSING,
                            {"note": "No venue bookings recorded"}))
@@ -97,10 +175,7 @@ def build_evidence_pack(store=None, tournament=None, generated_by=""):
     for m in _find(st, "match"):
         if tname and m.get("tournament") != tname and m.get("tournament_id") != tid:
             continue
-        verified_score = (m.get("status") == "completed"
-                          and m.get("result_source") != "simulated"
-                          and not m.get("result_pending_verification")
-                          and _find(st, "result_verification", match=m["id"]))
+        verified_score = _verified_score(m, st)
         status = VERIFIED if verified_score else (
             SIMULATED if m.get("result_source") == "simulated" else PROVISIONAL)
         items.append(_item("match", m["id"],
@@ -116,18 +191,31 @@ def build_evidence_pack(store=None, tournament=None, generated_by=""):
     sections["schedule"] = _section("Tournament schedule and results", items)
 
     # -- workforce ------------------------------------------------------------------
+    # Verified only when the availability reply actually confirms cover and
+    # qualified-role credentials check out — an evidence id alone is not proof.
+    ctx_cache = {}
     items = []
     for a in _find(st, "assignment"):
         if tname and a.get("tournament") not in (tname, None, "") and a.get("match") not in {
                 m["id"] for m in _find(st, "match", tournament=tname)}:
             continue
-        status = VERIFIED if a.get("status") == "assigned" and a.get("evidence") else PROVISIONAL
+        atname = a.get("tournament") or ""
+        if not atname and a.get("match"):
+            mm = _get(st, a["match"]) or {}
+            atname = mm.get("tournament") or ""
+        ctx = _ctx_for(st, atname or tname or "", ctx_cache)
+        ok = _assignment_verified(st, ctx, a)
+        status = VERIFIED if ok else (
+            PROVISIONAL if a.get("status") == "assigned" else MISSING)
         items.append(_item("assignment", a["id"],
                            f"{a.get('role')} on {a.get('date')} ({a.get('contact')})",
                            status, {"role": a.get("role"), "date": a.get("date"),
                                     "contact": a.get("contact"), "match": a.get("match"),
                                     "status": a.get("status"),
-                                    "evidence": a.get("evidence")}, a.get("created")))
+                                    "evidence": a.get("evidence"),
+                                    "note": ("" if ok else
+                                             "Assignment recorded but availability/qualification evidence is incomplete.")},
+                           a.get("created")))
     if not items:
         items.append(_item("assignment", "", "Workforce assignments", MISSING))
     sections["workforce"] = _section("Workforce assignments", items)
@@ -149,64 +237,97 @@ def build_evidence_pack(store=None, tournament=None, generated_by=""):
                                             [_item("participant_summary", "", "Participants", MISSING)])
 
     # -- medical verification ---------------------------------------------------------
+    # Verified requires: human-confirmed booking, human-verified credentials
+    # flag, reply evidence, and every linked credential verified by a human
+    # and unexpired on the coverage date.
     items = []
     med_ids = set()
     for b in _find(st, "medical_booking"):
         if tname and b.get("tournament") not in (tname, None, ""):
             continue
         med_ids.add(b["id"])
+        on_date = b.get("on_date") or ""
         creds = _find(st, "medical_credential", booking=b["id"])
-        cred_ok = bool(creds) and all(c.get("verified") for c in creds)
-        status = (VERIFIED if b.get("status") == "confirmed" and cred_ok
-                  else PROVISIONAL if b.get("status") == "confirmed" else MISSING)
+        creds_ok = bool(creds) and all(
+            c.get("verified") and c.get("verified_by") == "human"
+            and (not c.get("expires_at") or c["expires_at"] >= on_date)
+            for c in creds)
+        ok = (b.get("status") == "confirmed" and b.get("human_confirmed")
+              and b.get("credentials_verified") and b.get("evidence") and creds_ok)
+        status = VERIFIED if ok else (
+            PROVISIONAL if b.get("status") == "confirmed" else MISSING)
         items.append(_item("medical_booking", b["id"],
                            f"Medical cover {b.get('provider')} on {b.get('on_date')}",
                            status, {"provider": b.get("provider"), "on_date": b.get("on_date"),
                                     "coverage": b.get("coverage"), "status": b.get("status"),
-                                    "credentials_verified": b.get("credentials_verified"),
-                                    "credential_count": len(creds)}, b.get("created")))
+                                    "human_confirmed": bool(b.get("human_confirmed")),
+                                    "credentials_verified": bool(b.get("credentials_verified")),
+                                    "has_reply_evidence": bool(b.get("evidence")),
+                                    "credential_count": len(creds),
+                                    "credentials_current": creds_ok},
+                           b.get("created")))
     for c in _find(st, "medical_credential"):
         if c.get("booking") in med_ids:
             continue
+        today = date.today().isoformat()
+        cred_ok = bool(c.get("verified") and c.get("verified_by") == "human"
+                       and (not c.get("expires_at") or c["expires_at"] >= today))
         items.append(_item("medical_credential", c["id"],
                            f"Medical credential {c.get('document') or c['id']}",
-                           VERIFIED if c.get("verified") else PROVISIONAL,
+                           VERIFIED if cred_ok else PROVISIONAL,
                            {"document": c.get("document"), "verified": c.get("verified"),
+                            "verified_by": c.get("verified_by"),
                             "expires_at": c.get("expires_at")}, c.get("created")))
     if not items:
         items.append(_item("medical_booking", "", "Medical verification", MISSING))
     sections["medical"] = _section("Medical verification", items)
 
     # -- safety sign-off ----------------------------------------------------------------
+    # Verified only while the sign-off is current: not invalidated, human
+    # approved, and its assessment_version still matches the tournament's
+    # recomputed safety-evidence version.
     items = []
+    ctx_cache = {}
     for s in _find(st, "signoff"):
         if tname and s.get("tournament") not in (tname, None, ""):
             continue
-        status = (VERIFIED if not s.get("invalidated") else MISSING)
+        current = _signoff_current(st, s, ctx_cache)
+        status = VERIFIED if current else (
+            PROVISIONAL if not s.get("invalidated") else MISSING)
         items.append(_item("signoff", s["id"],
                            f"Safety sign-off for {s.get('tournament')} on {s.get('event_date')}",
                            status, {"event_date": s.get("event_date"),
                                     "approved_by": s.get("approved_by"),
+                                    "current_assessment": current,
                                     "invalidated": bool(s.get("invalidated")),
                                     "invalidated_reason": s.get("invalidated_reason"),
-                                    "assessment_version": s.get("assessment_version")},
+                                    "assessment_version": s.get("assessment_version"),
+                                    "note": ("" if current else
+                                             "Sign-off is stale or invalidated; safety evidence has changed since.")},
                            s.get("approved_at") or s.get("created")))
     if not items:
         items.append(_item("signoff", "", "Safety sign-off", MISSING))
     sections["safety_signoff"] = _section("Safety sign-off", items)
 
     # -- finance -------------------------------------------------------------------------
+    # A commitment records intent, not settled expenditure; an invoice is only
+    # verified once payment has actually been executed against it.
     items = []
     for c in _find(st, "commitment"):
         items.append(_item("commitment", c["id"], f"Commitment {c.get('label')}",
-                           VERIFIED, {"label": c.get("label"), "amount": c.get("amount"),
-                                      "source_type": c.get("source_type"),
-                                      "source_id": c.get("source_id")}, c.get("created")))
+                           PROVISIONAL, {"label": c.get("label"), "amount": c.get("amount"),
+                                         "source_type": c.get("source_type"),
+                                         "source_id": c.get("source_id"),
+                                         "note": "Recorded commitment; settlement evidenced on the linked invoice/order."},
+                           c.get("created")))
     for i in _find(st, "invoice"):
+        paid = bool(i.get("paid"))
         items.append(_item("invoice", i["id"], f"Invoice {i.get('supplier') or i['id']}",
-                           VERIFIED if i.get("matches") is not False else PROVISIONAL,
+                           VERIFIED if paid else PROVISIONAL,
                            {"supplier": i.get("supplier"), "amount": i.get("amount"),
-                            "matches": i.get("matches"), "status": i.get("status")},
+                            "matches": i.get("matches"), "status": i.get("status"),
+                            "paid": paid,
+                            "note": "" if paid else "Invoice recorded but not yet paid."},
                            i.get("created")))
     if not items:
         items.append(_item("commitment", "", "Expenditure and commitments", MISSING))
@@ -218,12 +339,18 @@ def build_evidence_pack(store=None, tournament=None, generated_by=""):
         for o in _find(st, k):
             if tname and o.get("tournament") not in (tname, None, ""):
                 continue
-            status = VERIFIED if o.get("status") in ("delivered", "confirmed") else PROVISIONAL
+            delivered = (o.get("status") == "delivered" and o.get("delivered_at")
+                         and (o.get("delivery_note") or o.get("receipt")))
+            status = VERIFIED if delivered else PROVISIONAL
             items.append(_item(k, o["id"],
                                f"Order {o.get('supplier') or ''} {o.get('items') or ''}".strip(),
                                status, {"supplier": o.get("supplier"), "items": o.get("items"),
-                                        "amount": o.get("amount"), "status": o.get("status")},
-                               o.get("created")))
+                                        "amount": o.get("amount"), "status": o.get("status"),
+                                        "delivered_at": o.get("delivered_at"),
+                                        "delivery_note": o.get("delivery_note"),
+                                        "note": ("" if delivered else
+                                                 "Order confirmed/placed is not delivery; receipt evidence required.")},
+                               o.get("delivered_at") or o.get("created")))
     if not items:
         items.append(_item("order", "", "Procurement confirmations", MISSING))
     sections["procurement"] = _section("Procurement confirmations", items)
@@ -269,10 +396,7 @@ def build_evidence_pack(store=None, tournament=None, generated_by=""):
     # -- impact metrics -----------------------------------------------------------------------------------
     completed = [m for m in _find(st, "match")
                  if (not tname or m.get("tournament") == tname or m.get("tournament_id") == tid)
-                 and m.get("status") == "completed"
-                 and m.get("result_source") != "simulated"
-                 and not m.get("result_pending_verification")
-                 and _find(st, "result_verification", match=m["id"])]
+                 and _verified_score(m, st)]
     approved_kids = [p for p in _find(st, "participant")
                      if (not tname or p.get("tournament") == tname)
                      and p.get("approved")]
@@ -309,3 +433,42 @@ def build_evidence_pack(store=None, tournament=None, generated_by=""):
     canonical = json.dumps(pack, sort_keys=True, default=str)
     pack["content_sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return pack
+
+
+def build_event_report(pack):
+    """Human-readable Markdown event report rendered from an evidence pack.
+    Every section leads with its verified/provisional/simulated/missing
+    counts so gaps are visible at a glance, followed by the item detail."""
+    lines = [
+        f"# Event Report — {pack.get('tournament') or 'Programme'}",
+        "",
+        f"- Generated: {pack.get('generated_at')}",
+        f"- Generated by: {pack.get('generated_by') or 'system'}",
+        f"- Programme: {pack.get('programme_id') or 'n/a'}",
+        f"- Pack fingerprint (SHA-256): `{pack.get('content_sha256') or 'n/a'}`",
+        "",
+        "## Legend",
+        "",
+    ]
+    for status, meaning in (pack.get("legend") or {}).items():
+        lines.append(f"- **{status}** — {meaning}")
+    lines.append("")
+    for key, sec in (pack.get("sections") or {}).items():
+        counts = sec.get("counts") or {}
+        tally = ", ".join(f"{n} {s}" for s, n in counts.items() if n) or "0 items"
+        lines += [f"## {sec.get('title') or key}", "", f"_{tally}_", ""]
+        missing = sec.get("missing") or []
+        if missing:
+            lines.append("Missing evidence:")
+            lines += [f"- {m}" for m in missing[:20]]
+            lines.append("")
+        for it in (sec.get("items") or [])[:100]:
+            detail = it.get("detail") or {}
+            note = detail.get("note")
+            suffix = f" — {note}" if note else ""
+            lines.append(f"- [{it.get('status')}] {it.get('label')}{suffix}")
+        items = sec.get("items") or []
+        if len(items) > 100:
+            lines.append(f"- … and {len(items) - 100} more (see JSON export)")
+        lines.append("")
+    return "\n".join(lines)

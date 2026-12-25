@@ -228,6 +228,60 @@ def test_matchday_mutations_require_operations(client):
     assert c.get(f"/api/v1/programmes/{pid}/evidence-pack").status_code == 403
 
 
+def test_every_management_route_requires_a_capability(client):
+    """A member with no capabilities must be refused (403) on EVERY write
+    route in the management router — proven by iterating the router itself,
+    so newly added routes are covered automatically."""
+    from sportlaunch.api.routers import management
+
+    c, store = client
+    tenant = authn.create_tenant(store, "Club A")
+    user = _member(store, tenant["id"])
+    pid = _seed_sensitive(store, tenant["id"])
+    _login(c, user["email"])
+
+    checked = []
+    for route in management.router.routes:
+        for method in route.methods or set():
+            if method not in ("POST", "PATCH", "PUT", "DELETE"):
+                continue
+            path = route.path
+            for param in route.param_convertors:
+                path = path.replace("{" + param + "}", "x")
+            path = path.replace("{pid}", pid)
+            r = c.request(method, f"/api/v1{path}", json={})
+            assert r.status_code == 403, \
+                f"{method} {path} returned {r.status_code}: {r.text[:200]}"
+            checked.append(f"{method} {path}")
+    # sanity: the router has a real surface, not a vacuous pass
+    assert len(checked) >= 40, f"only {len(checked)} routes checked"
+
+
+def test_sensitive_participant_writes_require_safeguarding(client):
+    """Age checks and consent actions expose DOB/guardian data — they must
+    require safeguarding, not merely the general participants capability."""
+    c, store = client
+    tenant = authn.create_tenant(store, "Club A")
+    user = _member(store, tenant["id"], capabilities=["participants"])
+    pid = _seed_sensitive(store, tenant["id"])
+    part_id = store.find("participant")[0]["id"]
+    _login(c, user["email"])
+
+    for suffix, body in (
+            ("age-check", {"on_date": "2027-01-01"}),
+            ("consent-request", {"message": "please consent"}),
+            ("record-consent", {"evidence_id": "ev-1"})):
+        r = c.post(f"/api/v1/programmes/{pid}/participants/{part_id}/{suffix}",
+                   json=body)
+        assert r.status_code == 403, f"{suffix}: {r.status_code} {r.text[:200]}"
+
+    # ...while ordinary participant registration stays under 'participants'.
+    r = c.post(f"/api/v1/programmes/{pid}/participants",
+               json={"synthetic_name": "P Two", "dob": "2014-05-05",
+                     "team": "U12", "guardian_contact_id": "c"})
+    assert r.status_code != 403, r.text
+
+
 def test_approval_decision_requires_domain_capability(client):
     c, store = client
     tenant = authn.create_tenant(store, "Club A")

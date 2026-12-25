@@ -26,7 +26,7 @@ interface PublicTournament {
   status?: string;
   venues?: { name: string; city?: string; dates?: string[] }[];
   fixtures: PublicMatch[];
-  groups?: string[];
+  groups?: { name: string; teams: string[] }[];
   standings?: { team: string; played: number; won: number; drawn: number; lost: number; points: number; for: number; against: number }[];
 }
 
@@ -69,6 +69,22 @@ export default function PublicTournamentPage() {
               <li key={v.name}>{v.name}{v.city ? ` — ${v.city}` : ""}{v.dates?.length ? ` (${v.dates.join(", ")})` : ""}</li>
             ))}
           </ul>
+        </CardContent></Card>
+      )}
+
+      {(t.groups ?? []).length > 0 && (
+        <Card><CardContent className="p-4">
+          <p className="mb-2 text-sm font-semibold text-slate-800">Groups</p>
+          <div className="grid gap-3 sm:grid-cols-2">
+            {(t.groups ?? []).map((g) => (
+              <div key={g.name}>
+                <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">{g.name}</p>
+                <ul className="mt-1 space-y-0.5 text-sm text-slate-600">
+                  {g.teams.map((team) => <li key={team}>{team}</li>)}
+                </ul>
+              </div>
+            ))}
+          </div>
         </CardContent></Card>
       )}
 

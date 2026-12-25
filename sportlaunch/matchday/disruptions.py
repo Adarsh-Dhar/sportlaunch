@@ -171,6 +171,7 @@ def report_disruption(kind, store=None, reported_by="human", **fields):
         existing = [d for d in _find(st, "disruption")
                     if d.get("scenario") == kind and d.get("dedupe_key") == dedupe]
         if existing:
+            _reflect_on_records(st, kind, fields, existing[-1])
             return {**existing[-1], "deduplicated": True}
     matches, tournaments, downstream = _affected_matches(st, kind, fields)
     rec = st.add(
@@ -195,7 +196,58 @@ def report_disruption(kind, store=None, reported_by="human", **fields):
                description=f"Disruption {rec['label']}: {rec['description']}",
                severity="critical", status="open", resolved=False,
                disruption_id=rec["id"], task="")
+    # Reflect the reported reality on the primary artefact so readiness cannot
+    # show GO against a booking/cover/assignment the operator says is gone.
+    # This records what happened; it does NOT perform recovery.
+    _reflect_on_records(st, kind, fields, rec)
     return rec
+
+
+def _reflect_on_records(st, kind, fields, rec):
+    """Idempotently mark the disrupted artefact so dependent checks fail."""
+    stamp = now()
+    if kind == "venue_cancelled" and fields.get("booking_id"):
+        b = _get(st, fields["booking_id"])
+        if b and b.get("status") not in ("cancelled",):
+            st.update(b["id"], status="cancelled",
+                      cancel_reason=f"venue cancelled ({rec['id']})",
+                      cancelled_at=stamp, disruption_id=rec["id"])
+    elif kind == "medical_cancelled" and fields.get("booking_id"):
+        b = _get(st, fields["booking_id"])
+        if b and st.kind_of(b["id"]) == "medical_booking" \
+                and b.get("status") not in ("cancelled",):
+            st.update(b["id"], status="cancelled",
+                      cancel_reason=f"provider cancelled ({rec['id']})",
+                      cancelled_at=stamp, disruption_id=rec["id"])
+    elif kind == "official_unavailable":
+        contact, role, on_date = (fields.get("contact_id") or "",
+                                  fields.get("role") or "", fields.get("on_date") or "")
+        tname = _tname(st, fields.get("tournament"))
+        affected = rec.get("affected_matches") or []
+        affected_ids = {m["match_id"] for m in affected}
+        affected_dates = {m.get("date") for m in affected} - {None}
+        if on_date:
+            affected_dates.add(on_date)
+        for a in _find(st, "assignment"):
+            if a.get("status") != "assigned":
+                continue
+            covers = a.get("match") in affected_ids or (
+                a.get("tournament") == tname and a.get("date") in affected_dates)
+            if not covers:
+                continue
+            if contact and a.get("contact") != contact:
+                continue
+            if role and a.get("role") != role:
+                continue
+            st.update(a["id"], status="cancelled",
+                      cancel_reason=f"official unavailable ({rec['id']})",
+                      cancelled_at=stamp, disruption_id=rec["id"])
+    elif kind == "supplier_delayed" and fields.get("order_id"):
+        o = _get(st, fields["order_id"])
+        if o and o.get("status") not in ("delayed", "cancelled", "delivered"):
+            st.update(o["id"], status="delayed",
+                      delay_note=f"delivery delayed ({rec['id']})",
+                      disruption_id=rec["id"], updated_at=stamp)
 
 
 def get_disruption(disruption_id, store=None):

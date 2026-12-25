@@ -20,6 +20,7 @@ from datetime import date, timedelta
 
 from ..runtime import RT
 from ..store import now
+from ..tools.domain import _reply_confirms_availability
 from . import disruptions
 from .readiness import (_find, _get, _s, _tname, _tid, _usable_assignment,
                         _covering_assignments, _ctx)
@@ -41,10 +42,10 @@ def _brief(m):
 
 # -- candidate validation -----------------------------------------------------
 
-def _contact_qualified(store, contact, role):
-    """Contact may cover `role`: role in qualified_roles (when the role is a
-    qualified one) with human-verified qualification and a verified
-    credential on file."""
+def _contact_qualified(store, contact, role, on_date=""):
+    """Contact may cover `role` on `on_date`: role in qualified_roles (when the
+    role is a qualified one) with human-verified qualification and a verified
+    credential that has not expired before the shift date."""
     if not contact:
         return False, "unknown contact"
     qualified_roles = contact.get("qualified_roles") or []
@@ -52,10 +53,16 @@ def _contact_qualified(store, contact, role):
         return False, f"{role} not in contact's qualified roles"
     if contact.get("qualification_verified_by") != "human":
         return False, "qualification not human-verified"
-    creds = _find(store, "staff_credential", contact=contact["id"], role=role)
-    if not any(c.get("verified") for c in creds):
-        return False, "no verified credential for this role"
+    if not _credential_valid_on(store, contact["id"], role, on_date):
+        return False, "no verified credential for this role valid on the shift date"
     return True, ""
+
+
+def _credential_valid_on(store, contact_id, role, on_date):
+    creds = _find(store, "staff_credential", contact=contact_id, role=role)
+    return any(c.get("verified")
+               and (not c.get("expires_at") or c["expires_at"] >= (on_date or ""))
+               for c in creds)
 
 
 def _has_availability_reply(store, contact_id, on_date, role, tname):
@@ -78,6 +85,9 @@ def _has_availability_reply(store, contact_id, on_date, role, tname):
                 continue
         elif tname:
             continue
+        # the reply must actually confirm availability, not merely exist
+        if not _reply_confirms_availability(i):
+            continue
         return i["id"]
     return ""
 
@@ -91,7 +101,7 @@ def _replacement_candidates(store, role, on_date, tname, exclude_contact=""):
         category = (c.get("category") or "").lower()
         if category not in STAFF_CATEGORIES and not (c.get("qualified_roles") or []):
             continue
-        ok, why = _contact_qualified(store, c, role)
+        ok, why = _contact_qualified(store, c, role, on_date)
         availability = _has_availability_reply(store, c["id"], on_date, role, tname)
         out.append({
             "contact_id": c["id"], "name": c.get("name"), "category": c.get("category"),
@@ -519,7 +529,7 @@ def _exec_assign_replacement(store, a, ctx):
         return {"ok": True, "status": "succeeded", "data": existing, "deduplicated": True}
     # re-validate at execution time: qualification + availability must still hold
     c = _get(store, contact_id)
-    ok, why = _contact_qualified(store, c, role)
+    ok, why = _contact_qualified(store, c, role, on_date)
     if not ok:
         return {"ok": False, "status": "blocked", "error": f"replacement not qualified: {why}"}
     avail = a.get("evidence") or _has_availability_reply(store, contact_id, on_date, role, tname)

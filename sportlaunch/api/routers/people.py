@@ -5,6 +5,7 @@ from pydantic import BaseModel
 
 from ..deps import current_user, engine_for, get_store, programme_for_user, scoped
 from ... import auth as authn
+from ...store import now as _now_iso
 
 router = APIRouter()
 
@@ -124,6 +125,35 @@ def create_contact(pid: str, body: ContactIn, user=Depends(current_user)):
     return data
 
 
+class ContactPatch(BaseModel):
+    name: str | None = None
+    category: str | None = None
+    email: str | None = None
+    role: str | None = None
+
+
+@router.patch("/programmes/{pid}/contacts/{cid}")
+def update_contact(pid: str, cid: str, body: ContactPatch,
+                   user=Depends(current_user)):
+    """Edit an adult contact's CRM fields. Guardian contact details are
+    restricted safeguarding data, so editing one needs that capability."""
+    programme_for_user(pid, user)
+    st = get_store()
+    with scoped(pid):
+        existing = st.get(cid)
+    if existing and existing.get("role") == "guardian":
+        _require(user, "safeguarding")
+    else:
+        _require(user, "community")
+    patch = body.model_dump(exclude_none=True)
+    if not patch:
+        raise HTTPException(400, "nothing to update")
+    from ...tools import core as c
+    data, res = _tool_call(pid, c.update_contact, cid, **patch)
+    _tool_error(res)
+    return data
+
+
 @router.post("/programmes/{pid}/contacts/{cid}/opt-out")
 def opt_out(pid: str, cid: str, user=Depends(current_user)):
     programme_for_user(pid, user)
@@ -148,16 +178,79 @@ def sponsors(pid: str, user=Depends(current_user)):
 
 @router.get("/programmes/{pid}/outreach")
 def outreach(pid: str, user=Depends(current_user)):
-    """Outbound interactions, campaigns and follow-ups for the programme."""
+    """Outbound interactions, campaigns and follow-ups for the programme.
+
+    Campaigns are the approval-scoped outbound batches created by the policy
+    layer when a tier-2 send is requested (``approval`` records whose scope is
+    ``campaign:<digest>`` and which carry a ``campaign`` payload). Explicit
+    ``outreach_campaign`` records are merged in as well so agent-written
+    campaigns still surface."""
     programme_for_user(pid, user)
     st = get_store()
     with scoped(pid):
+        campaigns = []
+        seen = set()
+        for a in st.find("approval"):
+            camp = a.get("campaign") or {}
+            cid = camp.get("campaign_id") or (a.get("scope") or "").removeprefix("campaign:")
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            expired = bool(camp.get("expires_at")) and camp["expires_at"] <= _now_iso()
+            campaigns.append({
+                "id": cid,
+                "subject": camp.get("subject") or a.get("tool") or "",
+                "status": ("expired" if expired else a.get("decision") or "pending"),
+                "decision": a.get("decision"),
+                "recipients": camp.get("recipients") or [],
+                "approved_recipients": camp.get("approved_recipients") or [],
+                "max_messages": camp.get("max_messages"),
+                "expires_at": camp.get("expires_at"),
+                "tool": a.get("tool"),
+                "approval_id": a.get("id"),
+                "sent": len(st.find("interaction", direction="out", campaign=cid)),
+            })
+        for c in st.find("outreach_campaign"):
+            cid = str(c.get("id") or c.get("campaign_id") or "")
+            if cid and cid not in seen:
+                seen.add(cid)
+                campaigns.append(c)
+        campaigns.sort(key=lambda c: str(c.get("expires_at") or c.get("created") or ""),
+                       reverse=True)
         return {
             "outbound": st.find("interaction", direction="out"),
             "inbound": st.find("interaction", direction="in"),
-            "campaigns": st.find("outreach_campaign"),
+            "campaigns": campaigns,
             "followups": st.find("followup"),
         }
+
+
+class FollowUpIn(BaseModel):
+    contact_id: str
+    due_date: str
+    note: str = ""
+
+
+@router.post("/programmes/{pid}/follow-ups")
+def schedule_follow_up(pid: str, body: FollowUpIn, user=Depends(current_user)):
+    """Schedule a follow-up reminder for a contact."""
+    programme_for_user(pid, user)
+    _require(user, "community")
+    from ...tools import core as c
+    data, res = _tool_call(pid, c.schedule_follow_up,
+                           body.contact_id, body.due_date, body.note)
+    _tool_error(res)
+    return data
+
+
+@router.post("/programmes/{pid}/follow-ups/{fid}/done")
+def complete_follow_up(pid: str, fid: str, user=Depends(current_user)):
+    programme_for_user(pid, user)
+    _require(user, "community")
+    from ...tools import core as c
+    data, res = _tool_call(pid, c.complete_follow_up, fid)
+    _tool_error(res)
+    return data
 
 
 # -- participants & safeguarding ----------------------------------------------

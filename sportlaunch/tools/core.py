@@ -453,6 +453,29 @@ def upsert_contact(name: str, category: str, email: str, role: str) -> dict:
                                            role=role, opted_out=False)
 
 
+@tool(1)
+def update_contact(contact_id: str, name: str = None, category: str = None,
+                   email: str = None, role: str = None) -> dict:
+    """Update editable CRM fields on an adult contact. Opt-out state is only
+    changed through opt_out_contact so suppression stays auditable."""
+    rec = RT.store.get(contact_id)
+    if not rec or RT.store.kind_of(contact_id) != "contact":
+        raise Blocked("unknown contact")
+    patch = {k: v for k, v in (("name", name), ("category", category),
+                               ("email", email), ("role", role)) if v is not None}
+    if not patch:
+        return rec
+    if patch.get("role") and patch["role"] not in ("representative", "guardian"):
+        raise Blocked("Only adult representatives or guardians may be contacts.")
+    if patch.get("email"):
+        if "@" not in patch["email"]:
+            raise Blocked("email must be a valid address")
+        if any(c["id"] != contact_id and (c.get("email") or "").lower() == patch["email"].lower()
+               for c in RT.store.find("contact")):
+            raise Blocked("Another contact already uses that email.")
+    return RT.store.update(contact_id, **patch)
+
+
 @tool(0)
 def find_contacts(name: str, category: str) -> dict:
     """Find the adult decision-maker for an organisation and save them to the CRM."""
@@ -666,6 +689,15 @@ def schedule_follow_up(contact_id: str, due_date: str, note: str) -> dict:
 
 
 @tool(1)
+def complete_follow_up(followup_id: str) -> dict:
+    """Mark a scheduled follow-up as handled."""
+    rec = RT.store.get(followup_id)
+    if not rec or RT.store.kind_of(followup_id) != "followup":
+        raise Blocked("unknown follow-up")
+    return RT.store.update(followup_id, done=True, done_at=now())
+
+
+@tool(1)
 def upsert_organisation(name: str, category: str, city: str) -> dict:
     """Save an organisation."""
     old = RT.store.find("organisation", name=name)
@@ -711,5 +743,38 @@ PLANNING = [get_programme_state, create_task, update_task, assign_task,
             set_task_dependencies, waive_dependency, request_user_input,
             request_approval]
 DISCOVERY = [web_search, search_places, get_place_details, calculate_distance, get_weather]
-OUTREACH += [draft_message, classify_reply, schedule_follow_up, upsert_organisation,
-             update_organisation, log_interaction, set_pipeline_stage]
+# update_contact and complete_follow_up stay OUT of OUTREACH: they are
+# operator-management actions (API only), not agent tools.
+OUTREACH += [draft_message, classify_reply, schedule_follow_up,
+             upsert_organisation, update_organisation, log_interaction,
+             set_pipeline_stage]
+
+
+# -- agent controls -------------------------------------------------------------
+#
+# Agents are not individually controllable LLM processes: the engine claims
+# whole tasks and asks the named agent for a turn. The supported control is
+# therefore per-agent *pause*: while paused, the engine will not start new
+# task turns for that agent (in-flight turns finish, and replies/approvals
+# keep accumulating). Pausing the director also suspends its escalation asks.
+
+def set_agent_paused(name: str, paused: bool, reason: str = "", actor: str = ""):
+    """Pause or resume an agent's task execution. Operator path only — this is
+    deliberately NOT a registered tool, so no agent can unpause itself."""
+    if name not in SPECIALISTS + ["director"]:
+        raise Blocked(f"unknown agent {name!r}")
+    rows = RT.store.find("agent_control", agent=name)
+    rec = rows[-1] if rows else None
+    if rec and rec.get("paused") == paused:
+        return rec
+    patch = {"agent": name, "paused": bool(paused), "reason": reason,
+             "actor": actor, "updated_at": now()}
+    if rec:
+        return RT.store.update(rec["id"], **patch)
+    return RT.store.add("agent_control", **patch)
+
+
+def agent_paused(store, name: str) -> bool:
+    """Is this agent currently paused? Latest control record wins."""
+    rows = [r for r in store.find("agent_control", agent=name)]
+    return bool(rows and rows[-1].get("paused"))

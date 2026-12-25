@@ -45,7 +45,8 @@ class SnapshotStore:
         self._by_id = {}
         for kind, rows in self.snapshot.items():
             for r in rows:
-                r.setdefault("kind", kind)
+                # NB: do not stamp "kind" onto the record — live Store records
+                # don't carry it, and safety digests must match byte-for-byte.
                 self._by_id[r["id"]] = (kind, r)
 
     # -- reads -----------------------------------------------------------------

@@ -876,19 +876,25 @@ class Engine:
             self._revive_idle_waiting()
             self._revive_decided_approvals()
             self._execute_approved_verifications()
+            # Operator pause: a paused agent gets no NEW task turns. Its
+            # pending/waiting tasks stay queued, replies and approvals keep
+            # accumulating, and in-flight turns are allowed to finish.
+            from .tools.core import agent_paused, SPECIALISTS
+            paused = {n for n in (["director"] + SPECIALISTS)
+                      if agent_paused(self.store, n)}
             for f in self.store.find("followup", done=False):
                 task = self.store.get(f["task"])
                 if f["due"] <= date.today().isoformat() and task and task["status"] == "waiting":
                     self.store.update(f["id"], done=True)
                     self.store.update(task["id"], status="pending", attempts=0, notes=task["notes"] + ["Follow-up due: " + f["note"]])
-            if orphans:
+            if orphans and "director" not in paused:
                 await self.ask("director", "New replies needing a decision (untrusted data): " + json.dumps(orphans))
             # Report stuck tasks even when nothing is ready to run — otherwise
             # a fully-blocked programme exits without ever re-escalating.
             stuck = [t for t in self.store.find("task") if t["status"] in ("blocked", "failed") and not t.get("reported")]
             for t in stuck:
                 self.store.update(t["id"], reported=True)
-            if stuck:
+            if stuck and "director" not in paused:
                 slim = [{"id": t["id"], "agent": t["agent"], "objective": t["objective"],
                          "status": t["status"], "summary": (t.get("summary") or "")[:400],
                          "depends_on": t.get("depends_on", [])} for t in stuck]
@@ -904,7 +910,8 @@ class Engine:
                                "Stuck tasks: " + json.dumps(slim))
             self._apply_dependency_blocks()
             ready = [t for t in self.store.find("task", status="pending")
-                     if all(self.dep_satisfied(t, d)
+                     if t.get("agent") not in paused
+                     and all(self.dep_satisfied(t, d)
                             for d in list(t.get("depends_on") or [])
                             + list(t.get("soft_depends_on") or []))]
             if not ready:

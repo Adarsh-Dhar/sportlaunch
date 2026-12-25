@@ -4,7 +4,7 @@ import { v1, type AgentStatus } from "@/lib/api";
 import {
   Card, CardContent, EmptyState, ErrorState, PageHeader, Skeleton, StatusBadge, fmtDate,
 } from "@/components/ui";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 
@@ -12,7 +12,13 @@ const STATUS_ORDER = ["running", "waiting", "blocked", "failed", "pending", "don
 
 export default function AgentsPage() {
   const { programmeId: pid } = useParams<{ programmeId: string }>();
+  const qc = useQueryClient();
   const q = useQuery({ queryKey: ["agents", pid], queryFn: () => v1.agents(pid), refetchInterval: 8_000 });
+  const control = useMutation({
+    mutationFn: ({ name, paused }: { name: string; paused: boolean }) =>
+      v1.agentControl(pid, name, paused, paused ? "Paused from Agents page" : "Resumed from Agents page"),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["agents", pid] }),
+  });
 
   if (q.isLoading) return <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">{Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-36" />)}</div>;
   if (q.isError) return <ErrorState error={q.error} />;
@@ -37,7 +43,10 @@ export default function AgentsPage() {
                       <p className="text-sm font-semibold capitalize text-slate-900">{a.name}</p>
                       <p className="text-xs text-slate-500">{a.role}</p>
                     </div>
-                    <StatusBadge status={a.status} />
+                    <div className="flex items-center gap-2">
+                      {a.paused && <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-800">paused</span>}
+                      <StatusBadge status={a.paused ? "paused" : a.status} />
+                    </div>
                   </div>
                   <dl className="space-y-1 text-xs text-slate-600">
                     <div className="flex justify-between"><dt>Tasks</dt><dd>{a.task_count} ({a.running_tasks} running)</dd></div>
@@ -49,6 +58,17 @@ export default function AgentsPage() {
                     <p className="mt-2 line-clamp-2 text-xs text-slate-500">{a.current_objective}</p>
                   )}
                   {a.last_error && <p className="mt-1 line-clamp-2 text-xs text-red-600">{a.last_error}</p>}
+                  <button
+                    className="mt-3 text-xs font-medium text-slate-500 underline-offset-2 hover:text-slate-800 hover:underline"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      control.mutate({ name: a.name, paused: !a.paused });
+                    }}
+                  >
+                    {control.isPending ? "Working…" : a.paused ? "Resume agent" : "Pause agent"}
+                  </button>
+                  {control.isError && <p className="mt-1 text-xs text-red-600">{(control.error as Error).message}</p>}
                 </CardContent>
               </Card>
             </Link>

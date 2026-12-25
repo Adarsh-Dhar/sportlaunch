@@ -317,6 +317,7 @@ def mark_booking_confirmed(booking_id: str, evidence_id: str) -> dict:
         raise Blocked("This booking has no recorded request to verify against.")
     v = _need(b.get("venue") or "", "venue")
     return RT.store.update(booking_id, status="confirmed",
+                           confirmed_at=now(), confirmed_by="human",
                            evidence=_evidence(evidence_id, v.get("contact"),
                                               request=b["request_interaction"]))
 
@@ -370,6 +371,24 @@ def record_pledge(sponsor_id: str, amount: float, money_received: bool) -> dict:
     return RT.store.update(sponsor_id, amount=amount, stage="money_received" if money_received else "agreement_signed")
 
 
+@tool(1)
+def update_sponsor(sponsor_id: str, name: str = None, contact_id: str = None,
+                   fit_reason: str = None) -> dict:
+    """Edit a sponsor prospect's details. Stage progression stays with the
+    pipeline tools (submit_application, record_interest, record_pledge)."""
+    s = _need(sponsor_id, "sponsor")
+    patch = {k: v for k, v in (("name", name), ("contact", contact_id),
+                               ("fit", fit_reason)) if v is not None}
+    if not patch:
+        return s
+    if patch.get("name") and any(o["id"] != sponsor_id and o.get("name") == patch["name"]
+                                 for o in RT.store.find("sponsor")):
+        raise Blocked("Another sponsor already uses that name.")
+    if patch.get("contact") and not RT.store.get(patch["contact"]):
+        raise Blocked("unknown contact id")
+    return RT.store.update(sponsor_id, **patch)
+
+
 # Tournament
 @tool(1)
 def create_teams(tournament: str, team_names: list[str]) -> list:
@@ -420,6 +439,26 @@ STAFFING = {
 
 
 @tool(1)
+def update_team(team_id: str, name: str = None, organisation: str = None,
+                contact: str = None, status: str = None) -> dict:
+    """Edit an existing team's editable fields. Tournament membership and
+    generated fixtures are not changed here — reassigning a team to another
+    tournament means recreating it before fixtures exist."""
+    team = _need(team_id, "team")
+    patch = {k: v for k, v in (("name", name), ("organisation", organisation),
+                               ("contact", contact), ("status", status))
+             if v is not None}
+    if not patch:
+        return team
+    if patch.get("name"):
+        others = [t for t in RT.store.find("team", tournament=team.get("tournament"))
+                  if t["id"] != team_id]
+        if any(t.get("name") == patch["name"] for t in others):
+            raise Blocked("Another team in this tournament already uses that name.")
+    return RT.store.update(team_id, **patch)
+
+
+@tool(1)
 def generate_fixtures(tournament: str, start_date: str, matches_per_day: int) -> list:
     """Create the match schedule (one ground, up to 2 games per team per day)."""
     tname, tid = _tname(tournament), _tid(tournament)
@@ -440,6 +479,62 @@ def generate_fixtures(tournament: str, start_date: str, matches_per_day: int) ->
         RT.store.update(rec["id"], start_date=dates[0], end_date=dates[-1],
                         status="scheduled")
     return created
+
+
+MATCH_STATUSES = ("scheduled", "in_progress", "postponed", "completed", "cancelled")
+
+
+@tool(1)
+def update_match(match_id: str, new_date: str = None, slot: int = None,
+                 status: str = None, reason: str = "") -> dict:
+    """Reschedule, postpone or cancel a fixture. A completed or human-verified
+    result is immutable; everything else can move, and the change is recorded
+    on the match. Cancelled matches drop out of coverage calculations
+    (venue, medical, staffing, weather), so cancelling is also how an
+    operator removes a fixture that will not be played."""
+    m = _need(match_id, "match")
+    if m.get("status") == "completed" or m.get("result_verified_by"):
+        raise Blocked("Completed matches cannot be rescheduled or cancelled; "
+                      "record a correction instead.")
+    if status is not None and status not in MATCH_STATUSES:
+        raise Blocked(f"status must be one of {MATCH_STATUSES}")
+    if status == "completed":
+        raise Blocked("Use record_score + verify_match_result to complete a match.")
+    if new_date is not None:
+        date.fromisoformat(new_date)
+    if slot is not None and (not isinstance(slot, int) or slot < 0):
+        raise Blocked("slot must be a non-negative integer.")
+    patch = {}
+    if new_date is not None and new_date != m.get("date"):
+        patch["previous_date"] = m.get("date")
+        patch["date"] = new_date
+        patch["rescheduled_at"] = now()
+    if slot is not None and slot != m.get("slot"):
+        patch["slot"] = slot
+        patch["rescheduled_at"] = now()
+    if status is not None and status != m.get("status"):
+        patch["status"] = status
+        patch["status_changed_at"] = now()
+    if reason:
+        patch["schedule_note"] = reason
+    if not patch:
+        return m
+    updated = RT.store.update(match_id, **patch)
+    # Keep the tournament window honest: recompute from matches that still count.
+    tname = m.get("tournament") or ""
+    if _canonical_tournament(tname):
+        dates = sorted(x["date"] for x in _live_matches(tname) if x.get("date"))
+        if dates:
+            rec = _canonical_tournament(tname)
+            RT.store.update(rec["id"], start_date=dates[0], end_date=dates[-1])
+    return updated
+
+
+def _live_matches(tournament):
+    """Matches that still need coverage: postponed matches keep their (new)
+    date, cancelled ones drop out of every coverage calculation."""
+    return [m for m in RT.store.find("match", tournament=_tname(tournament))
+            if m.get("status") != "cancelled"]
 
 
 def _score(m):
@@ -502,6 +597,8 @@ def record_score(match_id: str, score_a: int = None, score_b: int = None,
     human has verified a result it is immutable: record_score refuses to
     overwrite a verified or completed score."""
     m = _need(match_id, "match")
+    if m.get("status") == "cancelled":
+        raise Blocked(f"{match_id} is cancelled; cancelled matches cannot be scored.")
     a, b = score_a if score_a is not None else runs_a, score_b if score_b is not None else runs_b
     if a is None or b is None:
         raise Blocked("Provide both scores (score_a, score_b).")
@@ -584,7 +681,7 @@ def calculate_standings(tournament: str) -> list:
 def generate_bracket(tournament: str) -> list:
     """Fill semi-finals and the final from standings and recorded scores."""
     matches = RT.store.find("match", tournament=_tname(tournament))
-    groups = [m for m in matches if m["stage"].startswith("Group")]
+    groups = [m for m in _live_matches(tournament) if m["stage"].startswith("Group")]
     if not groups or any(_score(m)[0] is None for m in groups):
         raise Blocked("All group matches need scores first.")
     ranks, seen = {}, {}
@@ -612,6 +709,22 @@ def request_availability(contact_id: str, on_date: str, role: str, tournament: s
     if tournament:
         what += f" for tournament '{tournament}'"
     return dispatch(contact_id, "Availability request", f"Are you available {what}?")
+
+
+_AVAILABILITY_NEGATIVE = ("not available", "unavailable", "can't", "cannot",
+                          "won't", "no ", "decline")
+_AVAILABILITY_POSITIVE = ("available", "yes", "sure", "confirmed", "i can")
+
+
+def _reply_confirms_availability(item):
+    """True only when the inbound reply text actually confirms availability —
+    a reply that merely exists (or declines) does not count."""
+    text = ((item or {}).get("text") or (item or {}).get("body") or "").lower()
+    if not text:
+        return False
+    positive = any(w in text for w in _AVAILABILITY_POSITIVE)
+    negative = any(w in text for w in _AVAILABILITY_NEGATIVE)
+    return positive and not negative
 
 
 def _availability_request_ok(out, contact_id, on_date, role, tournament):
@@ -658,6 +771,9 @@ def assign_shift(contact_id: str, on_date: str, role: str, evidence_id: str,
         tournament = tournament or m.get("tournament", "")
     _evidence(evidence_id, contact_id)
     reply = RT.store.get(evidence_id)
+    if not _reply_confirms_availability(reply):
+        raise Blocked("The reply does not confirm availability; a decline or "
+                      "unclear answer cannot be used as evidence.")
     out = RT.store.get(reply.get("reply_to_interaction_id") or "")
     _availability_request_ok(out, contact_id, on_date, role, tournament)
     return RT.store.add("assignment", contact=contact_id, date=on_date, role=role,
@@ -730,13 +846,16 @@ def _staffing_plan(tournament):
             c = RT.store.get(a.get("contact") or "")
             if not c or a.get("role") not in (c.get("qualified_roles") or []) \
                     or c.get("qualification_verified_by") != "human" \
-                    or not any(x.get("verified") for x in
-                               RT.store.find("staff_credential",
-                                             contact=a.get("contact"),
-                                             role=a.get("role"))):
+                    or not any(x.get("verified")
+                               and (not x.get("expires_at")
+                                    or x["expires_at"] >= (a.get("date") or ""))
+                               for x in RT.store.find("staff_credential",
+                                                     contact=a.get("contact"),
+                                                     role=a.get("role"))):
                 continue
         ev = RT.store.get(a.get("evidence") or "")
-        if not ev or ev.get("direction") != "in":
+        if not ev or ev.get("direction") != "in" \
+                or not _reply_confirms_availability(ev):
             continue
         out = RT.store.get(ev.get("reply_to_interaction_id") or "")
         try:
@@ -873,13 +992,7 @@ def process_availability_responses(tournament: str) -> dict:
             existing = RT.store.find("availability_response", evidence=ev["id"])
             if existing:
                 continue
-            text = (ev.get("text") or "").lower()
-            negative = any(w in text for w in
-                           ("not available", "unavailable", "can't", "cannot",
-                            "won't", "no ", "decline"))
-            positive = any(w in text for w in
-                           ("available", "yes", "sure", "confirmed", "i can"))
-            available = positive and not negative
+            available = _reply_confirms_availability(ev)
             rec = RT.store.add("availability_response", contact=o.get("contact"),
                                date=on_date, role=role, tournament=tname,
                                available=available, evidence=ev["id"],
@@ -923,12 +1036,15 @@ def assign_available_staff(tournament: str) -> dict:
                 c = RT.store.get(cid) or {}
                 if r["role"] not in (c.get("qualified_roles") or []) \
                         or c.get("qualification_verified_by") != "human" \
-                        or not any(x.get("verified") for x in
-                                   RT.store.find("staff_credential",
-                                                 contact=cid, role=r["role"])):
+                        or not any(x.get("verified")
+                                   and (not x.get("expires_at")
+                                        or x["expires_at"] >= (r["date"] or ""))
+                                   for x in RT.store.find("staff_credential",
+                                                         contact=cid, role=r["role"])):
                     continue
             ev = RT.store.get(resp.get("evidence") or "")
-            if not ev or ev.get("direction") != "in":
+            if not ev or ev.get("direction") != "in" \
+                    or not _reply_confirms_availability(ev):
                 continue
             rec = RT.store.add("assignment", contact=cid, date=r["date"],
                                role=r["role"], tournament=tname,
@@ -962,8 +1078,24 @@ def register_participant(synthetic_name: str, dob: str, team: str, guardian_cont
 
 
 def _first_match_date(tournament):
-    dates = sorted(m["date"] for m in RT.store.find("match", tournament=_tname(tournament)))
+    dates = sorted(m["date"] for m in _live_matches(tournament))
     return dates[0] if dates else None
+
+
+def _tournament_age_limit(ref):
+    """Age ceiling configured on the tournament record: ``max_age`` /
+    ``age_limit`` integer, or an ``age_group``/``category`` label like 'U16',
+    'under-18'. Returns None when unconfigured (caller defaults to 16)."""
+    rec = _canonical_tournament(ref) or {}
+    for key in ("max_age", "age_limit"):
+        try:
+            if rec.get(key) is not None:
+                return int(rec[key])
+        except (TypeError, ValueError):
+            pass
+    label = str(rec.get("age_group") or rec.get("category") or "").strip().lower()
+    m = re.match(r"^u-?(\d{1,2})$", label) or re.match(r"^under[- ]?(\d{1,2})$", label)
+    return int(m.group(1)) if m else None
 
 
 def _participant_age_check(p, on_date):
@@ -975,14 +1107,17 @@ def _participant_age_check(p, on_date):
 
 
 @tool(0)
-def check_age(participant_id: str, on_date: str = "", under: int = 16) -> dict:
+def check_age(participant_id: str, on_date: str = "", under: int = 0) -> dict:
     """Age eligibility on one match date (default: the tournament's first).
-    Results are retained per date on the participant record."""
+    `under` defaults to the tournament's configured age category
+    (max_age/age_limit/age_group), falling back to Under-16. Results are
+    retained per date on the participant record."""
     p = _need(participant_id, "participant")
     tournament = p.get("tournament", "")
     on = on_date or _first_match_date(tournament)
     if not on:
         raise Blocked("No match date for this participant's tournament; create fixtures first.")
+    under = under or _tournament_age_limit(tournament) or 16
     born, day = date.fromisoformat(p["dob"]), date.fromisoformat(on)
     age = day.year - born.year - ((day.month, day.day) < (born.month, born.day))
     result = {"on_date": on, "age": age, "under": under, "eligible": age < under,
@@ -1145,10 +1280,13 @@ def place_order(supplier: str, items: str, amount: float, tournament: str = "",
 
 @tool(1)
 def update_order_status(order_id: str, status: str, note: str = "",
-                         expected_delivery: str = "") -> dict:
+                         expected_delivery: str = "", received: str = "",
+                         verify_receipt: bool = False) -> dict:
     """Track procurement status: ordered, confirmed, in_transit, delivered,
-    partial, delayed or failed. Delivery evidence belongs in the note/order
-    records; readiness only counts linked orders delivered by match day."""
+    partial, delayed or failed. `received` records what actually arrived
+    (e.g. '8 of 10 kits'); verify_receipt marks the delivery as checked
+    against the order. Delivery evidence belongs in the note/order records;
+    readiness only counts linked orders delivered by match day."""
     allowed = ("draft", "quoted", "ordered", "confirmed", "in_transit", "delivered",
                "partial", "delayed", "failed", "cancelled")
     if status not in allowed:
@@ -1159,8 +1297,15 @@ def update_order_status(order_id: str, status: str, note: str = "",
     patch = {"status": status, "delivery_note": note, "updated_at": now()}
     if expected_delivery:
         patch["expected_delivery"] = expected_delivery
+    if received:
+        patch["received"] = received
     if status == "delivered":
         patch["delivered_at"] = now()
+    if verify_receipt:
+        if status not in ("delivered", "partial"):
+            raise Blocked("Receipt verification needs a delivered or partial status.")
+        patch["receipt_verified"] = True
+        patch["receipt_verified_at"] = now()
     return RT.store.update(order_id, **patch)
 
 
@@ -1224,7 +1369,7 @@ def _set_check(tournament, check, status, **extra):
 
 
 def _event_date(tournament):
-    dates = sorted(m["date"] for m in RT.store.find("match", tournament=_tname(tournament)))
+    dates = sorted(m["date"] for m in _live_matches(tournament))
     return dates[0] if dates else None
 
 
@@ -1266,14 +1411,17 @@ def _participant_cleared(p, tournament):
         return False
     for on in dates:
         check = _participant_age_check(p, on)
-        if not check.get("eligible"):
+        if not check:
             return False
         try:
             born, day = date.fromisoformat(p["dob"]), date.fromisoformat(on)
-            age = day.year - born.year - ((day.month, day.day) < (born.month, born.day))
-            if age >= (check.get("under") or 16):
-                return False
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, KeyError):
+            return bool(check.get("eligible"))
+        age = day.year - born.year - ((day.month, day.day) < (born.month, born.day))
+        # configured category wins over the stored check's `under`/`eligible`,
+        # which were computed under the limit in force at check time
+        effective = _tournament_age_limit(tournament) or check.get("under") or 16
+        if age >= effective:
             return False
     return True
 
@@ -1291,7 +1439,8 @@ def _staffing_gaps(tournament, matches, match_ids):
 
     def usable(a, m):
         ev = RT.store.get(a.get("evidence") or "")
-        if not ev or ev.get("direction") != "in":
+        if not ev or ev.get("direction") != "in" \
+                or not _reply_confirms_availability(ev):
             return False
         # The reply must answer the exact outbound availability request for
         # this contact, date, role and tournament — a bare inbound id or a
@@ -1309,7 +1458,10 @@ def _staffing_gaps(tournament, matches, match_ids):
             if c.get("qualification_verified_by") != "human":
                 return False
             creds = RT.store.find("staff_credential", contact=a.get("contact"), role=a["role"])
-            if not any(x.get("verified") for x in creds):
+            if not any(x.get("verified")
+                       and (not x.get("expires_at")
+                            or x["expires_at"] >= (a.get("date") or m.get("date") or ""))
+                       for x in creds):
                 return False
         return True
 
@@ -1562,7 +1714,7 @@ def _booking_reasons_for_date(bookings, tournament, on_date):
 @tool(0)
 def check_medical_coverage(tournament: str) -> dict:
     """Does this tournament have confirmed cover for every match date? Quotes do not count."""
-    dates = sorted({m["date"] for m in RT.store.find("match", tournament=_tname(tournament))})
+    dates = sorted({m["date"] for m in _live_matches(tournament)})
     bookings = RT.store.find("medical_booking")
     covered, gaps = [], []
     for d in dates:
@@ -1577,7 +1729,7 @@ def check_medical_coverage(tournament: str) -> dict:
 
 def _first_aid_ok(tournament):
     """(ok, reason): confirmed, credential-verified cover for every match date."""
-    dates = sorted({m["date"] for m in RT.store.find("match", tournament=_tname(tournament))})
+    dates = sorted({m["date"] for m in _live_matches(tournament)})
     if not dates:
         return bool(RT.store.find("medical_booking", tournament=_tname(tournament),
                                  status="confirmed")), "no match dates"
@@ -1591,7 +1743,7 @@ def _first_aid_ok(tournament):
 
 def _venue_contact_for(tournament):
     """Contact of the venue booked for this tournament, if known."""
-    match_dates = {m["date"] for m in RT.store.find("match", tournament=_tname(tournament))}
+    match_dates = {m["date"] for m in _live_matches(tournament)}
     for b in RT.store.find("booking", status="confirmed"):
         if b.get("tournament") == tournament and b.get("date") in match_dates:
             v = RT.store.get(b.get("venue") or "")
@@ -1639,7 +1791,7 @@ def verify_venue_documents(tournament: str, document_ids: list, note: str = "") 
 
 # Weather — one stored check per event date; each day needs a fresh forecast
 def _match_dates(tournament):
-    dates = sorted({m["date"] for m in RT.store.find("match", tournament=_tname(tournament))})
+    dates = sorted({m["date"] for m in _live_matches(tournament)})
     if not dates and _event_date(tournament):
         dates = [_event_date(tournament)]
     return dates
@@ -1925,7 +2077,7 @@ def _assessment_version(tournament):
     a different version and invalidates the sign-off."""
     s = RT.store
     match_ids = {m["id"] for m in s.find("match", tournament=_tname(tournament))}
-    match_dates = {m["date"] for m in s.find("match", tournament=_tname(tournament))}
+    match_dates = {m["date"] for m in _live_matches(tournament)}
     med_bookings = _sorted_records([b for b in s.find("medical_booking")
                                     if b.get("tournament") == tournament])
     med_booking_ids = {b["id"] for b in med_bookings}
@@ -1962,7 +2114,7 @@ def _fingerprint(tournament):
     its matches, the venues it booked and those bookings."""
     matches = sorted((m["id"], m["date"], m["stage"], m.get("team_a"), m.get("team_b"))
                      for m in RT.store.find("match", tournament=_tname(tournament)))
-    match_dates = {m["date"] for m in RT.store.find("match", tournament=_tname(tournament))}
+    match_dates = {m["date"] for m in _live_matches(tournament)}
     bookings = sorted((b["id"], b.get("venue"), b["date"], b["status"], b.get("amount"))
                       for b in RT.store.find("booking")
                       if b.get("tournament") == tournament or
@@ -1997,11 +2149,13 @@ def _check_ready(tournament, check):
             return False, f"first_aid_cover verified but cover is incomplete: {why}"
     if check == "venue_documents":
         docs = RT.store.find("venue_doc", tournament=_tname(tournament))
-        today = date.today().isoformat()
-        if not docs or not all(d.get("verified") for d in docs):
+        # expiry is judged against the event date, not today — a document that
+        # lapses before match day must already block sign-off
+        horizon = _event_date(tournament) or date.today().isoformat()
+        if not docs or not all(d.get("verified") and d.get("verified_by") for d in docs):
             return False, "venue documents missing or unverified"
-        if any(d.get("expires_at") and d["expires_at"] < today for d in docs):
-            return False, "a venue document is expired"
+        if any(d.get("expires_at") and d["expires_at"] < horizon for d in docs):
+            return False, f"a venue document expires before the event date {horizon}"
     if check == "weather":
         ok, why = _weather_ok(tournament)
         if not ok:
@@ -2072,7 +2226,7 @@ def create_run_sheet(tournament: str) -> dict:
         stale = [s for s in RT.store.find("signoff", tournament=_tname(tournament)) if not s.get("invalidated")]
         raise Blocked("Safety sign-off is missing or stale; a fresh human sign-off is required."
                       if stale else "No safety sign-off for this tournament.")
-    matches = RT.store.find("match", tournament=_tname(tournament))
+    matches = _live_matches(tournament)
     sheet = RT.store.add("run_sheet", tournament=_tname(tournament), tournament_id=_tid(tournament),
                          match_ids=[m["id"] for m in matches],
                          signoff_id=signoff["id"],
@@ -2210,7 +2364,7 @@ def recommend_format(teams: int) -> dict:
 def check_conflicts(tournament: str) -> list:
     """Teams with more than two matches on a day."""
     count = {}
-    for m in RT.store.find("match", tournament=_tname(tournament)):
+    for m in _live_matches(tournament):
         for team in (m["team_a"], m["team_b"]):
             count[(team, m["date"])] = count.get((team, m["date"]), 0) + 1
     return [{"team": t, "date": d} for (t, d), n in count.items() if n > 2]

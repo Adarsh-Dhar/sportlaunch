@@ -79,6 +79,7 @@ class AgentStatus(BaseModel):
     last_error: Optional[str] = None
     current_task: Optional[str] = None
     current_objective: Optional[str] = None
+    paused: bool = False
 
 
 class OverviewOut(BaseModel):

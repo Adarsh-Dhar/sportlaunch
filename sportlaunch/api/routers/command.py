@@ -35,6 +35,11 @@ def agents(pid: str, user=Depends(current_user)):
         approvals = st.find("approval")
         questions = st.find("question")
         audit = st.find("audit")
+        controls = st.find("agent_control")
+    latest_control = {}
+    for r in controls:
+        latest_control[r.get("agent")] = r
+    paused_agents = {a for a, r in latest_control.items() if r.get("paused")}
     task_ids = {t["id"] for t in tasks}
     out = []
     for name in AGENTS:
@@ -74,6 +79,7 @@ def agents(pid: str, user=Depends(current_user)):
             "last_error": last_err,
             "current_task": (current or {}).get("id"),
             "current_objective": (current or {}).get("objective"),
+            "paused": name in paused_agents,
         })
     return out
 
@@ -185,6 +191,35 @@ def task_action(pid: str, task_id: str, body: TaskActionIn,
         st.add("audit", agent="operator", task=task_id, tool=f"task_{body.action}",
                result={"status": "done", "operator": actor, "reason": body.reason})
     return updated
+
+
+class AgentControlIn(BaseModel):
+    paused: bool
+    reason: str = ""
+
+
+@router.post("/programmes/{pid}/agents/{name}/control")
+def agent_control(pid: str, name: str, body: AgentControlIn,
+                  user=Depends(current_user)):
+    """Pause or resume an agent. Pausing stops NEW task turns for that agent;
+    in-flight work finishes and replies/approvals keep accumulating. This is
+    an operator control, not an agent tool — agents cannot unpause themselves.
+    """
+    programme_for_user(pid, user)
+    if not authn.has_capability(user, "agents"):
+        raise HTTPException(403, "missing capability: agents")
+    if name not in AGENTS:
+        raise HTTPException(404, f"unknown agent {name!r}")
+    from ...tools.core import set_agent_paused
+    engine_for(pid)
+    with scoped(pid):
+        rec = set_agent_paused(name, body.paused, body.reason,
+                               actor=getattr(user, "email", "human"))
+        st = get_store()
+        st.add("audit", agent="operator", tool="agent_control",
+               result={"agent": name, "paused": body.paused,
+                       "reason": body.reason})
+    return rec
 
 
 @router.get("/programmes/{pid}/approvals", response_model=list[ApprovalOut])

@@ -343,7 +343,7 @@ def rehearsal_compare(pid: str, rehearsal_id: str, user=Depends(current_user),
 
 @router.get("/programmes/{pid}/evidence-pack")
 def evidence_pack(pid: str, user=Depends(current_user), tournament: str = "",
-                  download: bool = False):
+                  download: str = ""):
     programme_for_user(pid, user)
     _require(user, "evidence_export")
     engine_for(pid)
@@ -359,7 +359,16 @@ def evidence_pack(pid: str, user=Depends(current_user), tournament: str = "",
                    tool="evidence_pack_export",
                    args={"tournament": tournament or "", "generated_by": email},
                    result={"content_sha256": pack.get("content_sha256")})
-            if download:
+            if download == "report":
+                report = evidence.build_event_report(pack)
+                fname = (f"event-report-{(tournament or 'programme').strip() or 'all'}"
+                         f".md")
+                return Response(
+                    content=report,
+                    media_type="text/markdown; charset=utf-8",
+                    headers={"Content-Disposition":
+                             f'attachment; filename="{fname}"'})
+            if download in ("true", "1", "yes"):
                 fname = (f"evidence-pack-{(tournament or 'programme').strip() or 'all'}"
                          f".json")
                 return Response(

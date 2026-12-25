@@ -14,7 +14,7 @@ from datetime import date
 
 from ..runtime import RT
 from ..store import now
-from ..tools.domain import FRESH_DAYS, STAFFING
+from ..tools.domain import FRESH_DAYS, STAFFING, _reply_confirms_availability
 
 # Requirement keys -> (display requirement, responsible agent, mandatory)
 REQUIREMENTS = {
@@ -38,6 +38,25 @@ REQUIREMENTS = {
 
 PLACEHOLDERS = {"", "tbd", "tbc", "to be decided", "to be confirmed", "?",
                 "winner sf1", "winner sf2", "winner sf3", "1st", "2nd", "3rd", "4th"}
+
+# Disruption statuses that still put readiness at risk. Mirrors
+# disruptions.ACTIVE_STATUSES (kept local to avoid a circular import).
+_ACTIVE_DISRUPTIONS = ("reported", "planning", "awaiting_approval", "executing")
+
+# Document types a venue must evidence before it can host a match. A single
+# "a document exists" check is not enough — each required kind needs its own
+# verified, unexpired record for the booked venue.
+REQUIRED_VENUE_DOC_TYPES = ("safety", "insurance", "fire")
+
+# Tier-3+ pending approvals for tools that commit money or contractual spend.
+# A pending financial approval means committed spend is not yet authorised, so
+# the spending check must fail rather than merely note it.
+SPEND_APPROVAL_TOOLS = {
+    "confirm_booking", "mark_booking_confirmed", "cancel_booking", "hold_booking",
+    "record_pledge", "execute_payment", "place_order", "create_purchase_order",
+    "record_medical_booking", "book_medical_coverage", "record_commitment",
+    "record_invoice", "reconcile_invoice",
+}
 
 
 def _s(store):
@@ -86,6 +105,23 @@ def _first_match_date(store, tname):
     return dates[0] if dates else None
 
 
+def _configured_age_limit(store, tname):
+    """Age ceiling configured on the tournament record (``max_age`` /
+    ``age_limit`` integer, or an ``age_group``/``category`` label like
+    'U16', 'under-18', 'U-14'). Returns None when nothing is configured —
+    callers then fall back to the stored check's ``under`` and finally 16."""
+    rec = _tournament_rec(store, tname) or {}
+    for key in ("max_age", "age_limit"):
+        try:
+            if rec.get(key) is not None:
+                return int(rec[key])
+        except (TypeError, ValueError):
+            pass
+    label = str(rec.get("age_group") or rec.get("category") or "").strip().lower()
+    m = re.match(r"^u-?(\d{1,2})$", label) or re.match(r"^under[- ]?(\d{1,2})$", label)
+    return int(m.group(1)) if m else None
+
+
 def _age_check_for(p, on_date):
     """Return the stored eligibility check for one exact match date."""
     for check in (p.get("age_checks") or []):
@@ -95,9 +131,9 @@ def _age_check_for(p, on_date):
     return check if check.get("on_date") == on_date else {}
 
 
-def _age_eligible_on(p, on_date):
+def _age_eligible_on(store, p, tname, on_date):
     check = _age_check_for(p, on_date)
-    if not check.get("eligible"):
+    if not check:
         return False
     if not (p.get("dob") and on_date):
         return bool(check.get("eligible"))
@@ -107,7 +143,11 @@ def _age_eligible_on(p, on_date):
     except (TypeError, ValueError):
         return False
     age = day.year - born.year - ((day.month, day.day) < (born.month, born.day))
-    return age < 16
+    # The configured competition category wins over the stored check's `under`
+    # and its `eligible` flag (both computed under the old limit), so a
+    # tournament re-categorised e.g. U16 -> U18 re-evaluates correctly.
+    limit = _configured_age_limit(store, tname) or check.get("under") or 16
+    return age < limit
 
 
 def _participant_cleared(store, p, tname, on_date=None):
@@ -115,7 +155,7 @@ def _participant_cleared(store, p, tname, on_date=None):
             and p.get("consent_verified_at") and p.get("dob_verified_at")):
         return False
     day = on_date or _first_match_date(store, tname)
-    return bool(day) and _age_eligible_on(p, day)
+    return bool(day) and _age_eligible_on(store, p, tname, day)
 
 
 # -- evidence helpers ---------------------------------------------------------
@@ -194,6 +234,8 @@ def _ctx(store, tname):
         "commitments": _find(store, "commitment"),
         "approvals": _find(store, "approval"),
         "interactions": _find(store, "interaction"),
+        "disruptions": [d for d in _find(store, "disruption")
+                        if d.get("status") in _ACTIVE_DISRUPTIONS],
         "contacts": {c["id"]: c for c in _find(store, "contact")},
         "venues": {v["id"]: v for v in _find(store, "venue")},
         "sport": _sport(store),
@@ -292,6 +334,10 @@ def _check_venue(ctx, m):
                 action="Confirm a venue booking for this match date and venue.")
 
 
+def _doc_type(d):
+    return d.get("doc_type") or d.get("kind") or "safety"
+
+
 def _check_venue_docs(ctx, m):
     booking, booking_problems = _select_venue_booking(ctx, m)
     venue_id = (booking or {}).get("venue")
@@ -300,24 +346,34 @@ def _check_venue_docs(ctx, m):
                     "No confirmed venue booking identifies the venue for these documents",
                     action="Confirm the venue booking before verifying venue documents.")
     docs = [d for d in ctx["venue_docs"] if d.get("venue") == venue_id]
-    today = date.today().isoformat()
-    verified = [d for d in docs if d.get("verified") and d.get("verified_by")
-                and (not d.get("expires_at") or d["expires_at"] >= today)]
+    # Expiry is judged against the MATCH date, not today: a document that
+    # expires mid-tournament must already fail for later fixtures.
+    horizon = m.get("date") or date.today().isoformat()
+    verified = [d for d in docs if d.get("verified") and d.get("verified_by")]
+    verified_ids = {d["id"] for d in verified}
     if not docs:
         return _chk("venue_documents", False, "No venue safety documents for this venue",
                     action="Obtain and verify venue safety documents for this venue.")
-    expired = [d["id"] for d in docs if d.get("expires_at") and d["expires_at"] < today]
-    unverified = [d["id"] for d in docs if not d.get("verified") or not d.get("verified_by")]
+    unverified = [d["id"] for d in docs if d["id"] not in verified_ids]
+    expired = [d["id"] for d in verified
+               if d.get("expires_at") and d["expires_at"] < horizon]
+    # Every required document type needs its own verified, unexpired record —
+    # one certificate cannot stand in for the others.
+    current_types = {_doc_type(d) for d in verified
+                     if not (d.get("expires_at") and d["expires_at"] < horizon)}
+    missing_types = [t for t in REQUIRED_VENUE_DOC_TYPES if t not in current_types]
     problems = []
     if unverified:
         problems.append(f"{len(unverified)} document(s) unverified")
     if expired:
-        problems.append(f"{len(expired)} document(s) expired")
+        problems.append(f"{len(expired)} document(s) expired before {horizon}")
+    if missing_types:
+        problems.append("missing required document type(s): " + ", ".join(missing_types))
     latest = max((d.get("verified_at") or d.get("created") or "" for d in verified),
                  default="")
     return _chk("venue_documents", not problems, "; ".join(problems),
                 evidence=",".join(d["id"] for d in docs), evidence_at=latest or None,
-                action="Verify current venue safety documents.")
+                action="Verify current venue safety documents for every required type.")
 
 
 def _check_participants(ctx, m):
@@ -355,9 +411,18 @@ def _reply_covers(store, out_id, contact_id, on_date, role, tname):
     return not tname
 
 
+def _credential_valid_on(store, contact_id, role, on_date):
+    """A verified staff credential that has not expired before the shift date."""
+    creds = _find(store, "staff_credential", contact=contact_id, role=role)
+    return any(x.get("verified")
+               and (not x.get("expires_at") or x["expires_at"] >= (on_date or ""))
+               for x in creds)
+
+
 def _usable_assignment(store, ctx, a, m):
-    """Assignment counts only with a real availability reply and, for
-    qualified roles, verified human qualification + credential."""
+    """Assignment counts only with a real availability reply that actually
+    confirms availability, and for qualified roles a human-verified
+    qualification plus a credential valid on the match date."""
     if a.get("match"):
         if a["match"] != m["id"] or a.get("date") != m.get("date"):
             return False
@@ -365,6 +430,8 @@ def _usable_assignment(store, ctx, a, m):
         return False
     ev = _get(store, a.get("evidence") or "")
     if not ev or ev.get("direction") != "in":
+        return False
+    if not _reply_confirms_availability(ev):
         return False
     if not _reply_covers(store, ev.get("reply_to_interaction_id"),
                          a.get("contact"), a.get("date"), a.get("role"),
@@ -376,8 +443,7 @@ def _usable_assignment(store, ctx, a, m):
             return False
         if c.get("qualification_verified_by") != "human":
             return False
-        creds = _find(store, "staff_credential", contact=a.get("contact"), role=a["role"])
-        if not any(x.get("verified") for x in creds):
+        if not _credential_valid_on(store, a.get("contact"), a["role"], m.get("date")):
             return False
     return True
 
@@ -420,9 +486,8 @@ def _check_staffing_qualification(store, ctx, m):
         elif c.get("qualification_verified_by") != "human":
             problems.append(f"{name}: {role} qualification not human-verified")
         else:
-            creds = _find(store, "staff_credential", contact=a.get("contact"), role=role)
-            if not any(x.get("verified") for x in creds):
-                problems.append(f"{name}: no verified {role} credential")
+            if not _credential_valid_on(store, a.get("contact"), role, m.get("date")):
+                problems.append(f"{name}: no verified {role} credential valid on {m.get('date')}")
     latest = max((a.get("created") or "" for a in covering), default="")
     return [_chk("staffing_qualification", not problems,
                  "; ".join(problems) or "Qualifications verified",
@@ -503,9 +568,33 @@ def _check_medical(store, ctx, m):
     )
 
 
+def _active_disruption(ctx, m, scenario):
+    """An unresolved disruption of `scenario` that covers this match — by
+    stored affected-match id, or by tournament+date for date-scoped alerts."""
+    for d in ctx.get("disruptions") or []:
+        if (d.get("scenario") or d.get("kind")) != scenario:
+            continue
+        for am in d.get("affected_matches") or []:
+            if am.get("match_id") == m["id"]:
+                return d
+        ddate = d.get("on_date") or (d.get("fields") or {}).get("on_date")
+        if ddate and ddate == m.get("date"):
+            tnames = set(d.get("affected_tournaments") or [])
+            if not tnames or ctx["tname"] in tnames \
+                    or any(am.get("tournament") == ctx["tname"]
+                           for am in d.get("affected_matches") or []):
+                return d
+    return None
+
+
 def _check_weather(store, ctx, m, live_mode):
     d = m.get("date")
     checks = [c for c in ctx["weather"] if c.get("on_date") == d]
+    disruption = _active_disruption(ctx, m, "weather_warning")
+    if disruption and not checks:
+        return _chk("weather", False,
+                    f"Active weather warning ({disruption['id']}); no weather check for {d}",
+                    action="Record a fresh weather check and a human safety decision, or postpone.")
     if not checks:
         return _chk("weather", False, f"No weather check recorded for {d}",
                     action="Record a weather check for this match date.")
@@ -529,6 +618,9 @@ def _check_weather(store, ctx, m, live_mode):
     if live_mode and latest.get("simulated"):
         problems.append("weather data is simulated on a live programme")
     material = [a for a in (forecast.get("alerts") or []) if a != "lightning_data_unavailable"]
+    if disruption:
+        problems.append(f"active weather warning disruption {disruption['id']} "
+                        "needs a human safety decision or postponement")
     if material:
         decision = next((x for x in ctx["weather_decisions"]
                          if x.get("on_date") == d
@@ -557,30 +649,51 @@ def _equipment_linked(ctx, o, m):
     return bool(match_ids)
 
 
+def _equipment_problems(ctx, o, m):
+    """Why an order cannot satisfy this match's equipment requirement."""
+    problems = []
+    if o.get("status") not in ("confirmed", "ordered", "in_transit", "delivered"):
+        problems.append(f"status {o.get('status')}")
+    if not _equipment_linked(ctx, o, m):
+        problems.append("not linked to this match/tournament")
+    on = m.get("date") or ""
+    if not o.get("expected_delivery"):
+        problems.append("no expected delivery date")
+    elif on and o["expected_delivery"] > on:
+        problems.append(f"expected {o['expected_delivery']} after {on}")
+    # 'delivered' must carry real delivery evidence; 'ordered'/'in_transit'
+    # count as en route only because expected_delivery bounds the arrival.
+    if o.get("status") == "delivered" \
+            and not (o.get("delivered_at") or o.get("delivery_note")):
+        problems.append("marked delivered without delivery evidence")
+    # Optional structured quantities: every line must order a positive amount.
+    for line in (o.get("lines") or []):
+        if isinstance(line, dict) and not (line.get("quantity") or 0) > 0:
+            problems.append(f"line '{line.get('item') or '?'}' has no positive quantity")
+    # Sport compatibility when both sides declare one.
+    if o.get("sport") and ctx.get("sport") and o["sport"] != ctx["sport"]:
+        problems.append(f"sport '{o['sport']}' incompatible with '{ctx['sport']}'")
+    return problems
+
+
 def _check_equipment(ctx, m):
-    ready_status = ("confirmed", "ordered", "in_transit", "delivered")
     orders = [o for o in ctx["orders"]
-              if o.get("status") in ready_status
+              if o.get("status") in ("confirmed", "ordered", "in_transit", "delivered")
               and _equipment_linked(ctx, o, m)
-              and o.get("items")
-              and o.get("expected_delivery")
-              and o["expected_delivery"] <= (m.get("date") or "")]
+              and o.get("items")]
+    ready = [o for o in orders if not _equipment_problems(ctx, o, m)]
     problems = []
     for o in ctx["orders"]:
-        if o.get("status") not in ready_status:
-            problems.append(f"{o['id']} status {o.get('status')}")
-        elif not _equipment_linked(ctx, o, m):
-            problems.append(f"{o['id']} not linked to this match/tournament")
-        elif not o.get("expected_delivery"):
-            problems.append(f"{o['id']} has no expected delivery date")
-        elif o["expected_delivery"] > (m.get("date") or ""):
-            problems.append(f"{o['id']} expected {o['expected_delivery']} after {m.get('date')}")
-    return _chk("equipment", bool(orders),
-                f"{len(orders)} linked procurement order(s) ready" if orders
+        probs = _equipment_problems(ctx, o, m)
+        if probs and (o.get("status") in ("confirmed", "ordered", "in_transit", "delivered")
+                      or _equipment_linked(ctx, o, m)):
+            problems.append(f"{o['id']}: {'; '.join(probs[:3])}")
+    return _chk("equipment", bool(ready),
+                f"{len(ready)} linked procurement order(s) ready" if ready
                 else "No compatible equipment order ready" +
                      (f"; issues: {'; '.join(problems[:4])}" if problems else "; no orders on file"),
-                evidence=",".join(o["id"] for o in orders[:5]) or None,
-                evidence_at=max((o.get("created") or "" for o in orders), default="") or None,
+                evidence=",".join(o["id"] for o in ready[:5]) or None,
+                evidence_at=max((o.get("created") or "" for o in ready), default="") or None,
                 action="Link a compatible order to this match with a delivery date on or before match day.")
 
 
@@ -591,6 +704,7 @@ def _check_spending(ctx, m):
     pending = [a for a in ctx["approvals"]
                if a.get("decision") == "pending" and not a.get("superseded")
                and (a.get("tier") or 0) >= 3]
+    pending_spend = [a for a in pending if a.get("tool") in SPEND_APPROVAL_TOOLS]
     problems = []
     if not total:
         problems.append("no programme budget recorded")
@@ -598,13 +712,17 @@ def _check_spending(ctx, m):
         problems.append(f"committed {committed} exceeds budget {total}")
     if committed and not total:
         problems.append("commitments exist without a recorded budget")
+    if pending_spend:
+        problems.append(f"{len(pending_spend)} financial approval(s) still pending "
+                        f"({', '.join(sorted({a.get('tool') for a in pending_spend}))})")
     ok = not problems
     reason = "; ".join(problems) if problems else (
         f"Budget healthy (remaining {remaining:.0f})" if total else "No budget recorded")
-    if pending:
-        reason += f"; {len(pending)} approval(s) still pending"
+    other_pending = len(pending) - len(pending_spend)
+    if other_pending:
+        reason += f"; {other_pending} non-financial approval(s) still pending"
     return _chk("spending_approval", ok, reason,
-                evidence=",".join(a["id"] for a in pending[:5]) or None,
+                evidence=",".join(a["id"] for a in pending_spend[:5]) or None,
                 action="Record the budget, resolve pending financial approvals and reduce overspending.")
 
 
@@ -613,19 +731,43 @@ EMERGENCY_PLAN_FIELDS = ("location", "entrance", "coordinator", "first_aid_conta
                          "escalation", "recording")
 
 
-def _safety_check_verified(ctx, check):
-    today = date.today().isoformat()
+def _safety_check_verified(ctx, check, on_date=None):
+    """A safety check counts only when a HUMAN verified it and the verification
+    has not expired before the match date."""
+    horizon = on_date or date.today().isoformat()
     rows = [r for r in _find(ctx["store"], "safety", tournament=ctx["tname"], check=check)
             if r.get("status") == "verified"
-            and (not r.get("expires_at") or r["expires_at"] >= today)]
+            and r.get("verified_by") == "human" and r.get("verified_at")
+            and (not r.get("expires_at") or r["expires_at"] >= horizon)]
     return rows[-1] if rows else None
+
+
+_CONTACT_DETAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _emergency_entry_reachable(ctx, e):
+    """An emergency contact entry is only reachable when it points at a real
+    contact record or carries a plausible phone number / email address."""
+    if not isinstance(e, dict):
+        return False
+    cid = e.get("contact_id")
+    if cid:
+        return bool(_get(ctx["store"], cid))
+    detail = str(e.get("phone_or_email") or e.get("email") or e.get("phone") or "").strip()
+    if not detail:
+        return False
+    if "@" in detail:
+        return bool(_CONTACT_DETAIL_RE.match(detail))
+    return len(re.sub(r"\D", "", detail)) >= 7
 
 
 def _check_emergency(ctx, m):
     plans = ctx["emergency_plans"]
     contacts = ctx["emergency_contacts"]
+    on_date = m.get("date")
     problems = []
     plan = None
+    plan_notes = []
     for p in plans:
         nested = p.get("plan") or {}
         missing = [k for k in EMERGENCY_PLAN_FIELDS
@@ -633,26 +775,40 @@ def _check_emergency(ctx, m):
         if not missing:
             plan = p
             break
-        problems.append(f"plan {p['id']} missing {', '.join(missing)}")
+        plan_notes.append(f"plan {p['id']} missing {', '.join(missing)}")
+    if plan is None:
+        problems.extend(plan_notes)
     if not plans:
         problems.append("no emergency response plan")
     contact_rec = None
+    contact_notes = []
     for c in contacts:
         entries = c.get("contacts") or []
         roles = {e.get("role") for e in entries if isinstance(e, dict)}
-        reachable = [e for e in entries
-                     if isinstance(e, dict) and (e.get("contact_id") or e.get("phone_or_email") or e.get("email"))]
-        if {"event_lead", "first_aid"} <= roles and reachable:
-            contact_rec = c
-            break
-        problems.append(f"contacts {c['id']} lack authorised event_lead/first_aid reachability")
+        reachable = [e for e in entries if _emergency_entry_reachable(ctx, e)]
+        if not ({"event_lead", "first_aid"} <= roles and reachable):
+            contact_notes.append(
+                f"contacts {c['id']} lack authorised event_lead/first_aid reachability")
+            continue
+        # the designated roles themselves must each be reachable
+        bad = [e.get("role") for e in entries
+               if isinstance(e, dict) and e.get("role") in ("event_lead", "first_aid")
+               and not _emergency_entry_reachable(ctx, e)]
+        if bad:
+            contact_notes.append(
+                f"contacts {c['id']} have unreachable {', '.join(sorted(set(bad)))} entries")
+            continue
+        contact_rec = c
+        break
+    if contact_rec is None:
+        problems.extend(contact_notes)
     if not contacts:
         problems.append("no emergency contacts recorded")
     evidence_rows = []
     for check in ("emergency_plan", "emergency_contacts"):
-        rec = _safety_check_verified(ctx, check)
+        rec = _safety_check_verified(ctx, check, on_date)
         if not rec:
-            problems.append(f"{check} is not human-verified")
+            problems.append(f"{check} is not human-verified for {on_date or 'the match date'}")
         else:
             evidence_rows.append(rec)
     latest = max([*(p.get("verified_at") or p.get("created") or "" for p in plans),
@@ -678,8 +834,14 @@ def _run_sheet_covers(sheet, m):
 def _check_run_sheet(ctx, m):
     sheets = [s for s in ctx["run_sheets"] if not s.get("invalidated")]
     fingerprint = _fingerprint(store=ctx["store"], ctx=ctx)
+    version = _assessment_version(ctx=ctx)
+    # A sign-off is current only when BOTH its material fingerprint and the
+    # full assessment version (which covers medical, staffing, participant,
+    # weather, venue-document and incident evidence) still match. Any change
+    # to that evidence produces a new version and stale sign-offs/sheets fail.
     current = [s for s in ctx["signoffs"]
-               if not s.get("invalidated") and s.get("fingerprint") == fingerprint]
+               if not s.get("invalidated") and s.get("fingerprint") == fingerprint
+               and s.get("assessment_version") == version]
     current_ids = {x["id"]: x for x in current}
     valid = [s for s in sheets
              if s.get("signoff_id") in current_ids
@@ -723,6 +885,57 @@ def _fingerprint(store=None, ctx=None):
     matches = sorted((m["id"], m.get("date"), m.get("stage"), m.get("team_a"), m.get("team_b"))
                      for m in ctx["matches"])
     return _digest("fingerprint", tname, matches, venues, bookings)
+
+
+def _sorted_records(records):
+    return sorted(records, key=lambda r: r.get("id", ""))
+
+
+def _assessment_version(store=None, ctx=None):
+    """Store-param mirror of ``domain._assessment_version``: a canonical digest
+    of every piece of tournament safety evidence. Any material change — new
+    incident, booking, credential, document, forecast, plan, contact, staffing
+    or safeguarding record — yields a different version, so stale sign-offs and
+    run sheets stop counting. Uses the tournament's resolved name as the digest
+    key, matching the domain function when it is called with the canonical name.
+    """
+    if ctx is None:
+        return ""
+    from ..policy import _digest
+    st = ctx["store"]
+    tname = ctx["tname"]
+    match_ids = {m["id"] for m in st.find("match", tournament=tname)}
+    match_dates = {m["date"] for m in st.find("match", tournament=tname)}
+    med_bookings = _sorted_records([b for b in st.find("medical_booking")
+                                    if b.get("tournament") == tname])
+    med_booking_ids = {b["id"] for b in med_bookings}
+    venue_bookings = _sorted_records([b for b in st.find("booking")
+                                      if b.get("tournament") == tname
+                                      or (not b.get("tournament")
+                                          and b.get("date") in match_dates)])
+    venue_ids = {b.get("venue") for b in venue_bookings if b.get("venue")}
+    parts = {
+        "matches": _sorted_records(st.find("match", tournament=tname)),
+        "venues": _sorted_records([v for v in st.find("venue") if v["id"] in venue_ids]),
+        "venue_bookings": venue_bookings,
+        "risk_assessments": _sorted_records(st.find("risk_assessment", tournament=tname)),
+        "safety_checks": _sorted_records(st.find("safety", tournament=tname)),
+        "medical_quotes": _sorted_records([q for q in st.find("medical_quote")
+                                           if q.get("tournament") == tname]),
+        "medical_bookings": med_bookings,
+        "medical_credentials": _sorted_records([c for c in st.find("medical_credential")
+                                                if c.get("booking") in med_booking_ids]),
+        "venue_documents": _sorted_records(st.find("venue_doc", tournament=tname)),
+        "weather": _sorted_records(st.find("weather_check", tournament=tname)),
+        "weather_decisions": _sorted_records(st.find("weather_decision", tournament=tname)),
+        "emergency_plans": _sorted_records(st.find("emergency_plan", tournament=tname)),
+        "emergency_contacts": _sorted_records(st.find("emergency_contacts", tournament=tname)),
+        "incidents": _sorted_records(st.find("incident", tournament=tname)),
+        "staffing": _sorted_records([a for a in st.find("assignment")
+                                     if a.get("tournament") == tname or a.get("match") in match_ids]),
+        "participants": _sorted_records(st.find("participant", tournament=tname)),
+    }
+    return _digest("assessment", tname, parts)
 
 
 def match_checks(store, ctx, m, live_mode=None):

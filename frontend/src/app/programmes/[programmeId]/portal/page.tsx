@@ -18,6 +18,10 @@ export default function PortalAdminPage() {
     mutationFn: () => v1.portalToken(pid, tref || name),
     onSuccess: (r) => setToken(r.public_token),
   });
+  const rotate = useMutation({
+    mutationFn: () => v1.rotatePortalToken(pid, tref || name),
+    onSuccess: (r) => { setToken(r.public_token); setCopied(false); },
+  });
   const revoke = useMutation({
     mutationFn: () => v1.revokePortalToken(pid, tref || name),
     onSuccess: () => { setToken(null); setCopied(false); },
@@ -48,14 +52,21 @@ export default function PortalAdminPage() {
         <div className="flex flex-wrap items-center gap-2">
           <Input className="w-72" placeholder="Tournament id or name" value={tref || name}
             onChange={(e) => setTref(e.target.value)} />
-          <Button onClick={() => enable.mutate()} disabled={!tref && !name}>
-            {publicToken ? "Rotate token" : "Enable public link"}
-          </Button>
+          {publicToken ? (
+            <Button onClick={() => rotate.mutate()} disabled={rotate.isPending}>
+              {rotate.isPending ? "Rotating…" : "Rotate token"}
+            </Button>
+          ) : (
+            <Button onClick={() => enable.mutate()} disabled={!tref && !name || enable.isPending}>
+              {enable.isPending ? "Enabling…" : "Enable public link"}
+            </Button>
+          )}
           {publicToken && (
             <Button variant="danger" onClick={() => revoke.mutate()}>Revoke link</Button>
           )}
         </div>
         {enable.isError && <p className="text-xs text-red-600">{(enable.error as Error).message}</p>}
+        {rotate.isError && <p className="text-xs text-red-600">{(rotate.error as Error).message}</p>}
         {revoke.isError && <p className="text-xs text-red-600">{(revoke.error as Error).message}</p>}
       </CardContent></Card>
 

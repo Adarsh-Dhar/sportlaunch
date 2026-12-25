@@ -136,6 +136,7 @@ export interface AgentStatus {
   last_error?: string | null;
   current_task?: string | null;
   current_objective?: string | null;
+  paused?: boolean;
 }
 
 export interface BudgetSummary {
@@ -204,6 +205,8 @@ export const v1 = {
   programme: (pid: string) => api.get<Programme>(`/api/v1/programmes/${pid}`),
   overview: (pid: string) => api.get<Overview>(`/api/v1/programmes/${pid}/overview`),
   agents: (pid: string) => api.get<AgentStatus[]>(`/api/v1/programmes/${pid}/agents`),
+  agentControl: (pid: string, name: string, paused: boolean, reason = "") =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/agents/${name}/control`, { paused, reason }),
   tasks: (pid: string, params?: { status?: string; agent?: string }) => {
     const q = new URLSearchParams();
     if (params?.status) q.set("status", params.status);
@@ -246,6 +249,12 @@ export const v1 = {
     api.post(`/api/v1/programmes/${pid}/contacts`, { name, category, email, role }),
   optOutContact: (pid: string, cid: string) =>
     api.post(`/api/v1/programmes/${pid}/contacts/${cid}/opt-out`),
+  updateContact: (pid: string, cid: string, body: Record<string, unknown>) =>
+    api.patch<Rec>(`/api/v1/programmes/${pid}/contacts/${cid}`, body),
+  scheduleFollowUp: (pid: string, contact_id: string, due_date: string, note = "") =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/follow-ups`, { contact_id, due_date, note }),
+  completeFollowUp: (pid: string, fid: string) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/follow-ups/${fid}/done`),
   sponsors: (pid: string) => api.get<Record<string, unknown>[]>(`/api/v1/programmes/${pid}/sponsors`),
   outreach: (pid: string) =>
     api.get<{ outbound: Rec[]; inbound: Rec[]; campaigns: Rec[]; followups: Rec[] }>(`/api/v1/programmes/${pid}/outreach`),
@@ -300,6 +309,8 @@ export const v1 = {
     api.post<Rec>(`/api/v1/programmes/${pid}/sponsors/${sid}/pledge`, { amount, money_received }),
   sponsorDeliverable: (pid: string, sid: string, item: string, delivered: boolean) =>
     api.post<Rec>(`/api/v1/programmes/${pid}/sponsors/${sid}/deliverable`, { item, delivered }),
+  updateSponsor: (pid: string, sid: string, body: Record<string, unknown>) =>
+    api.patch<Rec>(`/api/v1/programmes/${pid}/sponsors/${sid}`, body),
   registerParticipant: (pid: string, body: Record<string, unknown>) =>
     api.post<Rec>(`/api/v1/programmes/${pid}/participants`, body),
   participantAgeCheck: (pid: string, rid: string, on_date = "", under = 16) =>
@@ -342,6 +353,11 @@ export const v1 = {
     api.post<Rec>(`/api/v1/programmes/${pid}/assignments/${aid}/cancel`, { reason }),
   createTeams: (pid: string, team_names: string[], tournament = "") =>
     api.post<Rec[]>(`/api/v1/programmes/${pid}/teams`, { team_names, tournament }),
+  updateTeam: (pid: string, tid: string, body: Record<string, unknown>) =>
+    api.patch<Rec>(`/api/v1/programmes/${pid}/teams/${tid}`, body),
+  updateMatch: (pid: string, mid: string, body: {
+    new_date?: string; slot?: number; status?: string; reason?: string;
+  }) => api.post<Rec>(`/api/v1/programmes/${pid}/matches/${mid}/update`, body),
   generateFixtures: (pid: string, start_date: string, matches_per_day = 2, tournament = "") =>
     api.post<Rec[]>(`/api/v1/programmes/${pid}/fixtures`, { start_date, matches_per_day, tournament }),
   recordMatchScore: (pid: string, mid: string, body: Record<string, unknown>) =>
@@ -362,8 +378,13 @@ export const v1 = {
     api.post<Rec>(`/api/v1/programmes/${pid}/invoices/${iid}/payment`, { amount }),
   requestSupplierQuote: (pid: string, contact_id: string, items: string) =>
     api.post<Rec>(`/api/v1/programmes/${pid}/supplier-quote-requests`, { contact_id, items }),
-  placeOrder: (pid: string, supplier: string, items: string, amount: number) =>
-    api.post<Rec>(`/api/v1/programmes/${pid}/orders`, { supplier, items, amount }),
+  placeOrder: (pid: string, supplier: string, items: string, amount: number,
+              opts: { tournament?: string; match_ids?: string[]; expected_delivery?: string } = {}) =>
+    api.post<Rec>(`/api/v1/programmes/${pid}/orders`, { supplier, items, amount, ...opts }),
+  updateOrderStatus: (pid: string, oid: string, body: {
+    status: string; note?: string; expected_delivery?: string;
+    received?: string; verify_receipt?: boolean;
+  }) => api.post<Rec>(`/api/v1/programmes/${pid}/orders/${oid}/status`, body),
   createPurchaseOrder: (pid: string, supplier: string, items: string, amount: number) =>
     api.post<Rec>(`/api/v1/programmes/${pid}/purchase-orders`, { supplier, items, amount }),
   reconcileInvoice: (pid: string, iid: string, order_id: string) =>
@@ -449,6 +470,9 @@ export const v1 = {
   portalToken: (pid: string, tref: string) =>
     api.post<{ tournament_id: string; public_token: string; name?: string }>(
       `/api/v1/programmes/${pid}/tournaments/${encodeURIComponent(tref)}/portal-token`, {}),
+  rotatePortalToken: (pid: string, tref: string) =>
+    api.post<{ tournament_id: string; public_token: string; rotations?: number; name?: string }>(
+      `/api/v1/programmes/${pid}/tournaments/${encodeURIComponent(tref)}/portal-token/rotate`, {}),
   revokePortalToken: (pid: string, tref: string) =>
     api.del<{ tournament_id: string; revoked: boolean }>(
       `/api/v1/programmes/${pid}/tournaments/${encodeURIComponent(tref)}/portal-token`),

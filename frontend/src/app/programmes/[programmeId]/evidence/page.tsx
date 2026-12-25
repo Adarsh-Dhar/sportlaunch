@@ -44,12 +44,29 @@ export default function EvidencePage() {
     URL.revokeObjectURL(url);
   };
 
+  const downloadReport = async () => {
+    const res = await fetch(`/api/v1/programmes/${pid}/evidence-pack?download=report`);
+    if (!res.ok) return;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `sportlaunch-event-report-${pid}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div className="space-y-5">
       <PageHeader
         title="Event Evidence Pack"
         description={`Generated ${String(pack.generated_at ?? "").slice(0, 19).replace("T", " ")}. Every item is labelled verified, provisional, simulated or missing.`}
-        actions={<Button variant="secondary" onClick={download}>Download JSON</Button>}
+        actions={(
+          <div className="flex gap-2">
+            <Button variant="secondary" onClick={downloadReport}>Download report</Button>
+            <Button variant="secondary" onClick={download}>Download JSON</Button>
+          </div>
+        )}
       />
 
       <div className="flex flex-wrap gap-2">

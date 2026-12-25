@@ -10,7 +10,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams } from "next/navigation";
 import { useState } from "react";
 
-const STAGES = ["prospected", "research", "qualified", "proposal", "submitted", "negotiation", "agreed", "committed", "received", "declined"];
+// Must match the stage vocabulary written by the domain tools
+// (save_sponsor / submit_application / record_interest / record_pledge).
+const STAGES = ["identified", "proposal_sent", "interest_expressed", "agreement_signed", "money_received", "declined"];
 
 export default function SponsorshipPage() {
   const { programmeId: pid } = useParams<{ programmeId: string }>();
@@ -38,6 +40,20 @@ export default function SponsorshipPage() {
   const sponsorContacts = contacts.data ?? [];
 
   const actions: RowAction[] = [
+    {
+      key: "edit", label: "Edit prospect",
+      fields: [
+        { name: "name", label: "Name", defaultValue: String(selected?.name ?? ""), required: true },
+        { name: "contact_id", label: "Contact id", defaultValue: String(selected?.contact ?? "") },
+        { name: "fit_reason", label: "Fit reason", type: "textarea", defaultValue: String(selected?.fit ?? selected?.fit_reason ?? "") },
+      ],
+      run: (v, r) => v1.updateSponsor(pid, String(r.id), {
+        name: v.name || undefined,
+        contact_id: v.contact_id || undefined,
+        fit_reason: v.fit_reason || undefined,
+      }),
+      hint: "Stage progression stays with the proposal / interest / pledge actions so the pipeline keeps its evidence trail.",
+    },
     {
       key: "proposal", label: "Submit proposal",
       fields: [{ name: "proposal_text", label: "Proposal text", type: "textarea", required: true }],

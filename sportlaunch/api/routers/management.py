@@ -19,7 +19,9 @@ def _path_capability(path: str):
     if "/organisations" in path:
         return "community"
     if "/participants" in path:
-        if any(x in path for x in ("/verify-age", "/verify-consent", "/approve", "/flag")):
+        if any(x in path for x in ("/verify-age", "/age-check", "/consent-request",
+                                   "/record-consent", "/verify-consent",
+                                   "/approve", "/flag")):
             return "safeguarding"
         return "participants"
     if "/sponsors" in path:
@@ -158,6 +160,26 @@ def sponsor_deliverable(pid: str, sid: str, body: DeliverableIn,
                         user=Depends(current_user)):
     programme_for_user(pid, user)
     return _run(pid, d.track_deliverable, sid, body.item, body.delivered)
+
+
+class SponsorPatch(BaseModel):
+    name: str | None = None
+    contact_id: str | None = None
+    fit_reason: str | None = None
+
+
+@router.patch("/programmes/{pid}/sponsors/{sid}")
+def update_sponsor(pid: str, sid: str, body: SponsorPatch,
+                   user=Depends(current_user)):
+    """Edit prospect details. Stage changes still go through the evidence
+    tools (proposal, interest, pledge) so the pipeline stays honest."""
+    programme_for_user(pid, user)
+    patch = body.model_dump(exclude_none=True)
+    if not patch:
+        raise HTTPException(400, "nothing to update")
+    return _run(pid, d.update_sponsor, sid,
+                patch.get("name"), patch.get("contact_id"),
+                patch.get("fit_reason"))
 
 
 # -- participants & safeguarding ----------------------------------------------
@@ -432,6 +454,23 @@ def create_teams(pid: str, body: TeamsIn, user=Depends(current_user)):
                 body.team_names)
 
 
+class TeamPatch(BaseModel):
+    name: str | None = None
+    organisation: str | None = None
+    contact: str | None = None
+    status: str | None = None
+
+
+@router.patch("/programmes/{pid}/teams/{tid}")
+def update_team(pid: str, tid: str, body: TeamPatch,
+                user=Depends(current_user)):
+    programme_for_user(pid, user)
+    patch = body.model_dump(exclude_none=True)
+    if not patch:
+        raise HTTPException(400, "nothing to update")
+    return _run(pid, d.update_team, tid, **patch)
+
+
 class FixturesIn(BaseModel):
     tournament: str = ""
     start_date: str
@@ -469,6 +508,23 @@ def record_match_score(pid: str, mid: str, body: ScoreIn,
 def verify_result(pid: str, mid: str, user=Depends(current_user)):
     programme_for_user(pid, user)
     return _run(pid, d.verify_match_result, mid)
+
+
+class MatchUpdateIn(BaseModel):
+    new_date: str | None = None
+    slot: int | None = None
+    status: str | None = None        # scheduled | in_progress | postponed | cancelled
+    reason: str = ""
+
+
+@router.post("/programmes/{pid}/matches/{mid}/update")
+def update_match(pid: str, mid: str, body: MatchUpdateIn,
+                 user=Depends(current_user)):
+    """Reschedule, postpone or cancel a fixture. Completed/verified matches
+    are immutable; cancelled matches drop out of coverage calculations."""
+    programme_for_user(pid, user)
+    return _run(pid, d.update_match, mid, body.new_date, body.slot,
+                body.status, body.reason)
 
 
 @router.post("/programmes/{pid}/tournament/bracket")
@@ -553,12 +609,34 @@ class OrderIn(BaseModel):
     items: str
     amount: float = Field(gt=0)
     tournament: str = ""
+    match_ids: list[str] = []
+    expected_delivery: str = ""
 
 
 @router.post("/programmes/{pid}/orders")
 def order(pid: str, body: OrderIn, user=Depends(current_user)):
     programme_for_user(pid, user)
-    return _run(pid, d.place_order, body.supplier, body.items, body.amount)
+    return _run(pid, d.place_order, body.supplier, body.items, body.amount,
+                body.tournament or _first_tournament_ref(pid),
+                body.match_ids, body.expected_delivery)
+
+
+class OrderStatusIn(BaseModel):
+    status: str
+    note: str = ""
+    expected_delivery: str = ""
+    received: str = ""
+    verify_receipt: bool = False
+
+
+@router.post("/programmes/{pid}/orders/{oid}/status")
+def order_status(pid: str, oid: str, body: OrderStatusIn,
+                 user=Depends(current_user)):
+    """Order lifecycle: confirmed, in_transit, delivered, partial, delayed,
+    failed or cancelled — plus receipt verification and delivery dates."""
+    programme_for_user(pid, user)
+    return _run(pid, d.update_order_status, oid, body.status, body.note,
+                body.expected_delivery, body.received, body.verify_receipt)
 
 
 class PurchaseOrderIn(BaseModel):

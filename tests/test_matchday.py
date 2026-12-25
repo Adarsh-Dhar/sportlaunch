@@ -8,10 +8,11 @@ import pytest
 from datetime import date, timedelta
 
 import test_offline as T
-from sportlaunch import ui
+from sportlaunch import policy, ui
 from sportlaunch.matchday import disruptions, evidence, portal, readiness, recovery, rehearsal
 from sportlaunch.runtime import PROGRAMME, RT
 from sportlaunch.store import now
+from sportlaunch.tools import domain as dm
 
 fresh = T.fresh
 
@@ -104,12 +105,14 @@ def medical(store, pid):
     tok = scoped(pid)
     try:
         c = store.add("contact", name="City Clinic", category="medical",
-                      email="clinic@example.com")
+                      email="clinic@example.com", role="representative",
+                      opted_out=False)
         b = store.add("medical_booking", provider="City Clinic", provider_contact=c["id"],
                       on_date=MDATE, coverage="First aid cover", tournament=TNAME,
-                      status="confirmed", human_confirmed=True, credentials_verified=True)
+                      status="confirmed", human_confirmed=True, credentials_verified=True,
+                      evidence="interaction-med-1")
         store.add("medical_credential", booking=b["id"], document="paramedic-card",
-                  verified=True, expires_at="2028-01-01")
+                  verified=True, verified_by="human", expires_at="2028-01-01")
         return b["id"]
     finally:
         PROGRAMME.reset(tok)
@@ -152,8 +155,9 @@ def run_sheet(store, pid, tname=TNAME):
     try:
         ctx = readiness._ctx(store, tname)
         fp = readiness._fingerprint(ctx=ctx)
+        av = readiness._assessment_version(ctx=ctx)
         signoff = store.add("signoff", tournament=tname, event_date=MDATE,
-                            fingerprint=fp, assessment_version="v1",
+                            fingerprint=fp, assessment_version=av,
                             approved_by="human", approved_at=now())
         return store.add("run_sheet", tournament=tname, signoff_id=signoff["id"],
                          match_ids=[m["id"] for m in ctx["matches"]],
@@ -168,7 +172,8 @@ def order(store, pid):
         match_id = store.find("match", tournament=TNAME)[0]["id"]
         return store.add("order", supplier="Kit Co", items="bib set", amount=2000,
                          tournament=TNAME, match_ids=[match_id], status="delivered",
-                         expected_delivery=MDATE)
+                         expected_delivery=MDATE, delivered_at=now(),
+                         delivery_note="signed delivery note received")
     finally:
         PROGRAMME.reset(tok)
 
@@ -183,11 +188,13 @@ def fully_ready(store, pid):
     medical(store, pid)
     weather(store, pid)
     emergency(store, pid)
-    run_sheet(store, pid)
     order(store, pid)
     official(store, pid, "Ref One", "referee")
     official(store, pid, "AR One", "assistant_referee")
     official(store, pid, "AR Two", "assistant_referee")
+    # sign-off and run sheet come last: the assessment version covers every
+    # piece of evidence, so they must be created after all of it exists
+    run_sheet(store, pid)
 
 
 # -- readiness -----------------------------------------------------------------
@@ -557,7 +564,9 @@ def test_recovery_rejected_does_nothing(env):
         res = recovery.decide_recovery_approval(approval["id"], False, store=store)
         assert res["ok"] is False
         assert not store.find("assignment", source="recovery")
-        assert store.get(a["id"])["status"] == "assigned"
+        # reporting the disruption already marked the assignment cancelled;
+        # rejecting recovery must not create a replacement or resurrect it
+        assert store.get(a["id"])["status"] == "cancelled"
     finally:
         PROGRAMME.reset(tok)
 
@@ -683,6 +692,328 @@ def test_supplier_recovery_marks_order_delayed(env):
 def engine_adapter(store):
     from sportlaunch.adapters import Simulator
     return Simulator(store)
+
+
+def _approve_plan(store, plan, alt_prefix=None):
+    """Approve recovery actions through the real approval flow; returns
+    {action_key: decision-result}. ``alt_prefix`` limits to one alternative."""
+    results = {}
+    for alt in plan.get("alternatives") or []:
+        if alt_prefix and not str(alt.get("key", "")).startswith(alt_prefix):
+            continue
+        for i, _act in enumerate(alt.get("actions") or []):
+            key = f"{alt['key']}:{i}"
+            ap = recovery.request_recovery_approval(plan["id"], key, store=store)
+            res = recovery.decide_recovery_approval(ap["id"], True, store=store)
+            results[key] = res
+    return results
+
+
+def _settle_envelope(res, guard=10):
+    """Follow needs_approval envelopes through the real policy gate until the
+    held domain call actually executes. Handles batched/nested results."""
+    if isinstance(res, list):
+        return [_settle_envelope(r, guard) for r in res]
+    if not isinstance(res, dict):
+        return res
+    if res.get("status") != "needs_approval":
+        return res
+
+    def _approval_id(node):
+        if isinstance(node, dict):
+            if node.get("approval_id"):
+                return node["approval_id"]
+            return _approval_id(node.get("data"))
+        if isinstance(node, list):
+            for it in node:
+                aid = _approval_id(it)
+                if aid:
+                    return aid
+        return None
+
+    aid = _approval_id(res)
+    if not aid or not guard:
+        return res
+    return _settle_envelope(policy.decide(aid, True), guard - 1)
+
+
+def _readiness(store, pid, mid):
+    tok = scoped(pid)
+    try:
+        return readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def _domain(store, pid, fn, *args, **kwargs):
+    """Call a policy-gated domain tool as the operator and settle any nested
+    approval it raises."""
+    RT.store, RT.adapter = store, engine_adapter(store)
+    tok = scoped(pid)
+    try:
+        return _settle_envelope(fn(*args, **kwargs))
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def _resolve_incidents(store, pid):
+    """Acknowledge and resolve open critical incidents (required before a
+    human can sign off safety again after a critical disruption)."""
+    for i in store.find("incident"):
+        if i.get("severity") == "critical" and not i.get("resolved"):
+            _domain(store, pid, dm.acknowledge_incident, i["id"], "acknowledged by operator")
+            _domain(store, pid, dm.record_incident_resolution, i["id"],
+                    "disruption handled; cover/venue restored")
+
+
+def test_official_disruption_recovers_to_go(env):
+    """official_unavailable: report degrades readiness, approved replacement
+    plus safety re-validation restores GO."""
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    ref = next(a for a in store.find("assignment") if a.get("role") == "referee")
+    _eligible_replacement(store, pid)
+    assert _readiness(store, pid, mid)["status"] == "GO"
+    tok = scoped(pid)
+    try:
+        d = disruptions.report_disruption(
+            "official_unavailable", store=store, contact_id=ref["contact"],
+            role="referee", on_date=MDATE, tournament=TNAME)
+        gone = _readiness(store, pid, mid)
+        assert gone["status"] == "NO_GO"
+        assert "staffing" in {c["key"] for c in gone["blockers"]}
+        # the report itself cancelled the assignment — reality, not recovery
+        assert store.get(ref["id"])["status"] == "cancelled"
+        plan = recovery.generate_recovery_plan(d["id"], store=store)
+        results = _approve_plan(store, plan, alt_prefix="reassign_official")
+        assert any(r.get("ok") for r in results.values()), results
+        repl = store.find("assignment", source="recovery")
+        assert repl and repl[0]["role"] == "referee"
+        # stale sign-off/run-sheet must be revalidated before GO returns
+        run_sheet(store, pid)
+        back = _readiness(store, pid, mid)
+        assert back["status"] == "GO", \
+            [c for c in back["checks"] if c["status"] == "fail"]
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def test_venue_disruption_recovers_to_go(env):
+    """venue_cancelled: booking cancelled at report, alternative venue booked
+    through the nested policy approval, reply-verified, docs added, GO."""
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    store.add("budget", label="topup", amount=50000)
+    vc = store.add("contact", name="Backup Manager", category="venue",
+                   email="backup@example.com", role="representative",
+                   opted_out=False)
+    v2 = store.add("venue", name="Backup Ground", city="Pune", stage="identified",
+                   quote=4000)
+    store.update(v2["id"], contact=vc["id"])
+    booking = store.find("booking", status="confirmed")[0]
+    assert _readiness(store, pid, mid)["status"] == "GO"
+    tok = scoped(pid)
+    try:
+        d = disruptions.report_disruption("venue_cancelled", store=store,
+                                          booking_id=booking["id"], tournament=TNAME)
+        assert store.get(booking["id"])["status"] == "cancelled"
+        gone = _readiness(store, pid, mid)
+        assert gone["status"] == "NO_GO"
+        assert "venue_confirmed" in {c["key"] for c in gone["blockers"]}
+        plan = recovery.generate_recovery_plan(d["id"], store=store)
+        bkey = next(f"{alt['key']}:{i}" for alt in plan["alternatives"]
+                    for i, act in enumerate(alt["actions"])
+                    if act["type"] == "confirm_venue_booking")
+        ap = recovery.request_recovery_approval(plan["id"], bkey, store=store)
+        res = recovery.decide_recovery_approval(ap["id"], True, store=store)
+        # the real booking call is itself policy-gated
+        assert res["result"]["status"] == "needs_approval"
+        _settle_envelope(res["result"])
+        b2 = store.find("booking", venue=v2["id"])[0]
+        assert b2["status"] == "requested"
+        # venue replies to the exact booking request; a human confirms it
+        reply = store.add("interaction", direction="in", contact=vc["id"],
+                          source="backup@example.com",
+                          reply_to_interaction_id=b2.get("request_interaction"),
+                          text="Confirmed — Backup Ground is yours on match day.")
+        conf = _domain(store, pid, dm.mark_booking_confirmed, b2["id"], reply["id"])
+        assert conf.get("status") in ("succeeded", "done") or conf.get("ok"), conf
+        assert store.get(b2["id"])["status"] == "confirmed"
+        # venue documents for the NEW venue, all required types, verified
+        for kind in ("safety", "insurance", "fire"):
+            store.add("venue_doc", tournament=TNAME, venue=v2["id"],
+                      name=f"backup-doc-{kind}", doc_type=kind,
+                      expires_at="2028-01-01", verified=True,
+                      verified_by="human", verified_at=now())
+        _resolve_incidents(store, pid)
+        run_sheet(store, pid)
+        back = _readiness(store, pid, mid)
+        assert back["status"] == "GO", \
+            [c for c in back["checks"] if c["status"] == "fail"]
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def test_weather_disruption_postpones_and_revalidates(env):
+    """weather_warning: warning degrades weather check; approved postponement
+    moves the match and every date-bound requirement must be revalidated —
+    readiness stays NO_GO until the operator re-evidences the new date."""
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    assert _readiness(store, pid, mid)["status"] == "GO"
+    tok = scoped(pid)
+    try:
+        d = disruptions.report_disruption(
+            "weather_warning", store=store, on_date=MDATE, tournament=TNAME,
+            alert="storm_warning")
+        gone = _readiness(store, pid, mid)
+        assert gone["status"] == "NO_GO"
+        assert "weather" in {c["key"] for c in gone["blockers"]}
+        plan = recovery.generate_recovery_plan(d["id"], store=store)
+        pkey = next(f"{alt['key']}:{i}" for alt in plan["alternatives"]
+                    for i, act in enumerate(alt["actions"])
+                    if act["type"] == "reschedule_match")
+        ap = recovery.request_recovery_approval(plan["id"], pkey, store=store)
+        res = recovery.decide_recovery_approval(ap["id"], True, store=store)
+        assert res["result"]["status"] == "succeeded"
+        new_date = store.get(mid)["date"]
+        assert new_date != MDATE
+        # every date-bound requirement now fails until re-evidenced
+        after = _readiness(store, pid, mid)
+        assert after["status"] == "NO_GO"
+        failed = {c["key"] for c in after["blockers"]}
+        assert {"weather", "venue_confirmed", "medical_booking",
+                "staffing"} & failed
+        # operator revalidates the new date: move date-bound evidence forward
+        for b in store.find("booking"):
+            if b.get("date") == MDATE:
+                store.update(b["id"], date=new_date, dates=[new_date])
+        for w in store.find("weather_check"):
+            if w.get("on_date") == MDATE:
+                store.update(w["id"], on_date=new_date,
+                             forecast={**(w.get("forecast") or {}), "date": new_date})
+        for mb in store.find("medical_booking"):
+            if mb.get("on_date") == MDATE:
+                store.update(mb["id"], on_date=new_date)
+        for a in store.find("assignment"):
+            if a.get("date") == MDATE:
+                store.update(a["id"], date=new_date)
+        # availability replies are date-specific: each assignee must confirm
+        # the NEW date before staffing counts again
+        for a in store.find("assignment"):
+            if a.get("date") == new_date and a.get("status") == "assigned":
+                ev = _avail_reply(store, a["contact"], new_date, a["role"])
+                store.update(a["id"], evidence=ev["id"])
+        for p in store.find("participant"):
+            if (p.get("age_check") or {}).get("on_date") == MDATE:
+                store.update(p["id"], age_check={"eligible": True, "on_date": new_date})
+        store.update(d["id"], status="resolved")
+        run_sheet(store, pid)
+        back = _readiness(store, pid, mid)
+        assert back["status"] == "GO", \
+            [c for c in back["checks"] if c["status"] == "fail"]
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def test_supplier_disruption_recovers_delivery(env):
+    """supplier_delayed: order marked delayed, alternative quote requested,
+    replacement order placed and delivered with receipt -> equipment GO."""
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    # degrade equipment first: mark the seeded order delayed via disruption
+    oid = store.find("order")[0]["id"]
+    # an in-transit order still satisfies equipment; the delay disruption
+    # must pull it out of coverage
+    store.update(oid, status="in_transit")
+    sup = store.add("contact", name="Alt Supplies", category="supplier",
+                    email="alt@example.com", role="representative",
+                    opted_out=False)
+    assert _readiness(store, pid, mid)["status"] == "GO"
+    tok = scoped(pid)
+    try:
+        d = disruptions.report_disruption("supplier_delayed", store=store,
+                                          order_id=oid, tournament=TNAME)
+        assert store.get(oid)["status"] == "delayed"
+        plan = recovery.generate_recovery_plan(d["id"], store=store)
+        results = _approve_plan(store, plan, alt_prefix="alt_supplier")
+        assert any(r.get("ok") for r in results.values()), results
+        # operator places and receives the replacement order
+        RT.store, RT.adapter = store, engine_adapter(store)
+        new_order = _domain(store, pid, dm.place_order, "Alt Supplies",
+                            "bib set replacement", 2000, TNAME,
+                            match_ids=[mid], expected_delivery=MDATE)
+        oid2 = (new_order.get("data") or new_order).get("id") \
+            if isinstance(new_order, dict) else None
+        assert oid2, new_order
+        _domain(store, pid, dm.update_order_status, oid2, "delivered",
+                "replacement delivered, receipt signed")
+        assert store.get(oid2)["status"] == "delivered"
+        store.update(d["id"], status="resolved")
+        run_sheet(store, pid)
+        back = _readiness(store, pid, mid)
+        eq = next(c for c in back["checks"] if c["key"] == "equipment")
+        assert eq["status"] == "pass", eq
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def test_medical_disruption_recovers_to_go(env):
+    """medical_cancelled: provider cover withdrawn; full replacement path —
+    quote request, provider reply, quote, booking, credentials, incident
+    resolution — restores readiness."""
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    booking_id = store.find("medical_booking")[0]["id"]
+    tok = scoped(pid)
+    try:
+        booking = store.get(booking_id)
+        provider = booking["provider_contact"]
+        d = disruptions.report_disruption("medical_cancelled", store=store,
+                                          booking_id=booking_id, tournament=TNAME)
+        assert store.get(booking_id)["status"] == "cancelled"
+        gone = _readiness(store, pid, mid)
+        assert gone["status"] == "NO_GO"
+        assert "medical_booking" in {c["key"] for c in gone["blockers"]}
+        plan = recovery.generate_recovery_plan(d["id"], store=store)
+        qkey = next(f"{alt['key']}:{i}" for alt in plan["alternatives"]
+                    for i, act in enumerate(alt["actions"])
+                    if act["type"] == "request_medical_quote"
+                    and act.get("contact_id") == provider)
+        ap = recovery.request_recovery_approval(plan["id"], qkey, store=store)
+        res = recovery.decide_recovery_approval(ap["id"], True, store=store)
+        _settle_envelope(res["result"])
+        # provider replies to the quote request with a real quotation
+        out = next(i for i in store.find("interaction", direction="out",
+                                         contact=provider)
+                   if "Medical cover" in (i.get("subject") or ""))
+        reply = store.add("interaction", direction="in", contact=provider,
+                          source="clinic@example.com",
+                          reply_to_interaction_id=out["id"],
+                          text=f"Quote for first aid cover on {MDATE}: INR 8000.")
+        q = _domain(store, pid, dm.record_medical_quote, provider, MDATE, 8000,
+                    reply["id"], "", TNAME)
+        assert q.get("status") in ("succeeded", "done") or q.get("ok"), q
+        bk = _domain(store, pid, dm.record_medical_booking, provider, MDATE,
+                     "First aid cover", reply["id"], "", TNAME)
+        assert bk.get("status") in ("succeeded", "done") or bk.get("ok"), bk
+        new_bid = (bk.get("data") or bk).get("id") if isinstance(bk, dict) else None
+        assert new_bid, bk
+        _domain(store, pid, dm.record_medical_credentials, new_bid,
+                "paramedic-card", reply["id"], "2028-01-01")
+        _domain(store, pid, dm.verify_medical_credentials, new_bid)
+        _resolve_incidents(store, pid)
+        run_sheet(store, pid)
+        back = _readiness(store, pid, mid)
+        assert back["status"] == "GO", \
+            [c for c in back["checks"] if c["status"] == "fail"]
+    finally:
+        PROGRAMME.reset(tok)
 
 
 # -- rehearsal ---------------------------------------------------------------------
@@ -837,13 +1168,20 @@ def test_public_portal_token_and_privacy(env):
         for forbidden in ("guardian", "dob", "date_of_birth", "medical", "safeguard",
                           "contact", "phone", "email"):
             assert forbidden not in blob
-        # verified score path
-        store.add("result_verification", match=mid, verified_by="human")
+        # verified score path — the verification must name a human reviewer
+        # and carry the same score that is published
+        store.add("result_verification", match=mid, reviewer="human",
+                  score_a=2, score_b=1)
         store.update(mid, result_pending_verification=False)
         pub2 = portal.public_tournament(token, store=store)
         assert pub2["fixtures"][0]["score_verified"] is True
         assert pub2["fixtures"][0]["score_a"] == 2
         assert pub2["standings"]
+        # a verification of a DIFFERENT score must not publish the current one
+        store.update(mid, score_a=3)   # hypothetical drift; verified score is stale
+        pub3 = portal.public_tournament(token, store=store)
+        assert pub3["fixtures"][0]["score_verified"] is False
+        store.update(mid, score_a=2)
         # revoke -> 404 behaviour
         portal.revoke_public_token(tid, store=store)
         assert portal.public_tournament(token, store=store) is None

@@ -18,11 +18,19 @@ PUBLIC_MATCH_FIELDS = ("id", "stage", "team_a", "team_b", "date", "slot",
 
 def _verified_score(m, store):
     """A score is public only when officially verified: non-simulated,
-    not pending verification, and a result_verification record exists."""
-    return (m.get("status") == "completed"
+    not pending verification, and a result_verification record exists whose
+    reviewer is human AND whose recorded score still matches the match's
+    current score — a verification of a different score must not publish."""
+    if not (m.get("status") == "completed"
             and m.get("result_source") != "simulated"
-            and not m.get("result_pending_verification")
-            and bool(_find(store, "result_verification", match=m["id"])))
+            and not m.get("result_pending_verification")):
+        return False
+    for v in _find(store, "result_verification", match=m["id"]):
+        if (str(v.get("reviewer") or "") == "human"
+                and v.get("score_a") == m.get("score_a")
+                and v.get("score_b") == m.get("score_b")):
+            return True
+    return False
 
 
 def ensure_public_token(tournament_ref, store=None):
@@ -134,7 +142,16 @@ def public_tournament(token, store=None):
             if entry not in venues:
                 venues.append(entry)
 
-    groups = sorted({m.get("stage") for m in matches if m.get("stage")}, key=str)
+    # Real group membership: the teams that actually play in each group-stage
+    # fixture, not just the stage label. Knockout placeholder names ("A1",
+    # "Winner SF1") never appear because only "Group *" stages are read.
+    groups = []
+    for stage in sorted({m.get("stage") for m in matches
+                         if str(m.get("stage") or "").startswith("Group")},
+                        key=str):
+        members = sorted({t for m in matches if m.get("stage") == stage
+                          for t in (m.get("team_a"), m.get("team_b")) if t})
+        groups.append({"name": stage, "teams": members})
     return {
         "name": rec.get("name") or rec.get("canonical_name") or tname,
         "sport": (rec.get("sport") or ""),

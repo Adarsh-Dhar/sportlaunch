@@ -14,6 +14,8 @@ export default function TournamentPage() {
   const { programmeId: pid } = useParams<{ programmeId: string }>();
   const [tab, setTab] = useState("overview");
   const [selected, setSelected] = useState<Rec | null>(null);
+  const [selKind, setSelKind] = useState<"match" | "team" | null>(null);
+  const pick = (kind: "match" | "team") => (r: Rec) => { setSelected(r); setSelKind(kind); };
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["tournament", pid], queryFn: () => v1.tournament(pid), refetchInterval: 15_000 });
 
@@ -67,6 +69,41 @@ export default function TournamentPage() {
       run: (_v, r) => v1.verifyMatchResult(pid, String(r.id)),
       hint: "Human confirmation that the recorded result is official (approval-gated).",
       disabled: (r) => r.verified === true || r.result_verified === true,
+    },
+    {
+      key: "reschedule", label: "Reschedule / postpone / cancel",
+      fields: [
+        { name: "new_date", label: "New date", type: "date" },
+        { name: "slot", label: "Time slot", type: "number", placeholder: "e.g. 1 or 2" },
+        { name: "status", label: "Status", type: "select", options: ["scheduled", "in_progress", "postponed", "cancelled"] },
+        { name: "reason", label: "Reason", type: "textarea" },
+      ],
+      run: (v, r) => v1.updateMatch(pid, String(r.id), {
+        new_date: v.new_date || undefined,
+        slot: v.slot !== "" && v.slot != null ? Number(v.slot) : undefined,
+        status: v.status || undefined,
+        reason: v.reason || "",
+      }),
+      hint: "Postponed/cancelled matches drop out of venue, medical, staffing and weather coverage. Completed matches are immutable.",
+      disabled: (r) => r.status === "completed" || Boolean(r.result_verified_by),
+    },
+  ];
+
+  const teamActions: RowAction[] = [
+    {
+      key: "edit", label: "Edit team",
+      fields: [
+        { name: "name", label: "Team name", defaultValue: String(selected?.name ?? ""), required: true },
+        { name: "organisation", label: "Organisation", defaultValue: String(selected?.organisation ?? "") },
+        { name: "contact", label: "Contact id", defaultValue: String(selected?.contact ?? "") },
+        { name: "status", label: "Status", type: "select", options: ["active", "withdrawn", "inactive"], defaultValue: String(selected?.status ?? "active") },
+      ],
+      run: (v, r) => v1.updateTeam(pid, String(r.id), {
+        name: v.name || undefined,
+        organisation: v.organisation || undefined,
+        contact: v.contact || undefined,
+        status: v.status || undefined,
+      }),
     },
   ];
 
@@ -127,7 +164,8 @@ export default function TournamentPage() {
               onClick={() => createTeams.mutate()}>Create teams</Button>
             {createTeams.isError && <span className="text-xs text-red-600">{(createTeams.error as Error).message}</span>}
           </CardContent></Card>
-          <RecordTable rows={d.teams} columns={["name", "organisation", "contact", "status", "tournament"]} emptyTitle="No teams" />
+          <RecordTable rows={d.teams} columns={["name", "organisation", "contact", "status", "tournament"]}
+            onRowClick={pick("team")} emptyTitle="No teams" />
         </div>
       )}
       {tab === "fixtures" && (
@@ -144,7 +182,7 @@ export default function TournamentPage() {
             {fixtures.isError && <span className="text-xs text-red-600">{(fixtures.error as Error).message}</span>}
           </CardContent></Card>
           <RecordTable rows={d.matches} columns={["date", "time", "home", "away", "venue", "status", "score_a", "score_b"]}
-            onRowClick={setSelected} emptyTitle="No fixtures" />
+            onRowClick={pick("match")} emptyTitle="No fixtures" />
         </div>
       )}
       {tab === "standings" && (
@@ -153,14 +191,26 @@ export default function TournamentPage() {
         ) : <Card><EmptyState title="No standings" hint="Standings are computed by the backend once results are recorded." /></Card>
       )}
 
-      <ActionDrawer
-        key={String(selected?.id ?? "none")}
-        row={selected}
-        title={selected ? `Match · ${String(selected.team_a ?? "")} vs ${String(selected.team_b ?? "")}` : undefined}
-        actions={matchActions}
-        onClose={() => setSelected(null)}
-        onDone={() => qc.invalidateQueries({ queryKey: ["tournament", pid] })}
-      />
+      {selected && selKind === "match" && (
+        <ActionDrawer
+          key={String(selected.id ?? "none")}
+          row={selected}
+          title={`Match · ${String(selected.team_a ?? "")} vs ${String(selected.team_b ?? "")}`}
+          actions={matchActions}
+          onClose={() => { setSelected(null); setSelKind(null); }}
+          onDone={() => qc.invalidateQueries({ queryKey: ["tournament", pid] })}
+        />
+      )}
+      {selected && selKind === "team" && (
+        <ActionDrawer
+          key={String(selected.id ?? "none")}
+          row={selected}
+          title={`Team · ${String(selected.name ?? selected.id)}`}
+          actions={teamActions}
+          onClose={() => { setSelected(null); setSelKind(null); }}
+          onDone={() => qc.invalidateQueries({ queryKey: ["tournament", pid] })}
+        />
+      )}
     </div>
   );
 }

@@ -118,16 +118,28 @@ test.describe("SportLaunch operator journeys", () => {
     await page.goto(`${base}/portal`);
     await expect(page.locator("main h1")).toContainText(/portal/i, { timeout: 20_000 });
 
-    // Enable (or rotate) the public token for the tournament.
+    // Enable (or rotate) the public token for the tournament. Wait for the
+    // mutation response and for the UI to display THAT token — the link box
+    // can already show the previous (now-invalidated) token before React
+    // re-renders, so reading it right after the click is racy.
     const enable = page.getByRole("button", { name: /enable public link|rotate token/i });
     await expect(enable).toBeEnabled({ timeout: 15_000 });
-    await enable.click();
+    const [tokenResp] = await Promise.all([
+      page.waitForResponse(
+        (r) => r.url().includes("/portal-token") && r.request().method() === "POST" && r.ok(),
+        { timeout: 15_000 },
+      ),
+      enable.click(),
+    ]);
+    const issued = (await tokenResp.json()).public_token as string;
+    expect(issued.length).toBeGreaterThan(8);
 
     const code = page.locator("code", { hasText: "/portal/" });
     await expect(code).toBeVisible({ timeout: 15_000 });
+    await expect(code).toContainText(issued, { timeout: 15_000 });
     const href = await code.innerText();
     const token = href.trim().split("/portal/").pop()!;
-    expect(token.length).toBeGreaterThan(8);
+    expect(token).toBe(issued);
 
     // Open the public page in a clean context — no session cookie.
     const anon = await browser.newContext();

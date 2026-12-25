@@ -103,7 +103,7 @@ KNOWN_CAPABILITIES = frozenset({
     "community", "sponsorship", "participants", "safeguarding", "workforce",
     "tournament", "venues", "finance", "finance_approvals", "procurement",
     "safety_evidence", "safety_signoff", "incidents", "communications",
-    "operations", "recovery_approvals", "evidence_export",
+    "operations", "recovery_approvals", "evidence_export", "agents",
 })
 
 CAPABILITY_LABELS = {
@@ -124,6 +124,7 @@ CAPABILITY_LABELS = {
     "operations": "Matchday operations, check-ins and broadcasts",
     "recovery_approvals": "Disruption recovery approval decisions",
     "evidence_export": "Evidence pack and public-result export",
+    "agents": "Pause and resume programme agents",
 }
 
 
