@@ -8,7 +8,7 @@ from ..deps import (approval_context, current_user, engine_for,
                     get_store, launch, programme_for_user, programme_or_404,
                     running_programmes, scoped)
 from ..schemas import (OverviewOut, ProgrammeCreateIn, ProgrammeOut,
-                       ResumeIn, UserOut)
+                       ProgrammeSettingsIn, ResumeIn, UserOut)
 
 router = APIRouter()
 
@@ -80,6 +80,57 @@ def resume(pid: str, body: ResumeIn, user=Depends(current_user)):
         await engine.run()
     launch(pid, lambda e: go(e))
     return {"ok": True}
+
+
+@router.patch("/programmes/{pid}/settings", response_model=ProgrammeOut)
+def update_settings(pid: str, body: ProgrammeSettingsIn,
+                    user=Depends(current_user)):
+    """Update operator-editable programme settings: goal, budget, mode.
+
+    tenant_id and the programme id can never be changed here. Every mutation
+    writes an audit entry. Switching to live mode enables real external side
+    effects, so it requires a platform admin and explicit confirmation.
+    """
+    programme_for_user(pid, user)
+    if not authn.has_capability(user, "programme_settings"):
+        raise HTTPException(403, "missing capability: programme_settings")
+
+    st = get_store()
+    with scoped(pid):
+        prog = (st.find("programme") or [None])[0]
+        if prog is None:
+            raise HTTPException(404, f"unknown programme {pid!r}")
+
+        changes = {}
+        if body.goal is not None:
+            goal = body.goal.strip()
+            if not goal:
+                raise HTTPException(400, "goal cannot be empty")
+            changes["goal"] = goal
+        if body.budget is not None:
+            if body.budget < 0:
+                raise HTTPException(400, "budget cannot be negative")
+            changes["budget"] = body.budget
+        if body.mode is not None:
+            if body.mode not in ("demo", "live"):
+                raise HTTPException(400, "mode must be 'demo' or 'live'")
+            if body.mode == "live" and prog.get("mode") != "live":
+                if not authn.is_admin(user):
+                    raise HTTPException(
+                        403, "switching to live mode requires a platform admin")
+                if not body.confirm_live:
+                    raise HTTPException(
+                        400, "confirm_live=true is required to enable live mode")
+            changes["mode"] = body.mode
+
+        if changes:
+            st.update(pid, **changes)
+            st.add("audit", agent="operator", task="",
+                   tool="programme_settings",
+                   args={"programme": pid, **changes},
+                   result={"status": "ok", "by": user.get("email")})
+            prog = st.get(pid)
+        return prog
 
 
 @router.get("/programmes/{pid}/overview", response_model=OverviewOut)

@@ -5,9 +5,29 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
-from sportlaunch.store import Store
+from sportlaunch.store import Store, now
 from sportlaunch import auth
 from sportlaunch.runtime import PROGRAMME
+
+
+def ensure_order_fixture(st, pid):
+    """A delivered supplier order so the supplier-delayed disruption scenario
+    has a real target. Idempotent."""
+    tok = PROGRAMME.set(pid)
+    try:
+        if st.find("order"):
+            return
+        matches = [m for m in st.find("match") if m.get("date")]
+        if not matches:
+            return
+        tname = matches[0].get("tournament") or ""
+        st.add("order", supplier="E2E Kit Supplier", items="bib set",
+               amount=500, tournament=tname,
+               match_ids=[m["id"] for m in matches[:2]],
+               status="delivered", expected_delivery=matches[0]["date"],
+               delivered_at=now(), delivery_note="signed delivery note")
+    finally:
+        PROGRAMME.reset(tok)
 
 
 def ensure_tournament_record(st, pid):
@@ -50,6 +70,19 @@ def main():
         if existing:
             auth.set_user_capabilities(st, existing["id"], caps)
 
+    # Platform admin for the admin.spec.ts journey. A fixed TOTP seed lets the
+    # spec compute valid codes; it is test-only and never used outside E2E.
+    admin_email = "e2e-admin@sportlaunch.local"
+    admin_secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"  # base32, test-only
+    try:
+        admin = auth.create_user(st, email=admin_email, password="e2e-admin-123",
+                                 display_name="E2E Admin", role="admin")
+        auth.set_mfa_secret(st, admin["id"], admin_secret)
+    except ValueError:
+        existing = next((u for u in auth.list_users(st) if u["email"] == admin_email), None)
+        if existing and not auth.get_mfa_secret(st, existing["id"]):
+            auth.set_mfa_secret(st, existing["id"], admin_secret)
+
     # Tag the programme with the most tasks so the member login lands on
     # the richest workspace. Admins still see every programme.
     tasks = st.find("task")
@@ -67,6 +100,7 @@ def main():
         prog["tenant_id"] = tid
         st.add("programme", **prog)
         ensure_tournament_record(st, prog["id"])
+        ensure_order_fixture(st, prog["id"])
         print(f"seeded tenant={tid} programme={prog['id']} tasks={target[1]}")
     else:
         print(f"seeded tenant={tid} (no programme found to tag)")

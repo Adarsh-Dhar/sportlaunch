@@ -53,10 +53,14 @@ Verified in `sportlaunch/matchday/readiness.py` and covered by
   `age_group`/`category` (U16, under-18, …) from the tournament record; falls
   back to the stored check, then 16.
 
-Policy note from the review (equipment/finance/run-sheet mandatory flags):
-left as configured — `equipment`, `spending_approval` and `run_sheet` remain
-non-mandatory, so their failure yields `AT_RISK`, not `NO_GO`. This is a
-product decision; flip the `mandatory` flag in `REQUIREMENTS` to change it.
+Policy note (corrected 2026-12-25): the earlier wording here was wrong.
+`run_sheet` is unconditionally mandatory. `equipment` is dynamically
+mandatory whenever a match requires equipment (explicit flag or linked
+orders) — `_equipment_requirement` decides per match. `spending_approval`
+is dynamically mandatory whenever money is in play (recorded budget,
+commitments, spend-bearing orders or pending spend approvals) — otherwise
+it reports `not_applicable`. When mandatory, a failure yields `NO_GO`;
+only genuinely non-applicable checks can degrade to `AT_RISK`.
 
 ### 2. Recovery end-to-end — implemented and tested
 

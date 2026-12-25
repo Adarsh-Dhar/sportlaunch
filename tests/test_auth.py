@@ -78,6 +78,32 @@ def test_user_validation(client):
     assert authn.verify_login(store, "nobody@x.com", PW) is None
 
 
+def test_update_user(client):
+    _, store = client
+    t1, t2 = _tenant(store, "Club A"), _tenant(store, "Club B")
+    u = _member(store, t1["id"], "m@x.com")
+
+    u = authn.update_user(store, u["id"], display_name="New Name",
+                          tenant_id=t2["id"])
+    assert u["display_name"] == "New Name" and u["tenant_id"] == t2["id"]
+
+    u = authn.update_user(store, u["id"], password="another-pass-1")
+    assert authn.verify_login(store, "m@x.com", "another-pass-1")
+
+    u = authn.update_user(store, u["id"], role="admin")
+    assert u["role"] == "admin"
+
+    # a member can never end up with a null tenant_id
+    with pytest.raises(ValueError, match="tenant_id"):
+        authn.update_user(store, u["id"], role="member", tenant_id=None)
+    with pytest.raises(ValueError, match="tenant"):
+        authn.update_user(store, u["id"], tenant_id="tenant-nope")
+    with pytest.raises(ValueError, match="unknown user"):
+        authn.update_user(store, "user-nope", display_name="x")
+    with pytest.raises(ValueError, match="8 characters"):
+        authn.update_user(store, u["id"], password="short")
+
+
 # --- API + isolation -------------------------------------------------------------
 
 def test_unauthenticated_api_is_rejected(client):

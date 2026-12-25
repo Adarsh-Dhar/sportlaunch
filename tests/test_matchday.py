@@ -1868,3 +1868,143 @@ def test_public_portal_unknown_token(env):
         assert portal.public_tournament("nope", store=store) is None
     finally:
         PROGRAMME.reset(tok)
+
+
+# -- acceptance: explicit NO_GO / GO matrix -------------------------------------
+
+def test_acceptance_medical_provider_missing_is_no_go(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        for b in store.find("medical_booking"):
+            store.delete(b["id"])
+        for c in store.find("medical_credential"):
+            store.delete(c["id"])
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    assert r["status"] == "NO_GO"
+    assert any(c["key"] == "medical_booking" and c["mandatory"]
+               for c in r["blockers"])
+
+
+def test_acceptance_medical_credentials_expired_is_no_go(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        for c in store.find("medical_credential"):
+            store.update(c["id"], expires_at="2000-01-01")
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    assert r["status"] == "NO_GO"
+    assert any(c["key"] == "medical_credentials" and c["mandatory"]
+               for c in r["blockers"])
+
+
+def test_acceptance_safeguarding_consent_missing_is_no_go(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        for p in store.find("participant"):
+            store.update(p["id"], consent="", consent_verified_at=None)
+        run_sheet(store, pid)
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    assert r["status"] == "NO_GO"
+    assert any(c["key"] == "participant_eligibility" and c["mandatory"]
+               for c in r["blockers"])
+
+
+def test_acceptance_required_equipment_missing_is_no_go(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        store.update(mid, equipment_required=True)
+        for o in store.find("order"):
+            store.delete(o["id"])
+        run_sheet(store, pid)
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    assert r["status"] == "NO_GO"
+    assert any(c["key"] == "equipment" and c["mandatory"] for c in r["blockers"])
+
+
+def test_acceptance_pending_mandatory_financial_approval_is_no_go(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        store.add("approval", scope="exact:pay", tool="place_order", tier=3,
+                  args={"amount": 5000}, decision="pending",
+                  requested_by="procurement")
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    assert r["status"] == "NO_GO"
+    spend = next(c for c in r["checks"] if c["key"] == "spending_approval")
+    assert spend["status"] == "fail" and spend["mandatory"]
+    assert "pending" in spend["reason"]
+
+
+def test_acceptance_programme_overspending_is_no_go(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        store.add("commitment", label="venue deposit", amount=200000)
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    assert r["status"] == "NO_GO"
+    spend = next(c for c in r["checks"] if c["key"] == "spending_approval")
+    assert spend["status"] == "fail" and "exceeds budget" in spend["reason"]
+
+
+def test_acceptance_run_sheet_missing_is_no_go(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        for s in store.find("run_sheet"):
+            store.delete(s["id"])
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    assert r["status"] == "NO_GO"
+    assert any(c["key"] == "run_sheet" and c["mandatory"] for c in r["blockers"])
+
+
+def test_acceptance_run_sheet_invalidated_by_new_evidence_is_no_go(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        # a material evidence change after sign-off invalidates the run sheet
+        w = store.find("weather_check")[0]
+        store.update(w["id"], forecast={**(w.get("forecast") or {}),
+                                        "alerts": ["storm_warning"]})
+        # clear the weather blocker itself is not the point — the run sheet
+        # must fail because its assessment version is stale. Also record a
+        # human weather decision? No: weather check failing is fine; assert
+        # run_sheet specifically fails.
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    sheet = next(c for c in r["checks"] if c["key"] == "run_sheet")
+    assert sheet["status"] == "fail" and sheet["mandatory"]
+    assert r["status"] == "NO_GO"

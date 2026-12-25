@@ -146,3 +146,12 @@ class AnswerIn(BaseModel):
 
 class ResumeIn(BaseModel):
     programme: str
+
+
+class ProgrammeSettingsIn(BaseModel):
+    """Only explicitly permitted programme fields may be updated here.
+    tenant_id and the programme id are immutable through this endpoint."""
+    goal: Optional[str] = None
+    budget: Optional[float] = None
+    mode: Optional[str] = None
+    confirm_live: bool = False

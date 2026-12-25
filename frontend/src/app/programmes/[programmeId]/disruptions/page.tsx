@@ -3,7 +3,7 @@
 import { v1, type Rec } from "@/lib/api";
 import {
   Badge, Button, Card, CardContent, EmptyState, ErrorState, Input, PageHeader,
-  Select, Skeleton, StatusBadge, Table, THead, Td, Th, Textarea,
+  Select, Skeleton, StatusBadge, Table, THead, Td, Th, Textarea, fmtMoney,
 } from "@/components/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams } from "next/navigation";
@@ -47,7 +47,7 @@ function PlanCard({ pid, plan, onChanged }: { pid: string; plan: Rec; onChanged:
               <p className="text-sm font-medium text-slate-800">{String(alt.summary)}</p>
               <Badge>{String(alt.responsible_agent ?? "")}</Badge>
               {Number(alt.estimated_budget_delta) !== 0 && (
-                <Badge className="bg-slate-100">Δ ₹{Number(alt.estimated_budget_delta).toLocaleString("en-IN")}</Badge>
+                <Badge className="bg-slate-100">Δ {fmtMoney(Number(alt.estimated_budget_delta))}</Badge>
               )}
               {Number(alt.estimated_schedule_delta_days) !== 0 && (
                 <Badge className="bg-slate-100">Δ {String(alt.estimated_schedule_delta_days)}d</Badge>

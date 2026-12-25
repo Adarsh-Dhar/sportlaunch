@@ -292,9 +292,23 @@ export const v1 = {
   mailOAuthStart: (pid: string) =>
     api.get<{ url: string }>(`/api/v1/programmes/${pid}/communications/oauth/start`),
   adminUsers: () => api.get<Record<string, unknown>[]>("/api/v1/admin/users"),
+  adminCreateUser: (body: {
+    email: string; password: string; display_name?: string;
+    tenant_id?: string | null; role?: string; capabilities?: string[];
+  }) => api.post<Record<string, unknown>>("/api/v1/admin/users", body),
+  adminUpdateUser: (uid: string, body: {
+    display_name?: string; tenant_id?: string; password?: string; role?: string;
+  }) => api.patch<Record<string, unknown>>(`/api/v1/admin/users/${uid}`, body),
+  adminCapabilities: () =>
+    api.get<{ id: string; label: string }[]>("/api/v1/admin/capabilities"),
   setUserCapabilities: (uid: string, capabilities: string[]) =>
     api.post<Record<string, unknown>>(`/api/v1/admin/users/${uid}/capabilities`, { capabilities }),
+  adminCreateTenant: (name: string) =>
+    api.post<Record<string, unknown>>("/api/v1/admin/tenants", { name }),
   adminTenants: () => api.get<Record<string, unknown>[]>("/api/v1/admin/tenants"),
+  updateProgrammeSettings: (pid: string, body: {
+    goal?: string; budget?: number; mode?: string; confirm_live?: boolean;
+  }) => api.patch<Programme>(`/api/v1/programmes/${pid}/settings`, body),
 
   // ---- operator management actions -------------------------------------------
   updateOrganisation: (pid: string, oid: string, body: Record<string, unknown>) =>

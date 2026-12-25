@@ -192,6 +192,144 @@ def test_v1_admin_endpoints(client):
     assert c.get("/api/v1/admin/tenants").status_code == 200
 
 
+def _admin_login(c, store, email="admin@example.com"):
+    admin = authn.get_user_by_email(store, email)
+    if admin is None:
+        admin = authn.create_user(store, email=email, password=PW, role="admin")
+    c.post("/api/login", json={"email": email, "password": PW})
+    secret = authn.get_mfa_secret(store, admin["id"])
+    if not secret:
+        secret = c.get("/api/mfa/enroll").json()["secret"]
+    code = authn._totp_at(secret, int(__import__("time").time() // 30))
+    assert c.post("/api/mfa/verify", json={"code": code}).status_code == 200
+    return admin
+
+
+def test_admin_user_and_tenant_management(client):
+    c, store = client
+    _admin_login(c, store)
+
+    # capability matrix is discoverable
+    caps = c.get("/api/v1/admin/capabilities")
+    assert caps.status_code == 200
+    cap_ids = {x["id"] for x in caps.json()}
+    assert {"safeguarding", "finance_approvals", "programme_settings"} <= cap_ids
+    assert all("label" in x for x in caps.json())
+
+    # create organisation
+    r = c.post("/api/v1/admin/tenants", json={"name": "Mumbai United"})
+    assert r.status_code == 200, r.text
+    tid = r.json()["id"]
+    assert any(t["id"] == tid for t in c.get("/api/v1/admin/tenants").json())
+    assert c.post("/api/v1/admin/tenants", json={"name": "  "}).status_code == 400
+
+    # create member user in that tenant
+    r = c.post("/api/v1/admin/users", json={
+        "email": "coach@example.com", "password": PW,
+        "display_name": "Coach", "tenant_id": tid, "role": "member",
+        "capabilities": ["safeguarding"]})
+    assert r.status_code == 200, r.text
+    uid = r.json()["id"]
+    assert "password_hash" not in r.json()
+
+    # member without tenant is rejected; unknown tenant rejected; bad caps rejected
+    assert c.post("/api/v1/admin/users", json={
+        "email": "x@example.com", "password": PW, "role": "member"}).status_code == 400
+    assert c.post("/api/v1/admin/users", json={
+        "email": "y@example.com", "password": PW, "role": "member",
+        "tenant_id": "tenant-nope"}).status_code == 400
+    assert c.post("/api/v1/admin/users", json={
+        "email": "z@example.com", "password": PW, "role": "member",
+        "tenant_id": tid, "capabilities": ["root_access"]}).status_code == 400
+
+    # update user: move organisation, rename, grant capability
+    r = c.patch(f"/api/v1/admin/users/{uid}", json={
+        "display_name": "Head Coach", "tenant_id": tid})
+    assert r.status_code == 200, r.text
+    assert r.json()["display_name"] == "Head Coach"
+
+    # demoting an admin-with-no-tenant to member without tenant is rejected
+    admin = _admin_login(c, store, "root2@example.com")
+    r = c.patch(f"/api/v1/admin/users/{admin['id']}", json={"role": "member"})
+    assert r.status_code == 400
+
+    # password reset works and old password fails
+    r = c.patch(f"/api/v1/admin/users/{uid}", json={"password": "newpassword9"})
+    assert r.status_code == 200
+    assert authn.verify_login(store, "coach@example.com", "newpassword9") is not None
+    assert authn.verify_login(store, "coach@example.com", PW) is None
+
+    # users list never leaks password hashes
+    users = c.get("/api/v1/admin/users").json()
+    assert all("password_hash" not in u for u in users)
+
+
+def test_admin_endpoints_forbidden_for_members(client):
+    c, store = client
+    tenant = authn.create_tenant(store, "Club A")
+    user = _member(store, tenant["id"])
+    c.post("/api/login", json={"email": user["email"], "password": PW})
+    for method, path, body in [
+        ("post", "/api/v1/admin/tenants", {"name": "Evil"}),
+        ("post", "/api/v1/admin/users", {"email": "e@x.com", "password": PW}),
+        ("patch", "/api/v1/admin/users/user-x", {"display_name": "x"}),
+        ("get", "/api/v1/admin/capabilities", None),
+        ("get", "/api/v1/admin/users", None),
+    ]:
+        r = getattr(c, method)(path, json=body) if body is not None else c.get(path)
+        assert r.status_code == 403, (method, path, r.status_code)
+
+
+def test_programme_settings_endpoint(client):
+    c, store = client
+    tenant = authn.create_tenant(store, "Club A")
+    user = _member(store, tenant["id"])
+    pid, *_ = _seed(store, tenant_id=tenant["id"])
+    c.post("/api/login", json={"email": user["email"], "password": PW})
+
+    # member without the capability cannot edit settings
+    assert c.patch(f"/api/v1/programmes/{pid}/settings",
+                   json={"goal": "new goal"}).status_code == 403
+
+    authn.set_user_capabilities(store, user["id"], ["programme_settings"])
+
+    # validation
+    for body in ({"budget": -5}, {"goal": "   "}, {"mode": "chaos"}):
+        r = c.patch(f"/api/v1/programmes/{pid}/settings", json=body)
+        assert r.status_code == 400, (body, r.status_code)
+
+    r = c.patch(f"/api/v1/programmes/{pid}/settings",
+                json={"goal": "Under-16 tournament", "budget": 500000})
+    assert r.status_code == 200, r.text
+    prog = store.get(pid)
+    assert prog["goal"] == "Under-16 tournament"
+    assert prog["budget"] == 500000
+
+    # audit entry exists
+    tok = PROGRAMME.set(pid)
+    try:
+        audits = [a for a in store.find("audit") if a.get("tool") == "programme_settings"]
+    finally:
+        PROGRAMME.reset(tok)
+    assert audits and audits[-1]["args"]["goal"] == "Under-16 tournament"
+
+    # tenant_id / id cannot be changed through this endpoint (not in schema —
+    # extra fields are ignored by pydantic default) and live mode is admin-only
+    r = c.patch(f"/api/v1/programmes/{pid}/settings",
+                json={"mode": "live", "confirm_live": True})
+    assert r.status_code == 403
+    assert store.get(pid)["mode"] == "demo"
+
+    # platform admin can switch to live with confirmation
+    _admin_login(c, store)
+    r = c.patch(f"/api/v1/programmes/{pid}/settings", json={"mode": "live"})
+    assert r.status_code == 400                       # confirmation required
+    r = c.patch(f"/api/v1/programmes/{pid}/settings",
+                json={"mode": "live", "confirm_live": True})
+    assert r.status_code == 200, r.text
+    assert store.get(pid)["mode"] == "live"
+
+
 def test_origin_check_blocks_cross_origin_writes(client):
     c, store = client
     tenant = authn.create_tenant(store, "Club A")

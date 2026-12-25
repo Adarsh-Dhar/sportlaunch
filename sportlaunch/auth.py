@@ -104,6 +104,7 @@ KNOWN_CAPABILITIES = frozenset({
     "tournament", "venues", "finance", "finance_approvals", "procurement",
     "safety_evidence", "safety_signoff", "incidents", "communications",
     "operations", "recovery_approvals", "evidence_export", "agents",
+    "programme_settings",
 })
 
 CAPABILITY_LABELS = {
@@ -125,6 +126,7 @@ CAPABILITY_LABELS = {
     "recovery_approvals": "Disruption recovery approval decisions",
     "evidence_export": "Evidence pack and public-result export",
     "agents": "Pause and resume programme agents",
+    "programme_settings": "Edit programme objective, budget and mode",
 }
 
 
@@ -139,6 +141,7 @@ def _user_dict(row):
     return {"id": row.id, "email": row.email, "display_name": row.display_name,
             "tenant_id": row.tenant_id, "role": row.role,
             "capabilities": list(caps or []),
+            "mfa_enabled": bool(getattr(row, "mfa_secret", None)),
             "created": row.created.isoformat() if row.created else None,
             "last_login_at": row.last_login_at.isoformat()
             if row.last_login_at else None}
@@ -158,6 +161,8 @@ def create_user(store, *, email, password, display_name="", tenant_id=None,
     caps = _clean_capabilities(capabilities)
     s = _session(store)
     try:
+        if tenant_id is not None and s.get(Tenant, tenant_id) is None:
+            raise ValueError("unknown tenant")
         if s.scalar(select(User).where(User.email == email)) is not None:
             raise ValueError(f"user {email} already exists")
         row = User(id=_id("user"), email=email,
@@ -165,6 +170,49 @@ def create_user(store, *, email, password, display_name="", tenant_id=None,
                    display_name=display_name, tenant_id=tenant_id,
                    role=role, capabilities=caps, created=utcnow())
         s.add(row)
+        s.commit()
+        return _user_dict(row)
+    finally:
+        s.close()
+
+
+_UNSET = object()
+
+
+def update_user(store, user_id, *, display_name=_UNSET, tenant_id=_UNSET,
+                password=_UNSET, role=_UNSET) -> dict:
+    """Update a user's profile fields. Platform-admin operation only —
+    callers must enforce that.
+
+    Guards:
+    - tenant_id, when set, must reference an existing tenant.
+    - a member can never end up with a null tenant_id (that would grant
+      platform-wide programme access); only admins may have tenant_id NULL.
+    - role must be 'admin' or 'member'.
+    """
+    s = _session(store)
+    try:
+        row = s.get(User, user_id)
+        if row is None:
+            raise ValueError("unknown user")
+        new_role = row.role if role is _UNSET else role
+        if new_role not in ("admin", "member"):
+            raise ValueError("role must be 'admin' or 'member'")
+        new_tenant = row.tenant_id if tenant_id is _UNSET else tenant_id
+        if new_tenant is not None and s.get(Tenant, new_tenant) is None:
+            raise ValueError("unknown tenant")
+        if new_role == "member" and not new_tenant:
+            raise ValueError("member users require a tenant_id (club)")
+        if display_name is not _UNSET:
+            row.display_name = display_name
+        if tenant_id is not _UNSET:
+            row.tenant_id = tenant_id
+        if role is not _UNSET:
+            row.role = role
+        if password is not _UNSET:
+            if len(password or "") < 8:
+                raise ValueError("password must be at least 8 characters")
+            row.password_hash = hash_password(password)
         s.commit()
         return _user_dict(row)
     finally:

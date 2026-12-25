@@ -6,7 +6,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity, Bot, CalendarRange, CircleDollarSign, ClipboardCheck, FileText,
   Globe, HeartPulse, LayoutDashboard, LogOut, Mail, Menu, Package, Radio,
-  ShieldCheck, Trophy, Users, Wallet, Wrench, X, type LucideIcon,
+  Settings, ShieldCheck, Trophy, Users, Wallet, Wrench, X, type LucideIcon,
 } from "lucide-react";
 import Link from "next/link";
 import { useParams, usePathname, useRouter } from "next/navigation";
@@ -60,6 +60,7 @@ const NAV: { group: string; items: NavItem[] }[] = [
   {
     group: "Administration",
     items: [
+      { href: "settings", label: "Programme Settings", icon: Settings },
       { href: "/admin", label: "Users & Permissions", icon: Users },
     ],
   },

@@ -19,7 +19,7 @@ const PROGRAMME_ROUTES = [
   "community", "sponsorship", "participants", "venues", "workforce",
   "tournament", "finance", "procurement", "safety", "operations",
   "disruptions", "rehearsal", "communications", "reports", "evidence",
-  "portal",
+  "portal", "settings",
 ];
 
 /**

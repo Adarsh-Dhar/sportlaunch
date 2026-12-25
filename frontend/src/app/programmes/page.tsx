@@ -2,7 +2,16 @@
 
 import { authApi, v1, type Programme, type User } from "@/lib/api";
 import {
-  Button, Card, CardContent, EmptyState, ErrorState, Input, PageHeader, Skeleton, StatusBadge,
+  Button,
+  Card,
+  CardContent,
+  EmptyState,
+  ErrorState,
+  Input,
+  PageHeader,
+  Skeleton,
+  StatusBadge,
+  fmtMoney,
 } from "@/components/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import Link from "next/link";
@@ -111,7 +120,7 @@ export default function ProgrammesPage() {
                   </div>
                   <p className="line-clamp-3 text-sm font-medium text-slate-800">{p.goal || "Untitled programme"}</p>
                   <p className="mt-2 text-xs text-slate-500">
-                    Budget {p.budget != null ? `$${Number(p.budget).toLocaleString()}` : "—"}
+                    Budget {fmtMoney(p.budget)}
                   </p>
                 </CardContent>
               </Card>
