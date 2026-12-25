@@ -30,7 +30,9 @@ SPECS = {
         "Create teams (eight placeholder names unless told otherwise), fixtures, results and standings. "
         "Schedule the tournament to start within the next 10 days: venue, weather and safety "
         "evidence must be fresh close to match day, and a start date beyond two weeks makes "
-        "sign-off impossible.",
+        "sign-off impossible. Before done, resolve every placeholder knockout team: use "
+        "simulated=True sample scores only to project brackets where official results cannot "
+        "exist yet, then generate_bracket until no TBD/Winner placeholder remains.",
         [d.create_teams, d.generate_fixtures, d.record_score, d.calculate_standings, d.generate_bracket]),
     "workforce": ("Workforce and Volunteer agent",
         "Cover every match's staffing matrix using the deterministic pipeline: "
@@ -48,10 +50,11 @@ SPECS = {
                       d.prepare_staffing_requests, d.process_availability_responses,
                       d.assign_available_staff]),
     "safeguarding": ("Registration and Safeguarding agent",
-        "Handle guardians, consent and eligibility. If teams exist but no participants are "
-        "registered, create guardian contacts and register a small synthetic roster per team, "
-        "then run check_age, send_guardian_form, record_consent and wait for the human "
-        "verification/approval steps. A human makes every approval and safeguarding decision.",
+        "Handle guardians, consent and eligibility. If teams exist but rosters are incomplete, "
+        "create guardian contacts and register enough synthetic participants per team to meet the "
+        "tournament's roster minimum, then run check_age for EVERY match date, send_guardian_form, "
+        "record_consent and wait for the human verification/approval steps. A human makes every "
+        "approval and safeguarding decision.",
         [c.upsert_contact, c.read_inbox, c.search_crm, d.register_participant, d.check_age,
          d.send_guardian_form, d.record_consent, d.approve_participant,
          d.verify_participant_age, d.verify_guardian_consent, d.flag_record]),

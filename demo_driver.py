@@ -167,7 +167,7 @@ def acceptance():
     pending_approvals = store.find("approval", decision="pending")
     open_questions = [q for q in store.find("question") if not q.get("answer")]
 
-    matches = store.find("match")
+    matches = [m for m in store.find("match") if m.get("status") != "cancelled"]
     readiness_failures = []
     for m in matches:
         try:
@@ -276,6 +276,15 @@ async def main():
             print(f"    {t['agent']:12} {t['status']:15} {(t.get('summary') or '')[:80]}")
         if not active and not pending_a and not open_q and not waiting_with_mail:
             break
+        # Provider outages park tasks in retry_wait until next_attempt_at.
+        # Rounds without runnable work are fast, so the stability counter would
+        # trip long before the retry is due — wait instead of declaring the
+        # run stalled.
+        if any(t["status"] == "retry_wait" for t in tasks):
+            stable = 0
+            last = snap
+            await asyncio.sleep(20)
+            continue
         if snap == last:
             stable += 1
             if stable >= 3:

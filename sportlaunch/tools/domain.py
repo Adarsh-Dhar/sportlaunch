@@ -1783,15 +1783,21 @@ def _first_aid_ok(tournament):
     return True, ""
 
 
-def _venue_contact_for(tournament):
-    """Contact of the venue booked for this tournament, if known."""
+def _venue_booking_for(tournament):
+    """Confirmed booking (and venue record) for this tournament's match dates."""
     match_dates = {m["date"] for m in _live_matches(tournament)}
     for b in RT.store.find("booking", status="confirmed"):
         if b.get("tournament") == tournament and b.get("date") in match_dates:
             v = RT.store.get(b.get("venue") or "")
             if v:
-                return v.get("contact")
-    return None
+                return b, v
+    return None, None
+
+
+def _venue_contact_for(tournament):
+    """Contact of the venue booked for this tournament, if known."""
+    _, venue = _venue_booking_for(tournament)
+    return (venue or {}).get("contact")
 
 
 # Venue safety documents
@@ -1801,7 +1807,8 @@ def record_venue_documents_received(tournament: str, documents: list, evidence_i
     kind (safety|insurance|fire|emergency_contacts|access|inspection), expires_at."""
     if not isinstance(documents, list) or not documents:
         raise Blocked("documents must be a non-empty list.")
-    venue_contact = _venue_contact_for(tournament)
+    booking, venue = _venue_booking_for(tournament)
+    venue_contact = (venue or {}).get("contact")
     if not venue_contact:
         raise Blocked("No confirmed venue booking for this tournament; documents must come "
                       "from the venue booked for this event.")
@@ -1809,7 +1816,8 @@ def record_venue_documents_received(tournament: str, documents: list, evidence_i
     ids = []
     for d in documents:
         ids.append(RT.store.add("venue_doc", tournament=_tname(tournament),
-                                tournament_id=_tid(tournament), name=d.get("name", "document"),
+                                tournament_id=_tid(tournament), venue=booking["venue"],
+                                name=d.get("name", "document"),
                                 doc_type=d.get("kind", "safety"), expires_at=d.get("expires_at", ""),
                                 evidence=reply, verified=False)["id"])
     _set_check(tournament, "venue_documents", "pending_verification",
