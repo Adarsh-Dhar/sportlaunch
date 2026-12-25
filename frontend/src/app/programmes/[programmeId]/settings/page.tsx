@@ -69,7 +69,7 @@ function SettingsForm({ pid, p, canEdit }: { pid: string; p: Programme; canEdit:
       {switchingToLive && (
         <label className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
           <input type="checkbox" className="mt-0.5" checked={confirmLive} onChange={(e) => setConfirmLive(e.target.checked)} />
-          <span>Live mode enables real emails, bookings and payments. I understand and confirm this change.</span>
+          <span>Live mode enables real Gmail messages and emergency notifications, along with live Open-Meteo weather and OpenStreetMap place discovery. Direct venue booking integrations and real payment processing are not implemented in this MVP. Bookings and payments remain human-controlled records and workflows. I understand and confirm this change.</span>
         </label>
       )}
       {mode === "live" && p.mode === "live" && (

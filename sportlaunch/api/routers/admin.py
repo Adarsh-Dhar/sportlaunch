@@ -87,6 +87,7 @@ class UserPatchIn(BaseModel):
     tenant_id: Optional[str] = None
     password: Optional[str] = None
     role: Optional[str] = None
+    capabilities: Optional[list[str]] = None
 
 
 @router.patch("/admin/users/{uid}")
@@ -104,6 +105,8 @@ def update_user(uid: str, body: UserPatchIn, user=Depends(current_user)):
         changes["password"] = body.password
     if body.role is not None:
         changes["role"] = body.role
+    if body.capabilities is not None:
+        changes["capabilities"] = body.capabilities
     try:
         return _public(authn.update_user(get_store(), uid, **changes))
     except ValueError as exc:

@@ -12,7 +12,9 @@ from .core import dispatch
 
 def _need(rid, kind):
     item = RT.store.get(rid)
-    if not item or not rid.startswith(kind + "-"):
+    # kind_of is authoritative: record ids do not have to carry a
+    # "<kind>-" prefix (clones, imports and legacy rows may not).
+    if not item or RT.store.kind_of(rid) != kind:
         raise Blocked(f"unknown {kind} id {rid}")
     return item
 

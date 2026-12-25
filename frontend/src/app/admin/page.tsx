@@ -167,23 +167,35 @@ function EditUser({ user, tenants, capabilities, onClose }: {
 
   const save = useMutation({
     mutationFn: async () => {
-      const patch: Record<string, unknown> = {
+      const patch: Parameters<typeof v1.adminUpdateUser>[1] = {
         display_name: form.display_name,
         role: form.role,
+        capabilities: caps,
       };
       if (form.role === "member") patch.tenant_id = form.tenant_id;
       if (form.password) patch.password = form.password;
-      await v1.adminUpdateUser(String(user.id), patch);
-      await v1.setUserCapabilities(String(user.id), caps);
+      return await v1.adminUpdateUser(String(user.id), patch);
     },
-    onSuccess: () => { setMsg({ ok: true, text: "User updated." }); invalidate(); },
+    onSuccess: (updated) => {
+      setCaps(Array.isArray(updated.capabilities)
+        ? updated.capabilities as string[]
+        : caps);
+      setMsg({ ok: true, text: "User updated." });
+      invalidate();
+    },
     onError: (e) => setMsg({ ok: false, text: (e as Error).message }),
   });
 
   const uid = String(user.id);
   const toggleSafeguarding = useMutation({
-    mutationFn: () => v1.setUserCapabilities(uid, caps.includes("safeguarding")
-      ? caps.filter((c) => c !== "safeguarding") : [...caps, "safeguarding"]),
+    mutationFn: () => {
+      const next = caps.includes("safeguarding")
+        ? caps.filter((c) => c !== "safeguarding") : [...caps, "safeguarding"];
+      return v1.adminUpdateUser(uid, { capabilities: next }).then((u) => {
+        setCaps(Array.isArray(u.capabilities) ? u.capabilities as string[] : next);
+        return u;
+      });
+    },
     onSuccess: () => invalidate(),
   });
 

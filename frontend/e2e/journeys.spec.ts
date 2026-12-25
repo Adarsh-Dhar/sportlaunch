@@ -171,9 +171,14 @@ test.describe("SportLaunch operator journeys", () => {
     await page.goto(`${base}/approvals`);
     await expect(page.locator("main h1")).toContainText(/approvals/i, { timeout: 20_000 });
 
-    const reject = page.getByRole("button", { name: "Reject" }).first();
-    if (await reject.count()) {
-      await reject.click();
+    const rejectButtons = page.getByRole("button", { name: "Reject" });
+    const pendingCount = await rejectButtons.count();
+    if (pendingCount) {
+      await rejectButtons.first().click();
+      // A successful rejection removes the card from the pending list…
+      await expect(rejectButtons).toHaveCount(pendingCount - 1, { timeout: 15_000 });
+      // …and the decision is visible as a badge on the History tab.
+      await page.getByRole("button", { name: /history/i }).click();
       await expect(page.getByText(/rejected/i).first()).toBeVisible({ timeout: 15_000 });
     }
     // No pending approvals is also a valid state — nothing to assert further.

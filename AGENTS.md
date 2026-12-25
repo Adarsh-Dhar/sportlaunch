@@ -51,7 +51,11 @@ cd frontend && npm run test:e2e            # Playwright (needs both dev servers 
 
 E2E prerequisites: backend on :8010 and `npm run dev -- --port 3100` running;
 `global-setup` seeds the E2E tenant/member (`e2e@sportlaunch.local` /
-`e2e-password-123`) against `DATABASE_URL`.
+`e2e-password-123`, admin `e2e-admin@sportlaunch.local`) against
+`E2E_DATABASE_URL` — a disposable database that MUST differ from
+`DATABASE_URL`. The API under test must run with `DATABASE_URL=$E2E_DATABASE_URL`
+too, or logins/seeding land in different databases. `seed_e2e.py` clones the
+richest programme into `programme-e2e`; it never modifies existing programmes.
 
 Full stack: `docker compose up -d --build` runs postgres + migrate + api +
 mail-worker + agent-worker + web (Next standalone, `WEB_PORT`, default 3000).

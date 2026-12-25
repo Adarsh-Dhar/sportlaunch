@@ -549,3 +549,20 @@ def test_cricket_uses_cricket_scoring(tmp_path):
     _group_scores(store, {frozenset(("A", "B")): {"A": 250, "B": 200}})
     rows = {r["team"]: r for r in domain.calculate_standings("t")["data"]}
     assert rows["A"]["points"] == 4 and rows["B"]["points"] == 0     # cricket 4/0, not football 3/0
+
+
+def test_live_payment_execution_remains_blocked(tmp_path):
+    """Live mode must never execute real payments: execute_payment is
+    simulated-only and stays blocked even for an authorised call."""
+    store, _engine = fresh(tmp_path)
+    _programme(store)
+    inv = store.add("invoice", supplier="Kit Co", amount=100, paid=False)
+    RT.adapter.simulated = False                     # pretend live programme
+    try:
+        res = policy.execute("execute_payment",
+                             {"invoice_id": inv["id"], "amount": 100})
+        assert res["status"] == "blocked"
+        assert "not implemented" in res["error"]
+        assert store.get(inv["id"]).get("paid") in (None, False)
+    finally:
+        RT.adapter.simulated = True

@@ -264,6 +264,54 @@ def test_admin_user_and_tenant_management(client):
     assert all("password_hash" not in u for u in users)
 
 
+def test_admin_user_patch_atomic_capabilities(client):
+    """PATCH /admin/users/{id} applies profile fields and capabilities in one
+    transaction: a bad capability rejects the whole update."""
+    c, store = client
+    _admin_login(c, store)
+    tenant = authn.create_tenant(store, "Club A")
+    r = c.post("/api/v1/admin/users", json={
+        "email": "athlete@example.com", "password": PW,
+        "display_name": "Athlete", "tenant_id": tenant["id"],
+        "role": "member", "capabilities": []})
+    assert r.status_code == 200, r.text
+    uid = r.json()["id"]
+
+    # name + capabilities saved together
+    r = c.patch(f"/api/v1/admin/users/{uid}", json={
+        "display_name": "Team Manager", "capabilities": ["safeguarding"]})
+    assert r.status_code == 200, r.text
+    assert r.json()["display_name"] == "Team Manager"
+    assert r.json()["capabilities"] == ["safeguarding"]
+    u = authn.get_user(store, uid)
+    assert u["display_name"] == "Team Manager"
+    assert u["capabilities"] == ["safeguarding"]
+
+    # unknown capability -> whole patch rejected, nothing changes
+    r = c.patch(f"/api/v1/admin/users/{uid}", json={
+        "display_name": "Should Not Stick", "capabilities": ["root_access"]})
+    assert r.status_code == 400
+    u = authn.get_user(store, uid)
+    assert u["display_name"] == "Team Manager"
+    assert u["capabilities"] == ["safeguarding"]
+
+    # capabilities can also be cleared explicitly
+    r = c.patch(f"/api/v1/admin/users/{uid}", json={"capabilities": []})
+    assert r.status_code == 200
+    assert authn.get_user(store, uid)["capabilities"] == []
+
+
+def test_admin_user_patch_forbidden_for_members(client):
+    c, store = client
+    tenant = authn.create_tenant(store, "Club A")
+    user = _member(store, tenant["id"], email="member2@example.com")
+    c.post("/api/login", json={"email": user["email"], "password": PW})
+    r = c.patch(f"/api/v1/admin/users/{user['id']}",
+                json={"capabilities": ["safeguarding"]})
+    assert r.status_code == 403
+    assert authn.get_user(store, user["id"])["capabilities"] in (None, [])
+
+
 def test_admin_endpoints_forbidden_for_members(client):
     c, store = client
     tenant = authn.create_tenant(store, "Club A")

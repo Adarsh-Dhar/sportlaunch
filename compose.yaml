@@ -1,14 +1,16 @@
 services:
   postgres:
     image: postgres:17
-    container_name: sportlaunch-postgres
     restart: unless-stopped
     environment:
       POSTGRES_DB: sportlaunch
       POSTGRES_USER: sportlaunch
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     ports:
-      - "5434:5432"   # host 5432 is often taken by a local Postgres install
+      # Host port is parameterised so an isolated E2E stack
+      # (`docker compose -p sportlaunch-e2e ...`) can run alongside the
+      # application stack with its own database and credentials.
+      - "${POSTGRES_PORT:-5434}:5432"
     volumes:
       - sportlaunch_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -43,7 +45,7 @@ services:
       GMAIL_CLIENT_SECRET_FILE: /root/.config/sportlaunch/gmail_credentials.json
     command: python -m sportlaunch.ui --host 0.0.0.0 --port 8000
     ports:
-      - "8000:8000"
+      - "${API_PORT:-8000}:8000"
     volumes:
       # Gmail OAuth token files + Fernet key material must survive restarts
       # and be shared with the workers.

@@ -149,29 +149,71 @@ def snapshot():
 
 
 def acceptance():
-    """Hard acceptance assertions for a scripted run. A scripted run can never
-    claim the human-in-the-loop milestones passed."""
+    """Hard acceptance assertions. A scripted run can never claim the
+    human-in-the-loop milestones passed, and an agent only counts as complete
+    when EVERY one of its tasks is done — one finished task cannot mask a
+    blocked sibling."""
+    from sportlaunch.matchday import readiness
+
     tasks = store.find("task")
-    by_agent = {}
-    for t in tasks:
-        if t.get("status") != "cancelled":
-            by_agent.setdefault(t["agent"], []).append(t)
-    missing = [a for a in REQUIRED_AGENTS if a not in by_agent]
-    not_done = [a for a in REQUIRED_AGENTS
-                if by_agent.get(a) and not any(t["status"] == "done" for t in by_agent[a])]
-    pending_a = store.find("approval", decision="pending")
-    open_q = [q for q in store.find("question") if not q.get("answer")]
-    print("\n=== ACCEPTANCE ===")
-    print(f"  all 11 specialist tasks exist: {'PASS' if not missing else 'FAIL ' + str(missing)}")
-    print(f"  every specialist has a done task: {'PASS' if not not_done else 'FAIL ' + str(not_done)}")
-    print(f"  no pending approvals/questions: "
-          f"{'PASS' if not pending_a and not open_q else 'FAIL'}")
+    by_agent = {agent: [t for t in tasks if t.get("agent") == agent]
+                for agent in REQUIRED_AGENTS}
+    missing = [a for a in REQUIRED_AGENTS if not by_agent[a]]
+    unfinished = [{"agent": t["agent"], "id": t["id"], "status": t["status"],
+                   "summary": t.get("summary", "")}
+                  for t in tasks
+                  if t.get("agent") in REQUIRED_AGENTS
+                  and t.get("status") != "done"]
+    pending_approvals = store.find("approval", decision="pending")
+    open_questions = [q for q in store.find("question") if not q.get("answer")]
+
+    matches = store.find("match")
+    readiness_failures = []
+    for m in matches:
+        try:
+            result = readiness.calculate_match_readiness(
+                m["id"], store=store, live_mode=False)
+            if result["status"] != "GO":
+                readiness_failures.append({
+                    "match": m["id"], "status": result["status"],
+                    "blockers": result.get("blockers", [])})
+        except Exception as exc:
+            readiness_failures.append({"match": m["id"], "status": "ERROR",
+                                       "error": str(exc)})
+
+    reports = [r for r in store.find("report") if r.get("metrics") is not None]
+    human_approval_mode = MODE == "manual"
+
+    checks = {
+        "all_11_agents_exist": not missing,
+        "all_specialist_tasks_complete": not unfinished,
+        "no_pending_approvals": not pending_approvals,
+        "no_unanswered_questions": not open_questions,
+        "matches_exist": bool(matches),
+        "every_match_GO": bool(matches) and not readiness_failures,
+        "impact_report_exists": bool(reports),
+        "human_approval_mode": human_approval_mode,
+    }
+
+    print("\n=== FINAL ACCEPTANCE ===")
+    for name, passed in checks.items():
+        print(f"  {name}: {'PASS' if passed else 'FAIL'}")
+    if missing:
+        print("  missing agents:", missing)
+    if unfinished:
+        print("  unfinished tasks:", unfinished)
+    if readiness_failures:
+        print("  readiness failures:", readiness_failures)
+    if pending_approvals:
+        print("  pending approvals:", len(pending_approvals))
+    if open_questions:
+        print("  open questions:", len(open_questions))
     if MODE == "scripted":
         print("  NOTE: approvals/questions were SIMULATED fixtures — this run does "
               "NOT demonstrate the human-in-the-loop experience.")
     for t in sorted(tasks, key=lambda x: x["agent"]):
         print(f"    {t['agent']:12} {t['status']:15} {(t.get('summary') or '')[:90]}")
-    return not missing and not not_done and not pending_a and not open_q
+    return all(checks.values())
 
 
 async def main():

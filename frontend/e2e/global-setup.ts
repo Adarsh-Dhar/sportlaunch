@@ -45,9 +45,28 @@ async function warmRoutes(baseURL: string) {
 export default async function globalSetup() {
   const root = path.resolve(__dirname, "..", "..");
   const python = path.join(root, ".venv", "bin", "python");
+
+  // The seeder writes tenant/user/programme records. It must NEVER run
+  // against the application database — E2E_DATABASE_URL is required and
+  // must differ from DATABASE_URL.
+  const e2eDatabaseUrl = process.env.E2E_DATABASE_URL;
+  if (!e2eDatabaseUrl) {
+    throw new Error(
+      "E2E_DATABASE_URL must point to a disposable test database. " +
+      "Refusing to seed the application database."
+    );
+  }
+  const env = repoEnv();
+  if (env.DATABASE_URL && e2eDatabaseUrl === env.DATABASE_URL) {
+    throw new Error(
+      "E2E_DATABASE_URL must not be the same as DATABASE_URL. " +
+      "Refusing to seed the application database."
+    );
+  }
+  env.DATABASE_URL = e2eDatabaseUrl;
   execSync(`${python} frontend/e2e/seed_e2e.py`, {
     cwd: root,
-    env: repoEnv(),
+    env,
     stdio: "inherit",
   });
   const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3100";

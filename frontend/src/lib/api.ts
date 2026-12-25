@@ -297,7 +297,8 @@ export const v1 = {
     tenant_id?: string | null; role?: string; capabilities?: string[];
   }) => api.post<Record<string, unknown>>("/api/v1/admin/users", body),
   adminUpdateUser: (uid: string, body: {
-    display_name?: string; tenant_id?: string; password?: string; role?: string;
+    display_name?: string; tenant_id?: string; password?: string;
+    role?: string; capabilities?: string[];
   }) => api.patch<Record<string, unknown>>(`/api/v1/admin/users/${uid}`, body),
   adminCapabilities: () =>
     api.get<{ id: string; label: string }[]>("/api/v1/admin/capabilities"),

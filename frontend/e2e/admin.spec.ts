@@ -98,5 +98,24 @@ test.describe("Administration", () => {
     await expect(row).toContainText("member");
     await expect(row).toContainText(orgName);
     await expect(row).toContainText("off"); // MFA not enrolled yet
+
+    // Edit the user: grant safeguarding via the quick action, then Save
+    // changes. The save must carry the updated capability set atomically —
+    // this is the regression test for the stale-local-state bug where a
+    // subsequent save could silently drop the grant.
+    await row.getByRole("button", { name: "Edit" }).click();
+    await expect(page.getByText(`Edit user — ${email}`)).toBeVisible({ timeout: 10_000 });
+    await page.getByRole("button", { name: "Grant safeguarding" }).click();
+    await expect(page.getByRole("button", { name: "Revoke safeguarding" })).toBeVisible({ timeout: 10_000 });
+    await page.getByRole("button", { name: "Save changes" }).click();
+    await expect(page.getByText("User updated.")).toBeVisible({ timeout: 15_000 });
+    await page.getByRole("button", { name: "Close" }).click();
+
+    // Reload and confirm the capability persisted — it must appear in the
+    // user's capability cell, not just in the editor's local state.
+    await page.reload();
+    const rowAfter = page.locator("tr", { hasText: email });
+    await expect(rowAfter).toBeVisible({ timeout: 15_000 });
+    await expect(rowAfter).toContainText("safeguarding");
   });
 });

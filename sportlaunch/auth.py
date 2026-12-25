@@ -180,7 +180,7 @@ _UNSET = object()
 
 
 def update_user(store, user_id, *, display_name=_UNSET, tenant_id=_UNSET,
-                password=_UNSET, role=_UNSET) -> dict:
+                password=_UNSET, role=_UNSET, capabilities=_UNSET) -> dict:
     """Update a user's profile fields. Platform-admin operation only —
     callers must enforce that.
 
@@ -189,7 +189,12 @@ def update_user(store, user_id, *, display_name=_UNSET, tenant_id=_UNSET,
     - a member can never end up with a null tenant_id (that would grant
       platform-wide programme access); only admins may have tenant_id NULL.
     - role must be 'admin' or 'member'.
+    - capabilities, when set, are validated against KNOWN_CAPABILITIES and
+      committed in the same transaction as every other field, so a profile
+      update can never leave permissions half-applied.
     """
+    new_caps = (_clean_capabilities(capabilities)
+                if capabilities is not _UNSET else _UNSET)
     s = _session(store)
     try:
         row = s.get(User, user_id)
@@ -213,6 +218,8 @@ def update_user(store, user_id, *, display_name=_UNSET, tenant_id=_UNSET,
             if len(password or "") < 8:
                 raise ValueError("password must be at least 8 characters")
             row.password_hash = hash_password(password)
+        if capabilities is not _UNSET:
+            row.capabilities = new_caps
         s.commit()
         return _user_dict(row)
     finally:

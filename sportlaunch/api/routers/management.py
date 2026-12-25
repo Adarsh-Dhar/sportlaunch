@@ -237,7 +237,16 @@ def consent_request(pid: str, rid: str, body: ConsentFormIn,
         p = st.get(rid)
         if not p or st.kind_of(rid) != "participant":
             raise HTTPException(404, "unknown participant")
-        return _run(pid, d.send_guardian_form, p.get("guardian"), body.message)
+        # Guardian contact is restricted to the safeguarding domain. This
+        # route is already capability-gated to 'safeguarding' users, so run the
+        # tool in that agent context — otherwise dispatch() would block every
+        # human-initiated consent request.
+        from ...runtime import AGENT
+        token = AGENT.set("safeguarding")
+        try:
+            return _run(pid, d.send_guardian_form, p.get("guardian"), body.message)
+        finally:
+            AGENT.reset(token)
 
 
 class EvidenceIn(BaseModel):
