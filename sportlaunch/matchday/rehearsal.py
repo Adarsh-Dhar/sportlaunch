@@ -156,7 +156,7 @@ def create_rehearsal(name, store=None, created_by="human", programme_id=None):
         try:
             r = readiness.calculate_tournament_readiness(t, store=snap0,
                                                          live_mode=False)
-            baseline[t] = {"status": r.get("status"), "summary": r.get("summary")}
+            baseline[t] = _trim_readiness(r)
         except Exception:
             baseline[t] = None
     return st.add("rehearsal", name=name or "Rehearsal",
@@ -190,6 +190,32 @@ def discard_rehearsal(rehearsal_id, store=None):
     st.update(rehearsal_id, status="discarded", discarded_at=now(),
               timeline=(rec.get("timeline") or []) + [{"at": now(), "event": "discarded"}])
     return st.get(rehearsal_id)
+
+
+def _trim_readiness(r):
+    """Compact readiness payload: per-match status plus blocker detail, without
+    the full checks array. Safe to persist as a baseline and to return from
+    compare — small enough for the rehearsal record, rich enough for a
+    human-readable before/after."""
+    if not isinstance(r, dict):
+        return r
+    return {
+        "status": r.get("status"),
+        "summary": r.get("summary"),
+        "matches": [{
+            "match_id": m.get("match_id"), "date": m.get("date"),
+            "slot": m.get("slot"), "stage": m.get("stage"),
+            "team_a": m.get("team_a"), "team_b": m.get("team_b"),
+            "match_status": m.get("match_status"),
+            "status": m.get("status"),
+            "blockers": [{
+                "key": b.get("key"), "requirement": b.get("requirement"),
+                "mandatory": b.get("mandatory"), "reason": b.get("reason"),
+                "responsible_agent": b.get("responsible_agent"),
+                "recommended_action": b.get("recommended_action"),
+            } for b in (m.get("blockers") or [])],
+        } for m in (r.get("matches") or [])],
+    }
 
 
 def _snap(rehearsal, store=None):
@@ -284,10 +310,9 @@ def compare_rehearsal(rehearsal_id, tournament=None, store=None):
             live = None
     rehearsed = rehearsal_readiness(rehearsal_id, tournament=tournament, store=st)
     if isinstance(rehearsed, dict) and "matches" in rehearsed:
-        rehearsed = {"status": rehearsed["status"], "summary": rehearsed["summary"],
-                     "matches": [{"match_id": m["match_id"], "status": m["status"],
-                                  "blockers": [b["requirement"] for b in m["blockers"]]}
-                                 for m in rehearsed["matches"]]}
+        rehearsed = _trim_readiness(rehearsed)
+    elif isinstance(rehearsed, dict):
+        rehearsed = {name: _trim_readiness(r) for name, r in rehearsed.items()}
     return {
         "rehearsal_id": rehearsal_id,
         "simulated": True,
@@ -296,6 +321,7 @@ def compare_rehearsal(rehearsal_id, tournament=None, store=None):
         "rehearsed_readiness": rehearsed,
         "live_readiness_status": (live or {}).get("status"),
         "live_summary": (live or {}).get("summary"),
+        "live_readiness": _trim_readiness(live) if live else None,
         "injected_disruptions": [{"id": d["id"], "kind": d.get("scenario"),
                                   "label": d.get("label"), "status": d.get("status")}
                                  for d in disruptions_now],

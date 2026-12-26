@@ -30,16 +30,91 @@ function formatMetricValue(label: string, v: unknown): string {
   return String(v);
 }
 
-const OUTCOME_METRICS: { key: string; label: string; money?: boolean }[] = [
-  { key: "matches_completed", label: "Matches completed" },
-  { key: "approved_participants", label: "Approved participants" },
-  { key: "confirmed_bookings", label: "Confirmed bookings" },
-  { key: "money_received", label: "Money received", money: true },
+const OUTCOME_METRICS: {
+  key: string;
+  label: string;
+  money?: boolean;
+  section: string;
+  source: string;
+}[] = [
+  {
+    key: "matches_completed",
+    label: "Matches completed",
+    section: "delivery",
+    source: "Match records with a verified result (result_verification)",
+  },
+  {
+    key: "approved_participants",
+    label: "Approved participants",
+    section: "reach",
+    source: "Participant records marked approved",
+  },
+  {
+    key: "confirmed_bookings",
+    label: "Confirmed bookings",
+    section: "delivery",
+    source: "Booking records with status confirmed",
+  },
+  {
+    key: "money_received",
+    label: "Money received",
+    money: true,
+    section: "financial",
+    source: "Sponsor records at stage money_received",
+  },
 ];
 
 const BUDGET_KEYS = ["budget", "committed", "remaining"];
 
-function OutcomeCard({ label, value, money }: { label: string; value: unknown; money?: boolean }) {
+const IMPACT_SECTIONS: { key: string; title: string; blurb: string }[] = [
+  {
+    key: "reach",
+    title: "Community Reach",
+    blurb: "People and communities the programme engaged.",
+  },
+  {
+    key: "delivery",
+    title: "Sports Delivery",
+    blurb: "Matches delivered and venues secured.",
+  },
+  {
+    key: "safety",
+    title: "Safety",
+    blurb: "Safeguarding and medical assurance for participants.",
+  },
+  {
+    key: "financial",
+    title: "Financial Impact",
+    blurb: "Budget position and funds received.",
+  },
+];
+
+const BUDGET_SOURCE = "Budget and commitment records";
+
+function sectionForScalar(key: string): string {
+  if (/safety|incident|medical|first_aid|credential|safeguard|checkin|wellbeing|concussion/.test(key)) {
+    return "safety";
+  }
+  if (/budget|cost|amount|money|revenue|spent|pledge|invoice|payment|commit|finance|refund/.test(key)) {
+    return "financial";
+  }
+  if (/participant|attend|reach|community|member|youth|fan|spectator|volunteer/.test(key)) {
+    return "reach";
+  }
+  return "delivery";
+}
+
+function OutcomeCard({
+  label,
+  value,
+  money,
+  source,
+}: {
+  label: string;
+  value: unknown;
+  money?: boolean;
+  source?: string;
+}) {
   return (
     <Card>
       <CardContent className="p-4">
@@ -49,6 +124,9 @@ function OutcomeCard({ label, value, money }: { label: string; value: unknown; m
         <p className="mt-1 text-2xl font-semibold text-slate-900">
           {money && isNumeric(value) ? fmtMoney(value) : formatMetricValue(label, value)}
         </p>
+        {source && (
+          <p className="mt-2 text-[11px] leading-4 text-slate-400">Source: {source}</p>
+        )}
       </CardContent>
     </Card>
   );
@@ -98,6 +176,7 @@ function BudgetBar({ metrics }: { metrics: Record<string, unknown> }) {
             </div>
           ))}
         </dl>
+        <p className="mt-3 text-[11px] text-slate-400">Source: {BUDGET_SOURCE}</p>
       </CardContent>
     </Card>
   );
@@ -174,70 +253,130 @@ function MetricsView({ pid, metrics }: { pid: string; metrics: Record<string, un
   const calculatedAt =
     typeof metrics.calculated_at === "string" ? metrics.calculated_at : null;
 
+  const scalarsBySection: Record<string, [string, unknown][]> = {
+    reach: [],
+    delivery: [],
+    safety: [],
+    financial: [],
+  };
+  for (const entry of scalars) {
+    scalarsBySection[sectionForScalar(entry[0])].push(entry);
+  }
+
   if (!hasOutcomes && !hasBudgetSignal && !scalars.length && !nested.length) {
     return <p className="text-sm text-slate-500">No metrics calculated yet.</p>;
   }
 
   return (
-    <div className="space-y-5">
-      {hasOutcomes && (
-        <div>
-          <div className="mb-2 flex items-center gap-2">
-            <h3 className="text-sm font-semibold text-slate-800">
-              Community impact
-            </h3>
-            {simulated && (
-              <Badge className="bg-amber-50 text-amber-700 ring-amber-600/20">
-                simulated data
-              </Badge>
+    <div className="space-y-6">
+      <div className="flex items-center gap-2">
+        <h3 className="text-sm font-semibold text-slate-800">
+          Impact by area
+        </h3>
+        {simulated && (
+          <Badge className="bg-amber-50 text-amber-700 ring-amber-600/20">
+            simulated data
+          </Badge>
+        )}
+      </div>
+
+      {IMPACT_SECTIONS.map((sec) => {
+        const outcomeCards = OUTCOME_METRICS.filter(
+          (m) => m.section === sec.key && metrics[m.key] != null
+        );
+        const scalarCards = scalarsBySection[sec.key] ?? [];
+        const showBudget = sec.key === "financial" && hasBudgetSignal;
+        const isSafety = sec.key === "safety";
+
+        if (
+          !outcomeCards.length &&
+          !scalarCards.length &&
+          !showBudget &&
+          !isSafety
+        ) {
+          return null;
+        }
+
+        return (
+          <section key={sec.key}>
+            <div className="mb-2">
+              <h4 className="text-sm font-semibold text-slate-800">{sec.title}</h4>
+              <p className="text-xs text-slate-500">{sec.blurb}</p>
+            </div>
+            {isSafety && !outcomeCards.length && !scalarCards.length ? (
+              <Card>
+                <CardContent className="p-4">
+                  <p className="text-sm text-slate-600">
+                    Safety outcomes are not part of the calculated impact
+                    metrics. Safeguarding sign-offs, incident records, medical
+                    cover and staff credentials are captured in the{" "}
+                    <Link
+                      href={`/programmes/${pid}/evidence`}
+                      className="font-medium text-blue-600 hover:text-blue-700"
+                    >
+                      evidence pack
+                    </Link>
+                    .
+                  </p>
+                </CardContent>
+              </Card>
+            ) : (
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                {outcomeCards.map((m) => (
+                  <OutcomeCard
+                    key={m.key}
+                    label={m.label}
+                    value={metrics[m.key]}
+                    money={m.money}
+                    source={m.source}
+                  />
+                ))}
+                {scalarCards.map(([k, v]) => (
+                  <OutcomeCard
+                    key={k}
+                    label={k.replace(/_/g, " ")}
+                    value={v}
+                    source="Programme records"
+                  />
+                ))}
+              </div>
             )}
-          </div>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            {OUTCOME_METRICS.filter((m) => metrics[m.key] != null).map((m) => (
-              <OutcomeCard
-                key={m.key}
-                label={m.label}
-                value={metrics[m.key]}
-                money={m.money}
-              />
-            ))}
-          </div>
-        </div>
-      )}
+            {showBudget && (
+              <div className="mt-3 grid gap-3 lg:grid-cols-2">
+                <BudgetBar metrics={metrics} />
+                <BudgetLines lines={metrics.budget_lines} />
+              </div>
+            )}
+          </section>
+        );
+      })}
 
-      <BudgetBar metrics={metrics} />
-      <BudgetLines lines={metrics.budget_lines} />
-
-      {scalars.length > 0 && (
+      {nested.length > 0 && (
         <div>
           <h3 className="mb-2 text-sm font-semibold text-slate-800">
-            Additional metrics
+            Additional detail
           </h3>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            {scalars.map(([k, v]) => (
-              <OutcomeCard key={k} label={k.replace(/_/g, " ")} value={v} />
+          <div className="grid gap-3 sm:grid-cols-2">
+            {nested.map(([k, v]) => (
+              <Card key={k}>
+                <CardContent className="p-4">
+                  <p className="mb-2 text-sm font-semibold capitalize text-slate-800">
+                    {k.replace(/_/g, " ")}
+                  </p>
+                  <dl className="grid gap-x-6 gap-y-1.5 sm:grid-cols-2">
+                    {Object.entries(v as Record<string, unknown>).map(([sk, sv]) => (
+                      <div key={sk} className="flex items-baseline justify-between gap-2 text-sm">
+                        <dt className="truncate text-slate-500">{sk.replace(/_/g, " ")}</dt>
+                        <dd className="font-medium text-slate-800">{formatMetricValue(sk, sv)}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </CardContent>
+              </Card>
             ))}
           </div>
         </div>
       )}
-
-      {nested.map(([k, v]) => (
-        <Card key={k}>
-          <CardContent className="p-4">
-            <p className="mb-2 text-sm font-semibold capitalize text-slate-800">
-              {k.replace(/_/g, " ")}
-            </p>
-            <dl className="grid gap-x-6 gap-y-1.5 sm:grid-cols-2 lg:grid-cols-3">
-              {Object.entries(v as Record<string, unknown>).map(([sk, sv]) => (
-                <div key={sk} className="flex items-baseline justify-between gap-2 text-sm">
-                  <dt className="truncate text-slate-500">{sk.replace(/_/g, " ")}</dt>
-                  <dd className="font-medium text-slate-800">{formatMetricValue(sk, sv)}</dd>
-                </div>
-              ))}
-            </dl>
-          </CardContent>
-        </Card>
-      ))}
 
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
         <p className="text-xs text-slate-500">

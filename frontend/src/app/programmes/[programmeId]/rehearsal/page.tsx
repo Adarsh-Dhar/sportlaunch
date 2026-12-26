@@ -85,6 +85,104 @@ const RECORD_ID_FIELDS = new Set([
 
 type Suggestion = { value: string; label: string };
 
+type ReadinessBlocker = {
+  key?: string;
+  requirement?: string;
+  mandatory?: boolean;
+  reason?: string;
+  responsible_agent?: string;
+  recommended_action?: string;
+};
+
+type ReadinessMatch = {
+  match_id?: string;
+  date?: string;
+  slot?: number;
+  stage?: string;
+  team_a?: string;
+  team_b?: string;
+  match_status?: string;
+  status?: string;
+  blockers?: ReadinessBlocker[];
+};
+
+type Readiness = {
+  status?: string;
+  summary?: Rec;
+  matches?: ReadinessMatch[];
+};
+
+function asReadiness(v: unknown): Readiness | null {
+  return v && typeof v === "object" ? (v as Readiness) : null;
+}
+
+function readinessMatchLabel(m: ReadinessMatch): string {
+  const teams = [m.team_a, m.team_b].filter(Boolean).join(" vs ");
+  return (
+    [m.date, teams || m.stage || "", m.match_id].filter(Boolean).join(" · ") ||
+    "Match"
+  );
+}
+
+function blockerId(b: ReadinessBlocker): string {
+  return String(b.key ?? b.requirement ?? "");
+}
+
+function blockersByMatch(r: Readiness | null): Map<string, ReadinessBlocker[]> {
+  const map = new Map<string, ReadinessBlocker[]>();
+  for (const m of r?.matches ?? []) {
+    map.set(String(m.match_id ?? ""), m.blockers ?? []);
+  }
+  return map;
+}
+
+function diffBlockers(base: Readiness | null, sim: Readiness | null) {
+  const baseMap = blockersByMatch(base);
+  const simMap = blockersByMatch(sim);
+  const matchIds = new Set([...baseMap.keys(), ...simMap.keys()]);
+  const introduced: { match: ReadinessMatch; blocker: ReadinessBlocker }[] = [];
+  const resolved: { match: ReadinessMatch; blocker: ReadinessBlocker }[] = [];
+  const matchById = new Map<string, ReadinessMatch>();
+  for (const m of [...(base?.matches ?? []), ...(sim?.matches ?? [])]) {
+    matchById.set(String(m.match_id ?? ""), m);
+  }
+  const hasBaselineDetail = base?.matches != null;
+  for (const id of matchIds) {
+    const baseKeys = new Set((baseMap.get(id) ?? []).map(blockerId));
+    const simKeys = new Set((simMap.get(id) ?? []).map(blockerId));
+    const match = matchById.get(id) ?? { match_id: id };
+    for (const b of simMap.get(id) ?? []) {
+      if (!baseKeys.has(blockerId(b))) introduced.push({ match, blocker: b });
+    }
+    if (hasBaselineDetail) {
+      for (const b of baseMap.get(id) ?? []) {
+        if (!simKeys.has(blockerId(b))) resolved.push({ match, blocker: b });
+      }
+    }
+  }
+  return { introduced, resolved, hasBaselineDetail };
+}
+
+function SummaryChips({ r }: { r: Readiness | null }) {
+  const s = r?.summary;
+  if (!s) return null;
+  const chips: [string, unknown][] = [
+    ["GO", s.go],
+    ["AT RISK", s.at_risk],
+    ["NO GO", s.no_go],
+    ["blockers", s.blockers],
+    ["critical", s.critical_blockers],
+  ];
+  return (
+    <p className="mt-1 text-xs text-slate-500">
+      {chips
+        .filter(([, v]) => typeof v === "number")
+        .map(([label, v]) => `${v} ${label.toLowerCase()}`)
+        .join(" · ")}
+    </p>
+  );
+}
+
 function recLabel(r: Rec, keys: string[]): string {
   const parts = keys
     .map((k) => r[k])
@@ -176,6 +274,7 @@ export default function RehearsalPage() {
   const [fields, setFields] = useState<Record<string, string>>({ ...EMPTY_FIELDS });
   const [compare, setCompare] = useState<Rec | null>(null);
   const [lastPlan, setLastPlan] = useState<Rec | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const visibleFields = SCENARIO_FIELDS[kind] ?? [];
 
   const resetSimulation = () => {
@@ -251,7 +350,9 @@ export default function RehearsalPage() {
     mutationFn: (rid: string) => v1.discardRehearsal(pid, rid),
     onSuccess: () => {
       setSelected(null);
+      setCompare(null);
       resetSimulation();
+      setNotice("Rehearsal discarded — the snapshot was dropped and no live records were affected.");
       invalidate();
     },
   });
@@ -293,6 +394,13 @@ export default function RehearsalPage() {
   });
   const hasRehearsed =
     !!lastPlan || timeline.some((event) => event.event === "recovery_rehearsed");
+
+  const baselineReadiness = compare ? asReadiness(compare.baseline_readiness) : null;
+  const rehearsedReadiness = compare ? asReadiness(compare.rehearsed_readiness) : null;
+  const liveReadiness = compare ? asReadiness(compare.live_readiness) : null;
+  const blockerDiff = compare
+    ? diffBlockers(baselineReadiness, rehearsedReadiness)
+    : null;
 
   const steps = [
     { label: "Snapshot", done: !!selected },
@@ -388,6 +496,21 @@ export default function RehearsalPage() {
         description="Simulate disruptions against an isolated snapshot. Nothing here sends email, books venues or touches live records."
         actions={<Badge className="bg-violet-50 text-violet-700 ring-violet-600/20">SIMULATED</Badge>}
       />
+
+      {notice && (
+        <div className="flex items-start gap-2 rounded-md border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">
+          <Check size={16} className="mt-0.5 shrink-0" />
+          <span className="flex-1">{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="text-emerald-600 hover:text-emerald-800"
+            aria-label="Dismiss"
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       <Card><CardContent className="flex flex-wrap items-end gap-3 p-4">
         <div>
@@ -516,34 +639,112 @@ export default function RehearsalPage() {
 
           {compare && (
             <Card><CardContent className="p-4">
-              <p className="mb-2 text-sm font-semibold text-slate-800">Simulation vs live</p>
-              <div className="grid gap-3 sm:grid-cols-3 text-sm">
-                <div className="rounded-md bg-slate-50 p-3">
-                  <p className="mb-1 text-xs font-semibold uppercase text-slate-500">Baseline snapshot</p>
-                  <p>Status: <StatusBadge status={String((compare.baseline_readiness as Rec | null | undefined)?.status ?? "n/a")} /></p>
-                  <p className="mt-1 text-xs text-slate-500">{JSON.stringify((compare.baseline_readiness as Rec | null | undefined)?.summary ?? {})}</p>
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <p className="text-sm font-semibold text-slate-800">Simulation vs live</p>
+                <Badge className="bg-violet-50 text-violet-700 ring-violet-600/20">simulated</Badge>
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-3">
+                <div className="rounded-md border border-slate-200 bg-slate-50 p-3">
+                  <p className="text-xs font-semibold uppercase text-slate-500">Original readiness</p>
+                  <p className="mt-1"><StatusBadge status={baselineReadiness?.status ?? "n/a"} /></p>
+                  <SummaryChips r={baselineReadiness} />
                 </div>
-                <div className="rounded-md bg-violet-50 p-3">
-                  <p className="mb-1 text-xs font-semibold uppercase text-violet-600">Rehearsed (simulated)</p>
-                  <p>Status: <StatusBadge status={String((compare.rehearsed_readiness as Rec | undefined)?.status ?? "n/a")} /></p>
-                  <p className="mt-1 text-xs text-slate-500">{JSON.stringify((compare.rehearsed_readiness as Rec | undefined)?.summary ?? {})}</p>
+                <div className="rounded-md border border-violet-200 bg-violet-50 p-3">
+                  <p className="text-xs font-semibold uppercase text-violet-600">Simulated readiness</p>
+                  <p className="mt-1"><StatusBadge status={rehearsedReadiness?.status ?? "n/a"} /></p>
+                  <SummaryChips r={rehearsedReadiness} />
                 </div>
-                <div className="rounded-md bg-blue-50 p-3">
-                  <p className="mb-1 text-xs font-semibold uppercase text-blue-600">Live programme</p>
-                  <p>Status: <StatusBadge status={String(compare.live_readiness_status ?? "n/a")} /></p>
-                  <p className="mt-1 text-xs text-slate-500">{JSON.stringify(compare.live_summary ?? {})}</p>
+                <div className="rounded-md border border-blue-200 bg-blue-50 p-3">
+                  <p className="text-xs font-semibold uppercase text-blue-600">Live readiness</p>
+                  <p className="mt-1"><StatusBadge status={String(compare.live_readiness_status ?? liveReadiness?.status ?? "n/a")} /></p>
+                  <SummaryChips r={liveReadiness ?? { summary: compare.live_summary as Rec | undefined }} />
                 </div>
               </div>
-              {((compare.recovery_plans as Rec[]) ?? []).length > 0 && (
-                <ul className="mt-3 space-y-1 text-xs text-slate-600">
-                  {((compare.recovery_plans as Rec[]) ?? []).map((p) => (
-                    <li key={String(p.id)} className="flex items-center gap-2 rounded bg-slate-50 px-2 py-1">
-                      plan {String(p.id)} — {String(p.status)} · executed: {((p.executed as string[]) ?? []).length}
-                    </li>
-                  ))}
-                </ul>
+
+              {blockerDiff && (blockerDiff.introduced.length > 0 || blockerDiff.resolved.length > 0 || (rehearsedReadiness?.matches?.length ?? 0) > 0) && (
+                <div className="mt-4 grid gap-3 lg:grid-cols-2">
+                  <div className="rounded-md border border-red-200 bg-red-50/50 p-3">
+                    <p className="text-xs font-semibold uppercase text-red-600">
+                      Newly introduced blockers ({blockerDiff.introduced.length})
+                    </p>
+                    {blockerDiff.introduced.length === 0 ? (
+                      <p className="mt-2 text-xs text-slate-500">None — the simulation introduced no new blockers.</p>
+                    ) : (
+                      <ul className="mt-2 space-y-1.5">
+                        {blockerDiff.introduced.map((d, i) => (
+                          <li key={`new-${i}`} className="rounded bg-white/70 px-2 py-1.5 text-xs">
+                            <span className="font-medium text-slate-700">{String(d.blocker.requirement ?? d.blocker.key)}</span>
+                            {d.blocker.mandatory && <Badge className="ml-1.5 bg-red-50 text-red-700 ring-red-600/20">mandatory</Badge>}
+                            <p className="text-slate-500">{readinessMatchLabel(d.match)}{d.blocker.reason ? ` — ${d.blocker.reason}` : ""}</p>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                  <div className="rounded-md border border-emerald-200 bg-emerald-50/50 p-3">
+                    <p className="text-xs font-semibold uppercase text-emerald-600">
+                      Resolved blockers ({blockerDiff.resolved.length})
+                    </p>
+                    {!blockerDiff.hasBaselineDetail ? (
+                      <p className="mt-2 text-xs text-slate-500">Baseline detail unavailable for rehearsals created before per-match readiness was recorded.</p>
+                    ) : blockerDiff.resolved.length === 0 ? (
+                      <p className="mt-2 text-xs text-slate-500">None — no baseline blockers were cleared by the rehearsal.</p>
+                    ) : (
+                      <ul className="mt-2 space-y-1.5">
+                        {blockerDiff.resolved.map((d, i) => (
+                          <li key={`res-${i}`} className="rounded bg-white/70 px-2 py-1.5 text-xs">
+                            <span className="font-medium text-slate-700">{String(d.blocker.requirement ?? d.blocker.key)}</span>
+                            <p className="text-slate-500">{readinessMatchLabel(d.match)}{d.blocker.reason ? ` — ${d.blocker.reason}` : ""}</p>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
               )}
-              <p className="mt-2 text-[11px] text-slate-400">{String(compare.note ?? "")}</p>
+
+              {(rehearsedReadiness?.matches?.length ?? 0) > 0 && (
+                <div className="mt-4">
+                  <p className="mb-2 text-xs font-semibold uppercase text-slate-500">Match readiness transitions</p>
+                  <Table><THead><tr><Th>Match</Th><Th>Original</Th><Th>Simulated</Th><Th>Live</Th></tr></THead>
+                    <tbody>
+                      {(rehearsedReadiness?.matches ?? []).map((m) => {
+                        const baseMatch = (baselineReadiness?.matches ?? []).find(
+                          (b) => String(b.match_id) === String(m.match_id)
+                        );
+                        const liveMatch = (liveReadiness?.matches ?? []).find(
+                          (l) => String(l.match_id) === String(m.match_id)
+                        );
+                        return (
+                          <tr key={String(m.match_id)} className="border-b border-slate-100">
+                            <Td className="text-xs">{readinessMatchLabel(m)}</Td>
+                            <Td><StatusBadge status={baseMatch?.status ?? "n/a"} /></Td>
+                            <Td><StatusBadge status={m.status} /></Td>
+                            <Td><StatusBadge status={liveMatch?.status ?? "n/a"} /></Td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </Table>
+                </div>
+              )}
+
+              {((compare.recovery_plans as Rec[]) ?? []).length > 0 && (
+                <div className="mt-4">
+                  <p className="mb-2 text-xs font-semibold uppercase text-slate-500">Recovery consequences</p>
+                  <ul className="space-y-1 text-xs text-slate-600">
+                    {((compare.recovery_plans as Rec[]) ?? []).map((p) => (
+                      <li key={String(p.id)} className="flex flex-wrap items-center gap-2 rounded bg-slate-50 px-2 py-1">
+                        <span className="font-medium">plan {String(p.id)}</span>
+                        <StatusBadge status={String(p.status)} />
+                        <span>{((p.executed as string[]) ?? []).length} action(s) executed in simulation</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              <p className="mt-3 text-[11px] text-slate-400">{String(compare.note ?? "")}</p>
             </CardContent></Card>
           )}
 

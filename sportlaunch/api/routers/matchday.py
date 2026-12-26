@@ -247,8 +247,15 @@ def create_rehearsal(pid: str, body: RehearsalIn, user=Depends(current_user)):
     engine_for(pid)
     st = get_store()
     with scoped(pid):
-        return rehearsal.create_rehearsal(body.name, store=st,
-                                          created_by=getattr(user, "email", "human"))
+        return _public_rehearsal(
+            rehearsal.create_rehearsal(body.name, store=st,
+                                      created_by=getattr(user, "email", "human")))
+
+
+def _public_rehearsal(rec):
+    """Rehearsal record without the bulky embedded snapshot — callers only
+    need metadata; the snapshot is never sent to the client."""
+    return {k: v for k, v in rec.items() if k != "snapshot"}
 
 
 @router.get("/programmes/{pid}/rehearsals")
@@ -257,7 +264,7 @@ def rehearsals(pid: str, user=Depends(current_user)):
     engine_for(pid)
     st = get_store()
     with scoped(pid):
-        return rehearsal.list_rehearsals(store=st)
+        return [_public_rehearsal(r) for r in rehearsal.list_rehearsals(store=st)]
 
 
 @router.get("/programmes/{pid}/rehearsals/{rehearsal_id}")
@@ -283,7 +290,7 @@ def discard_rehearsal(pid: str, rehearsal_id: str, user=Depends(current_user)):
     st = get_store()
     with scoped(pid):
         try:
-            return rehearsal.discard_rehearsal(rehearsal_id, store=st)
+            return _public_rehearsal(rehearsal.discard_rehearsal(rehearsal_id, store=st))
         except KeyError as exc:
             raise HTTPException(404, str(exc))
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { v1, type RunLogEntry } from "@/lib/api";
+import { v1 } from "@/lib/api";
 import { Card, EmptyState, ErrorState, PageHeader, Select, Skeleton } from "@/components/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useParams } from "next/navigation";
@@ -11,13 +11,6 @@ const LEVEL_STYLE: Record<string, string> = {
   warn: "text-amber-400",
   info: "text-sky-300",
   debug: "text-slate-500",
-};
-
-const LEVEL_BADGE: Record<string, string> = {
-  error: "bg-red-500/15 text-red-400",
-  warn: "bg-amber-500/15 text-amber-400",
-  info: "bg-sky-500/15 text-sky-300",
-  debug: "bg-slate-500/15 text-slate-400",
 };
 
 const DETAIL_KEYS = new Set(["id", "created", "level", "agent", "message", "programme_id"]);
