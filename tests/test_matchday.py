@@ -173,7 +173,9 @@ def order(store, pid):
         return store.add("order", supplier="Kit Co", items="bib set", amount=2000,
                          tournament=TNAME, match_ids=[match_id], status="delivered",
                          expected_delivery=MDATE, delivered_at=now(),
-                         delivery_note="signed delivery note received")
+                         delivery_note="signed delivery note received",
+                         receipt_verified=True, receipt_verified_at=now(),
+                         received="full order received and checked")
     finally:
         PROGRAMME.reset(tok)
 
@@ -1370,16 +1372,17 @@ def test_supplier_disruption_recovers_delivery(env):
     store, _ = env
     pid, _, mid = seed(store)
     fully_ready(store, pid)
-    # degrade equipment first: mark the seeded order delayed via disruption
+    # the seeded order is still in transit: ordered/in-transit stock is not
+    # physically present, so equipment already fails before the disruption
     oid = store.find("order")[0]["id"]
-    # an in-transit order still satisfies equipment; the delay disruption
-    # must pull it out of coverage
-    store.update(oid, status="in_transit")
+    store.update(oid, status="in_transit", delivered_at=None, delivery_note="")
     sup = store.add("contact", name="Alt Supplies", category="supplier",
                     email="alt@example.com", role="representative",
                     opted_out=False)
-    run_sheet(store, pid)  # order status is material evidence: re-sign
-    assert _readiness(store, pid, mid)["status"] == "GO"
+    run_sheet(store, pid)
+    before = _readiness(store, pid, mid)
+    assert before["status"] == "NO_GO"
+    assert next(c for c in before["checks"] if c["key"] == "equipment")["status"] == "fail"
     tok = scoped(pid)
     try:
         d = disruptions.report_disruption("supplier_delayed", store=store,
@@ -1397,7 +1400,7 @@ def test_supplier_disruption_recovers_delivery(env):
             if isinstance(new_order, dict) else None
         assert oid2, new_order
         _domain(store, pid, dm.update_order_status, oid2, "delivered",
-                "replacement delivered, receipt signed")
+                "replacement delivered, receipt signed", verify_receipt=True)
         assert store.get(oid2)["status"] == "delivered"
         store.update(d["id"], status="resolved")
         run_sheet(store, pid)
@@ -2008,3 +2011,384 @@ def test_acceptance_run_sheet_invalidated_by_new_evidence_is_no_go(env):
     sheet = next(c for c in r["checks"] if c["key"] == "run_sheet")
     assert sheet["status"] == "fail" and sheet["mandatory"]
     assert r["status"] == "NO_GO"
+
+
+# -- Phase 1b: staffing conflict scoping and credential/availability evidence ----
+
+def _extra_match(store, pid, name_a, name_b, slot, date_=None):
+    tok = scoped(pid)
+    try:
+        t = store.find("tournament")[0]
+        store.add("team", tournament=TNAME, tournament_id=t["id"], name=name_a)
+        store.add("team", tournament=TNAME, tournament_id=t["id"], name=name_b)
+        return store.add("match", tournament=TNAME, tournament_id=t["id"],
+                         stage="Group X", team_a=name_a, team_b=name_b,
+                         date=date_ or MDATE, slot=slot, status="scheduled",
+                         required_roles={"referee": 1, "assistant_referee": 1},
+                         qualified_roles=["referee", "assistant_referee"])
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def test_simultaneous_conflict_does_not_penalise_unrelated_match(env):
+    """An official double-booked across two simultaneous fixtures fails ONLY
+    those fixtures — a third match at a different slot stays GO."""
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        m2 = _extra_match(store, pid, "Rovers B", "Wanderers B", slot=1)
+        m3 = _extra_match(store, pid, "Rovers C", "Wanderers C", slot=2)
+        roster(store, pid, "Rovers B"); roster(store, pid, "Wanderers B")
+        roster(store, pid, "Rovers C"); roster(store, pid, "Wanderers C")
+        run_sheet(store, pid)
+        r_conflicted = readiness.calculate_match_readiness(mid, store=store,
+                                                           live_mode=False)
+        r_unrelated = readiness.calculate_match_readiness(m3["id"], store=store,
+                                                          live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    st = next(c for c in r_conflicted["checks"] if c["key"] == "staffing")
+    assert st["status"] == "fail" and "simultaneous" in st["reason"]
+    assert r_conflicted["status"] == "NO_GO"
+    st3 = next(c for c in r_unrelated["checks"] if c["key"] == "staffing")
+    assert "simultaneous" not in st3["reason"]
+    assert r_unrelated["status"] == "GO", \
+        [c for c in r_unrelated["checks"] if c["status"] == "fail"]
+
+
+def test_expired_staff_credential_blocks_go(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        cred = next(c for c in store.find("staff_credential")
+                    if c.get("role") == "referee")
+        store.update(cred["id"], expires_at="2000-01-01")
+        run_sheet(store, pid)
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    assert r["status"] == "NO_GO"
+    assert any(c["mandatory"] and c["status"] == "fail" for c in r["checks"])
+
+
+def test_negative_availability_reply_blocks_go(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        a = store.find("assignment")[0]
+        ev = store.get(a["evidence"])
+        store.update(ev["id"], text="No, I can't make it that day.")
+        run_sheet(store, pid)
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    assert r["status"] == "NO_GO"
+    staffing = next(c for c in r["checks"] if c["key"] == "staffing")
+    assert staffing["status"] == "fail"
+
+
+# -- Phase 2b: structured equipment requirements -------------------------------
+
+def _req(store, pid, item="match footballs", qty=4, **kw):
+    tok = scoped(pid)
+    try:
+        args = dict(tournament=TNAME, item=item, quantity=qty, unit="balls",
+                    mandatory=kw.pop("mandatory", True))
+        args.update(kw)
+        return store.add("equipment_requirement", **args)
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def _equip_order(store, pid, lines=None, received_lines=None, **over):
+    tok = scoped(pid)
+    try:
+        match_id = store.find("match", tournament=TNAME)[0]["id"]
+        data = dict(supplier="Kit Co", items="equipment", amount=2000,
+                    tournament=TNAME, match_ids=[match_id], status="delivered",
+                    expected_delivery=MDATE, delivered_at=now(),
+                    delivery_note="signed delivery note", receipt_verified=True,
+                    receipt_verified_at=now(),
+                    lines=lines or [], received_lines=received_lines or [])
+        data.update(over)
+        return store.add("order", **data)
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def _eq_status(store, pid, mid):
+    run_sheet(store, pid)  # requirement/order changes are material evidence
+    tok = scoped(pid)
+    try:
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    return r, next(c for c in r["checks"] if c["key"] == "equipment")
+
+
+def test_equipment_fully_delivered_and_verified_passes(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        _req(store, pid)
+        _equip_order(store, pid,
+                     lines=[{"item": "match footballs", "quantity": 4,
+                             "unit": "balls", "sport": "football"}],
+                     received_lines=[{"item": "match footballs", "quantity": 4,
+                                      "unit": "balls", "sport": "football"}])
+        r, eq = _eq_status(store, pid, mid)
+    finally:
+        PROGRAMME.reset(tok)
+    assert eq["status"] == "pass", eq
+    assert r["status"] == "GO", [c for c in r["checks"] if c["status"] == "fail"]
+
+
+def test_equipment_wrong_item_fails(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        _req(store, pid, item="match footballs")
+        _equip_order(store, pid,
+                     lines=[{"item": "bib sets", "quantity": 10}],
+                     received_lines=[{"item": "bib sets", "quantity": 10}])
+        r, eq = _eq_status(store, pid, mid)
+    finally:
+        PROGRAMME.reset(tok)
+    assert eq["status"] == "fail" and "ordered" in eq["reason"]
+    assert r["status"] == "NO_GO"
+
+
+def test_equipment_wrong_sport_fails(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        _req(store, pid, item="match ball", sport="football")
+        _equip_order(store, pid, sport="cricket",
+                     lines=[{"item": "match ball", "quantity": 4, "sport": "cricket"}],
+                     received_lines=[{"item": "match ball", "quantity": 4,
+                                      "sport": "cricket"}])
+        r, eq = _eq_status(store, pid, mid)
+    finally:
+        PROGRAMME.reset(tok)
+    assert eq["status"] == "fail" and r["status"] == "NO_GO"
+
+
+def test_equipment_missing_quantity_fails(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        _req(store, pid)
+        _equip_order(store, pid)  # delivered+verified but no structured lines
+        r, eq = _eq_status(store, pid, mid)
+    finally:
+        PROGRAMME.reset(tok)
+    assert eq["status"] == "fail" and "ordered 0" in eq["reason"]
+    assert r["status"] == "NO_GO"
+
+
+def test_equipment_insufficient_ordered_quantity_fails(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        _req(store, pid, qty=4)
+        _equip_order(store, pid,
+                     lines=[{"item": "match footballs", "quantity": 2}],
+                     received_lines=[{"item": "match footballs", "quantity": 4}])
+        r, eq = _eq_status(store, pid, mid)
+    finally:
+        PROGRAMME.reset(tok)
+    assert eq["status"] == "fail" and "ordered 2" in eq["reason"]
+    assert r["status"] == "NO_GO"
+
+
+def test_equipment_insufficient_received_quantity_fails(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        _req(store, pid, qty=4)
+        _equip_order(store, pid,
+                     lines=[{"item": "match footballs", "quantity": 4}],
+                     received_lines=[{"item": "match footballs", "quantity": 2}])
+        r, eq = _eq_status(store, pid, mid)
+    finally:
+        PROGRAMME.reset(tok)
+    assert eq["status"] == "fail" and "verified received 2" in eq["reason"]
+    assert r["status"] == "NO_GO"
+
+
+def test_equipment_partial_delivery_fails(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        _req(store, pid, qty=4)
+        _equip_order(store, pid, status="partial",
+                     lines=[{"item": "match footballs", "quantity": 4}],
+                     received_lines=[{"item": "match footballs", "quantity": 4}],
+                     delivered_at=None)
+        r, eq = _eq_status(store, pid, mid)
+    finally:
+        PROGRAMME.reset(tok)
+    assert eq["status"] == "fail" and r["status"] == "NO_GO"
+
+
+def test_equipment_overdue_delivery_fails(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        _req(store, pid, qty=4)
+        _equip_order(store, pid,
+                     expected_delivery=(date.fromisoformat(MDATE)
+                                        + timedelta(days=1)).isoformat(),
+                     lines=[{"item": "match footballs", "quantity": 4}],
+                     received_lines=[{"item": "match footballs", "quantity": 4}])
+        r, eq = _eq_status(store, pid, mid)
+    finally:
+        PROGRAMME.reset(tok)
+    assert eq["status"] == "fail" and "verified received 0" in eq["reason"]
+    assert r["status"] == "NO_GO"
+
+
+def test_equipment_delivered_without_proof_fails(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        _req(store, pid, qty=4)
+        _equip_order(store, pid, delivered_at=None, delivery_note="",
+                     lines=[{"item": "match footballs", "quantity": 4}],
+                     received_lines=[{"item": "match footballs", "quantity": 4}])
+        r, eq = _eq_status(store, pid, mid)
+    finally:
+        PROGRAMME.reset(tok)
+    assert eq["status"] == "fail" and "verified received 0" in eq["reason"]
+    assert r["status"] == "NO_GO"
+
+
+def test_equipment_delivered_without_receipt_verification_fails(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        _req(store, pid, qty=4)
+        _equip_order(store, pid, receipt_verified=False,
+                     lines=[{"item": "match footballs", "quantity": 4}],
+                     received_lines=[{"item": "match footballs", "quantity": 4}])
+        r, eq = _eq_status(store, pid, mid)
+    finally:
+        PROGRAMME.reset(tok)
+    assert eq["status"] == "fail" and "verified received 0" in eq["reason"]
+    assert r["status"] == "NO_GO"
+
+
+def test_equipment_in_transit_never_counts_as_present(env):
+    """Legacy path: an ordered/in-transit order is not physical equipment."""
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        for o in store.find("order"):
+            store.update(o["id"], status="in_transit",
+                         delivered_at=None, delivery_note="")
+        run_sheet(store, pid)
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+    finally:
+        PROGRAMME.reset(tok)
+    eq = next(c for c in r["checks"] if c["key"] == "equipment")
+    assert eq["status"] == "fail" and eq["mandatory"]
+    assert r["status"] == "NO_GO"
+
+
+def test_equipment_non_mandatory_shortfall_is_at_risk(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        _req(store, pid, item="optional spare bibs", qty=4, mandatory=False)
+        _equip_order(store, pid,
+                     lines=[{"item": "optional spare bibs", "quantity": 1}],
+                     received_lines=[{"item": "optional spare bibs", "quantity": 1}])
+        r, eq = _eq_status(store, pid, mid)
+    finally:
+        PROGRAMME.reset(tok)
+    assert eq["status"] == "pass" and eq.get("warning") and not eq["mandatory"]
+    assert r["status"] == "AT_RISK"
+
+
+# -- Phase 3b: fingerprint coverage ---------------------------------------------
+
+def test_financial_approval_state_changes_fingerprint(env):
+    """A spend-bearing approval decision is material evidence: creating or
+    deciding one must change the assessment version and invalidate sign-offs."""
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        ctx = readiness._ctx(store, TNAME)
+        av0 = readiness._assessment_version(ctx=ctx)
+        a = store.add("approval", scope="exact:ord1", tool="place_order", tier=3,
+                      args={"tournament": TNAME, "items": "balls"},
+                      decision="pending", requested_by="agent")
+        ctx = readiness._ctx(store, TNAME)
+        assert readiness._assessment_version(ctx=ctx) != av0
+        store.update(a["id"], decision="approved")
+        ctx = readiness._ctx(store, TNAME)
+        assert readiness._assessment_version(ctx=ctx) != av0
+        # unrelated non-financial approval must NOT churn the digest
+        store.add("approval", scope="exact:msg1", tool="notify_team", tier=3,
+                  args={"tournament": TNAME}, decision="pending",
+                  requested_by="agent")
+        ctx = readiness._ctx(store, TNAME)
+        fp_after_spend = readiness._assessment_version(ctx=ctx)
+        store.add("approval", scope="exact:msg2", tool="broadcast_update", tier=2,
+                  args={}, decision="pending", requested_by="agent")
+        ctx = readiness._ctx(store, TNAME)
+        assert readiness._assessment_version(ctx=ctx) == fp_after_spend
+        # and the live sign-off is now stale -> run sheet fails
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+        assert next(c for c in r["checks"] if c["key"] == "run_sheet")["status"] == "fail"
+    finally:
+        PROGRAMME.reset(tok)
+
+
+def test_equipment_requirement_record_changes_fingerprint(env):
+    store, _ = env
+    pid, _, mid = seed(store)
+    fully_ready(store, pid)
+    tok = scoped(pid)
+    try:
+        ctx = readiness._ctx(store, TNAME)
+        av0 = readiness._assessment_version(ctx=ctx)
+        _req(store, pid)
+        ctx = readiness._ctx(store, TNAME)
+        assert readiness._assessment_version(ctx=ctx) != av0
+        r = readiness.calculate_match_readiness(mid, store=store, live_mode=False)
+        assert next(c for c in r["checks"] if c["key"] == "run_sheet")["status"] == "fail"
+    finally:
+        PROGRAMME.reset(tok)

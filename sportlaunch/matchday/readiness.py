@@ -14,7 +14,8 @@ from datetime import date
 
 from ..runtime import RT
 from ..store import now
-from ..tools.domain import FRESH_DAYS, STAFFING, _reply_confirms_availability
+from ..tools.domain import (FRESH_DAYS, STAFFING, FINANCIAL_APPROVAL_TOOLS,
+                            _reply_confirms_availability)
 
 # Requirement keys -> (display requirement, responsible agent, mandatory)
 REQUIREMENTS = {
@@ -49,15 +50,11 @@ _ACTIVE_DISRUPTIONS = ("reported", "planning", "awaiting_approval", "executing")
 # verified, unexpired record for the booked venue.
 REQUIRED_VENUE_DOC_TYPES = ("safety", "insurance", "fire")
 
-# Tier-3+ pending approvals for tools that commit money or contractual spend.
-# A pending financial approval means committed spend is not yet authorised, so
-# the spending check must fail rather than merely note it.
-SPEND_APPROVAL_TOOLS = {
-    "confirm_booking", "mark_booking_confirmed", "cancel_booking", "hold_booking",
-    "record_pledge", "execute_payment", "place_order", "create_purchase_order",
-    "record_medical_booking", "book_medical_coverage", "record_commitment",
-    "record_invoice", "reconcile_invoice",
-}
+# Tier-3+ pending approvals for tools that commit money or contractual spend
+# (canonical set lives in domain.FINANCIAL_APPROVAL_TOOLS so the safety digest
+# covers the same records). A pending financial approval means committed spend
+# is not yet authorised, so the spending check must fail rather than note it.
+SPEND_APPROVAL_TOOLS = FINANCIAL_APPROVAL_TOOLS
 
 
 def _s(store):
@@ -263,7 +260,13 @@ def _ctx(store, tname):
         "run_sheets": _find(store, "run_sheet", tournament=tname),
         "signoffs": _find(store, "signoff", tournament=tname),
         "orders": [o for k in ("order", "po") for o in _find(store, k)
-                  if o.get("tournament") in (tname, None, "")],
+                  if o.get("tournament") in (tname, None, "")
+                  or o.get("tournament_id") == ctx_tid
+                  or match_ids & set(o.get("match_ids") or [])],
+        "equipment_requirements": [r for r in _find(store, "equipment_requirement")
+                                   if r.get("tournament") in (tname, None, "")
+                                   or r.get("tournament_id") == ctx_tid
+                                   or r.get("match_id") in match_ids],
         "budget": _find(store, "budget"),
         "commitments": _find(store, "commitment"),
         "approvals": _find(store, "approval"),
@@ -581,11 +584,13 @@ def _covering_assignments(store, ctx, m):
             if a.get("status") == "assigned" and _usable_assignment(store, ctx, a, m)]
 
 
-def _simultaneous_conflicts(store, ctx):
+def _simultaneous_conflicts(store, ctx, m):
     """Contacts whose usable assignments cover two matches at the same date
     and slot — one official cannot be in two places at once. Mirrors the
     conflict detection in domain._staffing_gaps but only counts assignments
-    that are actually usable (verified availability + qualifications)."""
+    that are actually usable (verified availability + qualifications).
+    Conflicts are scoped to the matches they actually affect: an unrelated
+    fixture elsewhere in the tournament is not penalised."""
     per_contact = {}
     for om in ctx["matches"]:
         for a in _covering_assignments(store, ctx, om):
@@ -594,13 +599,13 @@ def _simultaneous_conflicts(store, ctx):
     return [f"{contact} is assigned to simultaneous matches "
             f"{', '.join(sorted(ids))} on {d} slot {slot}"
             for (contact, d, slot), ids in sorted(per_contact.items(), key=str)
-            if len(ids) > 1]
+            if len(ids) > 1 and m["id"] in ids]
 
 
 def _check_staffing(store, ctx, m):
     roles = m.get("required_roles") or STAFFING.get(ctx["sport"], STAFFING["football"])["roles"]
     covering = _covering_assignments(store, ctx, m)
-    problems = _simultaneous_conflicts(store, ctx)
+    problems = _simultaneous_conflicts(store, ctx, m)
     for role, need in roles.items():
         have = len({a["contact"] for a in covering if a.get("role") == role})
         if have < need:
@@ -793,31 +798,124 @@ def _equipment_linked(ctx, o, m):
     return bool(match_ids)
 
 
-def _equipment_problems(ctx, o, m):
-    """Why an order cannot satisfy this match's equipment requirement."""
+def _norm_item(value):
+    return re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).strip()
+
+
+def _order_delivery_problems(ctx, o, m):
+    """Why an order is NOT physically present for this match. Only a
+    'delivered' order carrying delivery evidence, a human-verified receipt
+    and an on-time expected delivery counts — ordered, confirmed or
+    in-transit stock is never on the pitch."""
     problems = []
-    if o.get("status") not in ("confirmed", "ordered", "in_transit", "delivered"):
-        problems.append(f"status {o.get('status')}")
-    if not _equipment_linked(ctx, o, m):
-        problems.append("not linked to this match/tournament")
+    if o.get("status") != "delivered":
+        problems.append(f"status '{o.get('status') or 'unknown'}' is not delivered")
+    if not (o.get("delivered_at") or o.get("delivery_note")):
+        problems.append("marked delivered without delivery evidence")
+    if not o.get("receipt_verified"):
+        problems.append("receipt not human-verified")
     on = m.get("date") or ""
     if not o.get("expected_delivery"):
         problems.append("no expected delivery date")
     elif on and o["expected_delivery"] > on:
-        problems.append(f"expected {o['expected_delivery']} after {on}")
-    # 'delivered' must carry real delivery evidence; 'ordered'/'in_transit'
-    # count as en route only because expected_delivery bounds the arrival.
-    if o.get("status") == "delivered" \
-            and not (o.get("delivered_at") or o.get("delivery_note")):
-        problems.append("marked delivered without delivery evidence")
-    # Optional structured quantities: every line must order a positive amount.
-    for line in (o.get("lines") or []):
-        if isinstance(line, dict) and not (line.get("quantity") or 0) > 0:
-            problems.append(f"line '{line.get('item') or '?'}' has no positive quantity")
-    # Sport compatibility when both sides declare one.
+        problems.append(f"expected delivery {o['expected_delivery']} is after match date {on}")
     if o.get("sport") and ctx.get("sport") and o["sport"] != ctx["sport"]:
         problems.append(f"sport '{o['sport']}' incompatible with '{ctx['sport']}'")
     return problems
+
+
+def _order_usable(ctx, o, m, sport=""):
+    """Order-level compatibility for quantity accounting: recognised status,
+    linked scope and sport compatibility (order vs programme vs requirement)."""
+    if o.get("status") in ("failed", "cancelled", "draft", "quoted"):
+        return False
+    if o.get("sport") and ctx.get("sport") and o["sport"] != ctx["sport"]:
+        return False
+    if sport and o.get("sport") and o["sport"] != sport:
+        return False
+    return True
+
+
+def _line_qty(lines, item, unit="", sport=""):
+    """Sum quantities on structured lines matching the item; unit and sport
+    are enforced only when both sides declare them."""
+    want, wunit = _norm_item(item), _norm_item(unit)
+    wsport = (sport or "").strip().lower()
+    total = 0.0
+    for ln in lines or []:
+        if not isinstance(ln, dict) or _norm_item(ln.get("item")) != want:
+            continue
+        lunit = _norm_item(ln.get("unit"))
+        if wunit and lunit and lunit != wunit:
+            continue
+        lsport = str(ln.get("sport") or "").strip().lower()
+        if wsport and lsport and lsport != wsport:
+            continue
+        try:
+            total += float(ln.get("quantity") or 0)
+        except (TypeError, ValueError):
+            continue
+    return total
+
+
+def _req_quantities(ctx, req, m):
+    """(ordered_qty, received_qty) for one requirement across linked orders.
+    Ordered quantity comes from order `lines`; received quantity comes only
+    from `received_lines` on orders that are physically delivered, on time
+    and receipt-verified for this match."""
+    item, unit, sport = req.get("item"), req.get("unit") or "", req.get("sport") or ""
+    ordered = received = 0.0
+    for o in ctx["orders"]:
+        if not _equipment_linked(ctx, o, m) or not _order_usable(ctx, o, m, sport):
+            continue
+        ordered += _line_qty(o.get("lines"), item, unit, sport)
+        if not _order_delivery_problems(ctx, o, m):
+            received += _line_qty(o.get("received_lines"), item, unit, sport)
+    return ordered, received
+
+
+def _equipment_requirements(ctx, m):
+    """Structured requirements applicable to this match: records scoped to
+    this match plus tournament-wide records (no match binding)."""
+    out = []
+    for r in ctx.get("equipment_requirements") or []:
+        mid = r.get("match_id") or ""
+        mids = r.get("match_ids") or []
+        if (mid and mid != m["id"]) or (mids and m["id"] not in mids):
+            continue
+        out.append(r)
+    return out
+
+
+def _check_structured_equipment(ctx, m, reqs):
+    """Every declared requirement needs sufficient ORDERED quantity and
+    sufficient human-verified RECEIVED quantity of the exact item. A
+    mandatory requirement that is not physically satisfied fails the check;
+    only non-mandatory shortfalls degrade the match to AT_RISK."""
+    problems, warnings, evidence_ids = [], [], []
+    for r in reqs:
+        need = float(r.get("quantity") or 0)
+        ordered, received = _req_quantities(ctx, r, m)
+        label = r.get("item") or "?"
+        if ordered < need:
+            msg = f"'{label}': ordered {ordered:g} < required {need:g}"
+        elif received < need:
+            msg = f"'{label}': verified received {received:g} < required {need:g}"
+        else:
+            evidence_ids.append(r["id"])
+            continue
+        (problems if r.get("mandatory", True) else warnings).append(msg)
+    mandatory = any(r.get("mandatory", True) for r in reqs)
+    ok = not problems
+    reason = "; ".join(problems + warnings) or \
+        "All equipment requirements ordered, delivered on time and receipt-verified"
+    chk = _chk("equipment", ok, reason,
+               evidence=",".join(evidence_ids) or None, mandatory=mandatory,
+               action="Order, deliver on time and human-verify receipt for "
+                      "every required item.")
+    if ok and warnings:
+        chk["warning"] = True
+    return chk
 
 
 def _equipment_requirement(ctx, m):
@@ -839,30 +937,32 @@ def _equipment_requirement(ctx, m):
 
 
 def _check_equipment(ctx, m):
+    reqs = _equipment_requirements(ctx, m)
+    if reqs:
+        return _check_structured_equipment(ctx, m, reqs)
     required, why_required = _equipment_requirement(ctx, m)
-    orders = [o for o in ctx["orders"]
-              if o.get("status") in ("confirmed", "ordered", "in_transit", "delivered")
-              and _equipment_linked(ctx, o, m)
-              and o.get("items")]
-    ready = [o for o in orders if not _equipment_problems(ctx, o, m)]
+    orders = [o for o in ctx["orders"] if _equipment_linked(ctx, o, m)]
+    ready = [o for o in orders if not _order_delivery_problems(ctx, o, m)]
     problems = []
-    for o in ctx["orders"]:
-        probs = _equipment_problems(ctx, o, m)
-        if probs and (o.get("status") in ("confirmed", "ordered", "in_transit", "delivered")
-                      or _equipment_linked(ctx, o, m)):
+    for o in orders:
+        probs = _order_delivery_problems(ctx, o, m)
+        if probs and o.get("status") not in ("failed", "cancelled", "draft", "quoted"):
             problems.append(f"{o['id']}: {'; '.join(probs[:3])}")
     if not required:
         return _chk("equipment", True, f"Not applicable: {why_required}",
                     applicability="not_applicable", mandatory=False,
                     action="")
     return _chk("equipment", bool(ready),
-                f"{len(ready)} linked procurement order(s) ready ({why_required})" if ready
-                else "No compatible equipment order ready" +
+                f"{len(ready)} linked procurement order(s) delivered and "
+                f"receipt-verified ({why_required})" if ready
+                else "No compatible equipment order delivered and receipt-verified" +
                      (f"; issues: {'; '.join(problems[:4])}" if problems else "; no orders on file"),
                 evidence=",".join(o["id"] for o in ready[:5]) or None,
-                evidence_at=max((o.get("created") or "" for o in ready), default="") or None,
+                evidence_at=max((o.get("delivered_at") or o.get("created") or ""
+                                 for o in ready), default="") or None,
                 mandatory=True,
-                action="Link a compatible order to this match with a delivery date on or before match day.")
+                action="Link an order to this match, deliver it on time and "
+                       "human-verify the receipt.")
 
 
 def _check_spending(ctx, m):

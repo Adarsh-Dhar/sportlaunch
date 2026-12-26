@@ -122,6 +122,8 @@ def test_every_tool_on_every_agent(tmp_path):
     run("procurement", "request_supplier_quote", contact_id=shop, items="kit")
     run("procurement", "get_budget_balance")
     run("procurement", "place_order", supplier="S", items="kit", amount=18000)
+    run("procurement", "record_equipment_requirement", tournament="t",
+        item="match footballs", quantity=4, unit="balls")
     invoice = run("finance", "record_invoice", supplier="S", amount=18000)["id"]
     run("finance", "get_budget_balance")
     run("finance", "execute_payment", invoice_id=invoice, amount=18000)

@@ -288,7 +288,7 @@ export const v1 = {
   workforce: (pid: string) => api.get<WorkforceState>(`/api/v1/programmes/${pid}/workforce`),
   finance: (pid: string) => api.get<FinanceState>(`/api/v1/programmes/${pid}/finance`),
   procurement: (pid: string) =>
-    api.get<{ orders: Rec[]; purchase_orders: Rec[]; quotes: Rec[]; deliveries: Rec[]; suppliers: Rec[] }>(`/api/v1/programmes/${pid}/procurement`),
+    api.get<{ orders: Rec[]; purchase_orders: Rec[]; equipment_requirements: Rec[]; quotes: Rec[]; deliveries: Rec[]; suppliers: Rec[] }>(`/api/v1/programmes/${pid}/procurement`),
   safety: (pid: string) => api.get<SafetyState>(`/api/v1/programmes/${pid}/safety`),
   operations: (pid: string) =>
     api.get<{ run_sheets: Rec[]; checkins: Rec[]; incidents: Rec[]; calendar_events: Rec[]; broadcasts: Rec[] }>(`/api/v1/programmes/${pid}/operations`),
@@ -411,12 +411,18 @@ export const v1 = {
   requestSupplierQuote: (pid: string, contact_id: string, items: string) =>
     api.post<Rec>(`/api/v1/programmes/${pid}/supplier-quote-requests`, { contact_id, items }),
   placeOrder: (pid: string, supplier: string, items: string, amount: number,
-              opts: { tournament?: string; match_ids?: string[]; expected_delivery?: string } = {}) =>
+              opts: { tournament?: string; match_ids?: string[]; expected_delivery?: string;
+                      lines?: { item: string; quantity: number; unit?: string; sport?: string }[] } = {}) =>
     api.post<Rec>(`/api/v1/programmes/${pid}/orders`, { supplier, items, amount, ...opts }),
   updateOrderStatus: (pid: string, oid: string, body: {
     status: string; note?: string; expected_delivery?: string;
     received?: string; verify_receipt?: boolean;
+    received_lines?: { item: string; quantity: number; unit?: string; sport?: string }[];
   }) => api.post<Rec>(`/api/v1/programmes/${pid}/orders/${oid}/status`, body),
+  recordEquipmentRequirement: (pid: string, body: {
+    tournament?: string; item: string; quantity: number; unit?: string;
+    sport?: string; match_id?: string; mandatory?: boolean;
+  }) => api.post<Rec>(`/api/v1/programmes/${pid}/equipment-requirements`, body),
   createPurchaseOrder: (pid: string, supplier: string, items: string, amount: number) =>
     api.post<Rec>(`/api/v1/programmes/${pid}/purchase-orders`, { supplier, items, amount }),
   reconcileInvoice: (pid: string, iid: string, order_id: string) =>

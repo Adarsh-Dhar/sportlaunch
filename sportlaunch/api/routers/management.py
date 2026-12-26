@@ -36,7 +36,8 @@ def _path_capability(path: str):
         return "finance_approvals"
     if "/budget-lines" in path or "/obligations" in path or "/commitments" in path or "/invoices" in path:
         return "finance"
-    if "/supplier-quote-requests" in path or "/orders" in path or "/purchase-orders" in path:
+    if "/supplier-quote-requests" in path or "/orders" in path \
+            or "/purchase-orders" in path or "/equipment-requirements" in path:
         return "procurement"
     if "/safety-signoff" in path:
         return "safety_signoff"
@@ -613,6 +614,13 @@ def supplier_quote_request(pid: str, body: SupplierQuoteIn,
     return _run(pid, d.request_supplier_quote, body.contact_id, body.items)
 
 
+class OrderLineIn(BaseModel):
+    item: str
+    quantity: float = Field(gt=0)
+    unit: str = ""
+    sport: str = ""
+
+
 class OrderIn(BaseModel):
     supplier: str
     items: str
@@ -620,6 +628,7 @@ class OrderIn(BaseModel):
     tournament: str = ""
     match_ids: list[str] = []
     expected_delivery: str = ""
+    lines: list[OrderLineIn] = []
 
 
 @router.post("/programmes/{pid}/orders")
@@ -627,7 +636,8 @@ def order(pid: str, body: OrderIn, user=Depends(current_user)):
     programme_for_user(pid, user)
     return _run(pid, d.place_order, body.supplier, body.items, body.amount,
                 body.tournament or _first_tournament_ref(pid),
-                body.match_ids, body.expected_delivery)
+                body.match_ids, body.expected_delivery,
+                [ln.model_dump() for ln in body.lines])
 
 
 class OrderStatusIn(BaseModel):
@@ -636,16 +646,42 @@ class OrderStatusIn(BaseModel):
     expected_delivery: str = ""
     received: str = ""
     verify_receipt: bool = False
+    received_lines: list[OrderLineIn] = []
 
 
 @router.post("/programmes/{pid}/orders/{oid}/status")
 def order_status(pid: str, oid: str, body: OrderStatusIn,
                  user=Depends(current_user)):
     """Order lifecycle: confirmed, in_transit, delivered, partial, delayed,
-    failed or cancelled — plus receipt verification and delivery dates."""
+    failed or cancelled — plus structured received quantities and human
+    receipt verification."""
     programme_for_user(pid, user)
     return _run(pid, d.update_order_status, oid, body.status, body.note,
-                body.expected_delivery, body.received, body.verify_receipt)
+                body.expected_delivery, body.received, body.verify_receipt,
+                [ln.model_dump() for ln in body.received_lines] or None)
+
+
+class EquipmentRequirementIn(BaseModel):
+    tournament: str = ""
+    item: str
+    quantity: float = Field(gt=0)
+    unit: str = ""
+    sport: str = ""
+    match_id: str = ""
+    mandatory: bool = True
+
+
+@router.post("/programmes/{pid}/equipment-requirements")
+def equipment_requirement(pid: str, body: EquipmentRequirementIn,
+                          user=Depends(current_user)):
+    """Declare a structured equipment requirement for a match or the whole
+    tournament; readiness verifies ordered + delivered + receipt-checked
+    quantities against it."""
+    programme_for_user(pid, user)
+    return _run(pid, d.record_equipment_requirement,
+                body.tournament or _first_tournament_ref(pid), body.item,
+                body.quantity, body.unit, body.sport, body.match_id,
+                body.mandatory)
 
 
 class PurchaseOrderIn(BaseModel):

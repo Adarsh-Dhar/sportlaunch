@@ -73,6 +73,7 @@ def procurement(pid: str, user=Depends(current_user)):
         return {
             "orders": st.find("order"),
             "purchase_orders": st.find("purchase_order"),
+            "equipment_requirements": st.find("equipment_requirement"),
             "quotes": st.find("quote"),
             "deliveries": st.find("delivery"),
             "suppliers": [o for o in st.find("organisation")

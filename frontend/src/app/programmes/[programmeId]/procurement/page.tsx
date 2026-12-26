@@ -82,6 +82,7 @@ export default function ProcurementPage() {
         onChange={setTab}
         tabs={[
           { key: "orders", label: "Orders", count: d.orders.length + d.purchase_orders.length },
+          { key: "requirements", label: "Requirements", count: d.equipment_requirements.length },
           { key: "suppliers", label: "Suppliers", count: d.suppliers.length },
           { key: "quotes", label: "Quotes", count: d.quotes.length },
           { key: "deliveries", label: "Deliveries", count: d.deliveries.length },
@@ -133,6 +134,11 @@ export default function ProcurementPage() {
           <RecordTable rows={d.purchase_orders} columns={["supplier", "items", "amount", "status", "delivery"]}
             emptyTitle="No purchase orders" />
         </div>
+      )}
+      {tab === "requirements" && (
+        <RecordTable rows={d.equipment_requirements}
+          columns={["item", "quantity", "unit", "sport", "mandatory", "match_id", "tournament"]}
+          emptyTitle="No equipment requirements" />
       )}
       {tab === "suppliers" && <RecordTable rows={d.suppliers} columns={["name", "category", "city", "stage", "contact"]} emptyTitle="No suppliers" />}
       {tab === "quotes" && <RecordTable rows={d.quotes} columns={["supplier", "items", "amount", "status"]} emptyTitle="No quotes" />}

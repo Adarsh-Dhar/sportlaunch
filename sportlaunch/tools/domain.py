@@ -9,6 +9,17 @@ from ..runtime import TASK, RT
 from ..store import DuplicateKey, now
 from .core import dispatch
 
+# Tools whose pending tier-3+ approvals represent unapproved financial
+# commitments. Matchday readiness treats a pending approval for one of these
+# as a spending blocker, and the safety digest covers their state so a
+# decided/changed financial approval invalidates stale sign-offs.
+FINANCIAL_APPROVAL_TOOLS = {
+    "confirm_booking", "mark_booking_confirmed", "cancel_booking", "hold_booking",
+    "record_pledge", "execute_payment", "place_order", "create_purchase_order",
+    "record_medical_booking", "book_medical_coverage", "record_commitment",
+    "record_invoice", "reconcile_invoice",
+}
+
 
 def _need(rid, kind):
     item = RT.store.get(rid)
@@ -1292,11 +1303,33 @@ def request_supplier_quote(contact_id: str, items: str) -> dict:
     return dispatch(contact_id, "Quote request", f"Please quote for: {items}")
 
 
+def _clean_order_lines(lines):
+    """Normalise structured order lines: [{item, quantity, unit, sport}]."""
+    out = []
+    for ln in lines or []:
+        if not isinstance(ln, dict) or not str(ln.get("item") or "").strip():
+            raise Blocked("Each order line needs an item name.")
+        try:
+            qty = float(ln.get("quantity") or 0)
+        except (TypeError, ValueError):
+            raise Blocked("Order line quantities must be numbers.")
+        if qty <= 0:
+            raise Blocked("Order line quantities must be positive.")
+        out.append({"item": str(ln["item"]).strip(), "quantity": qty,
+                    "unit": str(ln.get("unit") or "").strip(),
+                    "sport": str(ln.get("sport") or "").strip()})
+    return out
+
+
 @tool(3)
 def place_order(supplier: str, items: str, amount: float, tournament: str = "",
-                match_ids: list = None, expected_delivery: str = "") -> dict:
+                match_ids: list = None, expected_delivery: str = "",
+                lines: list = None) -> dict:
     """Order goods or transport. Link the order to the tournament/matches it
-    supports and the expected delivery date so readiness can verify coverage."""
+    supports and the expected delivery date so readiness can verify coverage.
+    `lines` optionally carries structured items [{item, quantity, unit,
+    sport}] that receipt verification and equipment readiness match against
+    declared requirements."""
     if expected_delivery:
         date.fromisoformat(expected_delivery)
     oid = f"order-{uuid.uuid4().hex[:8]}"
@@ -1306,20 +1339,67 @@ def place_order(supplier: str, items: str, amount: float, tournament: str = "",
                              tournament_id=_tid(tournament) if tournament else "",
                              match_ids=list(match_ids or []),
                              expected_delivery=expected_delivery,
+                             lines=_clean_order_lines(lines),
                              status="ordered", task=TASK.get())
         _commit(amount, f"order {supplier}", source_type="order", source_id=oid)
         return order
 
 
 @tool(1)
+def record_equipment_requirement(tournament: str, item: str, quantity: float,
+                                 unit: str = "", sport: str = "",
+                                 match_id: str = "", mandatory: bool = True) -> dict:
+    """Declare a structured equipment requirement for a match (match_id) or the
+    whole tournament. Readiness only counts equipment as physically present
+    when a linked order is delivered on time AND its receipt is human-verified
+    with enough received quantity of this exact item."""
+    if not str(item or "").strip():
+        raise Blocked("An equipment requirement needs an item name.")
+    try:
+        qty = float(quantity)
+    except (TypeError, ValueError):
+        raise Blocked("Equipment requirement quantity must be a number.")
+    if qty <= 0:
+        raise Blocked("Equipment requirement quantity must be positive.")
+    if match_id:
+        _need(match_id, "match")
+    return RT.store.add("equipment_requirement",
+                        tournament=_tname(tournament), tournament_id=_tid(tournament),
+                        match_id=match_id or "", item=str(item).strip(), quantity=qty,
+                        unit=str(unit or "").strip(),
+                        sport=str(sport or "").strip() or _sport(),
+                        mandatory=bool(mandatory))
+
+
+def _clean_received_lines(lines):
+    """Normalise verified received quantities: [{item, quantity, unit, sport}]."""
+    out = []
+    for ln in lines or []:
+        if not isinstance(ln, dict) or not str(ln.get("item") or "").strip():
+            raise Blocked("Each received line needs an item name.")
+        try:
+            qty = float(ln.get("quantity") or 0)
+        except (TypeError, ValueError):
+            raise Blocked("Received quantities must be numbers.")
+        if qty < 0:
+            raise Blocked("Received quantities cannot be negative.")
+        out.append({"item": str(ln["item"]).strip(), "quantity": qty,
+                    "unit": str(ln.get("unit") or "").strip(),
+                    "sport": str(ln.get("sport") or "").strip()})
+    return out
+
+
+@tool(1)
 def update_order_status(order_id: str, status: str, note: str = "",
                          expected_delivery: str = "", received: str = "",
-                         verify_receipt: bool = False) -> dict:
+                         verify_receipt: bool = False,
+                         received_lines: list = None) -> dict:
     """Track procurement status: ordered, confirmed, in_transit, delivered,
     partial, delayed or failed. `received` records what actually arrived
-    (e.g. '8 of 10 kits'); verify_receipt marks the delivery as checked
-    against the order. Delivery evidence belongs in the note/order records;
-    readiness only counts linked orders delivered by match day."""
+    (e.g. '8 of 10 kits'); `received_lines` records structured verified
+    quantities [{item, quantity, unit, sport}] per order line. verify_receipt
+    marks the delivery as human-checked against the order — readiness only
+    counts delivered orders whose receipt was verified."""
     allowed = ("draft", "quoted", "ordered", "confirmed", "in_transit", "delivered",
                "partial", "delayed", "failed", "cancelled")
     if status not in allowed:
@@ -1332,6 +1412,8 @@ def update_order_status(order_id: str, status: str, note: str = "",
         patch["expected_delivery"] = expected_delivery
     if received:
         patch["received"] = received
+    if received_lines is not None:
+        patch["received_lines"] = _clean_received_lines(received_lines)
     if status == "delivered":
         patch["delivered_at"] = now()
     if verify_receipt:
@@ -2155,6 +2237,20 @@ def _evidence_parts(s, tname, tid=""):
                               if r.get("tournament") in (tname, "", None)
                               or r.get("tournament_id") == tid
                               or match_ids & set(r.get("match_ids") or [])])
+    equipment_requirements = _sorted_records(
+        [r for r in s.find("equipment_requirement")
+         if r.get("tournament") in (tname, "", None)
+         or r.get("tournament_id") == tid
+         or r.get("match_id") in match_ids])
+    # Applicable financial approval state: spend-bearing approvals that name
+    # this tournament (or carry no tournament scope) — a decision or argument
+    # change must invalidate sign-offs exactly like other evidence.
+    import json as _json
+    approvals = _sorted_records([
+        a for a in s.find("approval")
+        if a.get("tool") in FINANCIAL_APPROVAL_TOOLS
+        and (tname in _json.dumps(a.get("args") or {}, default=str)
+             or "tournament" not in (a.get("args") or {}))])
     teams = _sorted_records([t for t in s.find("team")
                              if t.get("tournament") == tname
                              or t.get("tournament_id") == tid])
@@ -2211,6 +2307,8 @@ def _evidence_parts(s, tname, tid=""):
         "staff_credentials": staff_credentials,
         "availability_evidence": availability_evidence,
         "equipment_orders": orders,
+        "equipment_requirements": equipment_requirements,
+        "financial_approvals": approvals,
         "contacts": contacts,
         "disruptions": disruptions_rows,
     }
