@@ -8,6 +8,8 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import Link from "next/link";
 import { useParams } from "next/navigation";
+import NextActionPanel from "@/components/programme/NextActionPanel";
+import ProgrammeProgress from "@/components/programme/ProgrammeProgress";
 
 function Metric({ label, value, sub }: { label: string; value: React.ReactNode; sub?: string }) {
   return (
@@ -51,6 +53,14 @@ export default function OverviewPage() {
           </span>
         }
       />
+
+      <div className="mb-6">
+        <ProgrammeProgress pid={pid} overview={o} />
+      </div>
+
+      <div className="mb-6">
+        <NextActionPanel pid={pid} overview={o} />
+      </div>
 
       <div className="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <Metric label="Tasks done" value={`${tasks.done ?? 0}/${Object.values(tasks).reduce((a, b) => a + b, 0)}`}

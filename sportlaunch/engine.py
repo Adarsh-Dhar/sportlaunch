@@ -188,6 +188,17 @@ class Engine:
         self._model_cycle = itertools.cycle(self.models)
         self.limit = asyncio.Semaphore(parallel)
 
+    def _log(self, level, agent, message, **fields):
+        """Append a line to the programme's run log (kind "run_log", generic
+        records table) for the Live Logs view. Best-effort: logging must
+        never break a run."""
+        try:
+            self.store.add("run_log", level=level, agent=agent or "",
+                           message=str(message)[:2000],
+                           programme_id=self.programme_id, **fields)
+        except Exception:
+            pass
+
     # -- model turn ---------------------------------------------------------
 
     def _pick_model(self):
@@ -270,6 +281,9 @@ class Engine:
                             if text:
                                 reply = text
                 _model_ok(model)
+                self._log("info", name,
+                          f"turn complete: {(reply or '')[:300]}",
+                          task=task_id)
                 return reply
             except Exception as exc:
                 text = f"{type(exc).__name__}: {exc}"
@@ -297,6 +311,9 @@ class Engine:
                     break
                 print(f"  [{name}] {kind} on {_model_key(model)}, "
                       f"retrying in {delay:.0f}s")
+                self._log("warn", name,
+                          f"{kind} on {_model_key(model)}; retrying in {delay:.0f}s",
+                          task=task_id, error=kind)
                 await asyncio.sleep(delay)
         wait = min(MAX_RETRY_WAIT, max(30.0, _min_open_wait()))
         raise ProviderOutage(last_text or "provider unavailable",
@@ -413,6 +430,9 @@ class Engine:
                               tenant_id=tenant_id)
         self.programme_id = prog["id"]
         PROGRAMME.set(self.programme_id)
+        self._log("info", "system",
+                  f"Programme started — goal: {goal} | budget: {budget} | "
+                  f"mode: {prog.get('mode')}")
         # Skeleton first: even if the Director dies mid-plan, every specialist
         # task exists and the run can proceed.
         self.ensure_required_tasks()
@@ -529,6 +549,9 @@ class Engine:
             task = claimed
             attempt_id = task.get("attempt_id")
             fencing_token = task.get("fencing_token")
+            self._log("info", task.get("agent") or "",
+                      f"claimed {task['id']}: {(task.get('objective') or '')[:160]}",
+                      task=task["id"], attempt=attempt_id)
             stop = asyncio.Event()
             hb = asyncio.create_task(
                 self._heartbeat(task, attempt_id, fencing_token, stop))
@@ -574,6 +597,9 @@ class Engine:
                             pass
                         print(f"  [{task['agent']}] lease lost; "
                               "abandoned agent turn")
+                        self._log("warn", task.get("agent") or "",
+                                  "lease lost; abandoned agent turn",
+                                  task=task["id"])
                         return
                     await agent
                 except ProviderOutage as exc:
@@ -589,6 +615,9 @@ class Engine:
                         last_error=f"provider outage: {exc}"[:500],
                         summary=f"Provider outage; retrying after {wait:.0f}s")
                     print(f"  [{task['agent']}] retry_wait: {exc}")
+                    self._log("warn", task.get("agent") or "",
+                              f"provider outage; retry_wait: {exc}",
+                              task=task["id"], error="provider_outage")
                     return
                 except Exception as exc:        # model or network failure: keep state, retry
                     error = f"{type(exc).__name__}: {exc}"
@@ -607,6 +636,13 @@ class Engine:
                 cur = self.store.get(task["id"]) or {}
                 print(f"  [{task['agent']}] {cur.get('status')}: "
                       f"{(cur.get('summary') or '')[:100]}")
+                self._log(
+                    "error" if cur.get("status") in ("failed", "blocked")
+                    else "info" if cur.get("status") == "done" else "warn",
+                    task.get("agent") or "",
+                    f"{task['id']} -> {cur.get('status')}: "
+                    f"{(cur.get('summary') or '')[:300]}",
+                    task=task["id"], status=cur.get("status"))
             finally:
                 LEASE.reset(lease_ctx)
                 stop.set()
@@ -766,6 +802,13 @@ class Engine:
                 orphans.append(item)
         flagged = [{"quarantined": q["id"], "source": q["source"], "reason": q["reason"]}
                    for q in quarantined]
+        if quarantined:
+            self._log("warn", "system",
+                      f"{len(quarantined)} inbound message(s) quarantined",
+                      count=len(quarantined))
+        if orphans:
+            self._log("info", "system",
+                      f"{len(orphans)} reply/flag item(s) escalated to director")
         return orphans + flagged
 
     def _resume_waiting(self):
@@ -853,6 +896,14 @@ class Engine:
 
     async def run(self, max_rounds=20):
         self._resolve_programme()
+        try:
+            counts = {}
+            for t in self.store.find("task"):
+                counts[t.get("status") or "?"] = counts.get(t.get("status") or "?", 0) + 1
+            self._log("debug", "system",
+                      "engine pass: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+        except Exception:
+            pass
         # Lease-aware recovery: only expired leases return to pending; a live
         # lease belongs to another worker and is never reset.
         leases.recover_expired(self.store)
@@ -916,8 +967,14 @@ class Engine:
                             + list(t.get("soft_depends_on") or []))]
             if not ready:
                 if not self.adapter.poll():
+                    self._log("debug", "system",
+                              "no runnable tasks; programme idling")
                     break
                 continue
+            if ready:
+                self._log("info", "system",
+                          f"dispatching {len(ready)} task(s): "
+                          + ", ".join(t["id"] for t in ready[:10]))
             await asyncio.gather(*(self.work(t) for t in ready))
 
     # -- supervision -------------------------------------------------------------
@@ -941,6 +998,10 @@ class Engine:
                 delay = min(300, interval * (2 ** min(failures, 4)))
                 print(f"  worker cycle failed ({failures}x): "
                       f"{type(exc).__name__}: {exc}; backing off {delay:.0f}s")
+                self._log("error", "system",
+                          f"worker cycle failed ({failures}x): "
+                          f"{type(exc).__name__}: {exc}; backing off {delay:.0f}s",
+                          error=type(exc).__name__)
                 self._health("error", f"{type(exc).__name__}: {exc}"[:400])
                 try:
                     await asyncio.sleep(delay)

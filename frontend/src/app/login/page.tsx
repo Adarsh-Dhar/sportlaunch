@@ -2,6 +2,7 @@
 
 import { authApi } from "@/lib/api";
 import { Button, Card, CardContent, Input } from "@/components/ui";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
@@ -106,6 +107,12 @@ export default function LoginPage() {
                 {busy ? "Verifying…" : "Verify"}
               </Button>
             </form>
+          )}
+          {!mfa && (
+            <p className="mt-4 text-center text-sm text-slate-500">
+              New here?{" "}
+              <Link href="/signup" className="text-brand-600 hover:underline">Create an account</Link>
+            </p>
           )}
         </CardContent>
       </Card>

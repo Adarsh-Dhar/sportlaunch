@@ -14,7 +14,7 @@ const AGENTS = ["default", "community", "venue", "sponsorship", "tournament", "w
 
 export default function CommunicationsPage() {
   const { programmeId: pid } = useParams<{ programmeId: string }>();
-  const [tab, setTab] = useState("accounts");
+  const [tab, setTab] = useState("inbox");
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["comms", pid], queryFn: () => v1.communications(pid), refetchInterval: 15_000 });
 
@@ -51,10 +51,10 @@ export default function CommunicationsPage() {
         active={tab}
         onChange={setTab}
         tabs={[
+          { key: "inbox", label: "Inbox", count: d.inbox.length },
+          { key: "outbox", label: "Delivery & outbox", count: d.outbox.length },
           { key: "accounts", label: "Mailboxes", count: d.accounts.length },
           { key: "routes", label: "Agent routes", count: d.routes.length },
-          { key: "outbox", label: "Outbox", count: d.outbox.length },
-          { key: "inbox", label: "Inbox", count: d.inbox.length },
           { key: "suppressions", label: "Suppressions", count: d.suppressions.length },
         ]}
       />

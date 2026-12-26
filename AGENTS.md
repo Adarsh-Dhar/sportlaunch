@@ -26,8 +26,8 @@ Frontend:
 
 ```sh
 cd frontend
-npm install
-npm run dev -- --port 3100   # SPORTLAUNCH_API_URL in .env.local points at the API
+pnpm install
+pnpm dev --port 3100         # SPORTLAUNCH_API_URL in .env.local points at the API
 ```
 
 Ports 3000/8000 are commonly taken on this machine — 3100/8010 are used here.
@@ -44,12 +44,12 @@ Ports 3000/8000 are commonly taken on this machine — 3100/8010 are used here.
 
 ```sh
 .venv/bin/python -m pytest tests -x -q     # backend
-cd frontend && npm run build               # frontend typecheck + build
-cd frontend && npx eslint src e2e          # lint
-cd frontend && npm run test:e2e            # Playwright (needs both dev servers up)
+cd frontend && pnpm build               # frontend typecheck + build
+cd frontend && pnpm exec eslint src e2e   # lint
+cd frontend && pnpm test:e2e            # Playwright (needs both dev servers up)
 ```
 
-E2E prerequisites: backend on :8010 and `npm run dev -- --port 3100` running;
+E2E prerequisites: backend on :8010 and `pnpm dev --port 3100` running;
 `global-setup` seeds the E2E tenant/member (`e2e@sportlaunch.local` /
 `e2e-password-123`, admin `e2e-admin@sportlaunch.local`) against
 `E2E_DATABASE_URL` — a disposable database that MUST differ from

@@ -273,7 +273,18 @@ export default function AdminPage() {
 
   return (
     <div className="mx-auto max-w-6xl space-y-6 p-6">
-      <PageHeader title="Administration" description="Organisations, users, roles, capabilities and MFA status." />
+      <PageHeader
+        title="Administration"
+        description="Organisations, users, roles, capabilities and MFA status."
+        actions={
+          <Link
+            href="/programmes"
+            className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
+          >
+            ← Back to programmes
+          </Link>
+        }
+      />
 
       <CreateOrganisation />
       <CreateUser tenants={tenantRows} capabilities={capOptions} />

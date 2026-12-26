@@ -5,6 +5,7 @@ import {
   Badge, Button, Card, CardContent, EmptyState, ErrorState, Input, PageHeader,
   Select, Skeleton, StatusBadge, Table, THead, Td, Th,
 } from "@/components/ui";
+import { Check } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams } from "next/navigation";
 import { useState } from "react";
@@ -64,6 +65,15 @@ export default function RehearsalPage() {
   const rows = (list.data ?? []).filter((r) => r.status !== "discarded");
   const rec = detail.data;
 
+  const steps = [
+    { label: "Snapshot", done: !!selected },
+    { label: "Inject", done: disruptions.length > 0 },
+    { label: "Recover", done: !!lastPlan },
+    { label: "Compare", done: !!compare },
+    { label: "Discard", done: false },
+  ];
+  const currentStep = steps.findIndex((s) => !s.done);
+
   return (
     <div className="space-y-5">
       <PageHeader
@@ -108,6 +118,30 @@ export default function RehearsalPage() {
 
       {selected && rec && (
         <div className="space-y-4">
+          {/* Guided rehearsal steps */}
+          <Card><CardContent className="p-4">
+            <ol className="flex flex-wrap items-center gap-y-2">
+              {steps.map((s, i) => {
+                const state = s.done ? "done" : i === currentStep ? "current" : "todo";
+                return (
+                  <li key={s.label} className="flex items-center">
+                    {i > 0 && <span className={`mx-2 h-px w-6 ${state !== "todo" ? "bg-violet-400" : "bg-slate-200"}`} />}
+                    <span className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium ${
+                      state === "done"
+                        ? "bg-emerald-50 text-emerald-700"
+                        : state === "current"
+                          ? "bg-violet-100 text-violet-800 ring-1 ring-inset ring-violet-300"
+                          : "bg-slate-100 text-slate-400"
+                    }`}>
+                      {s.done ? <Check size={12} /> : <span>{i + 1}</span>}
+                      {s.label}
+                    </span>
+                  </li>
+                );
+              })}
+            </ol>
+          </CardContent></Card>
+
           <Card className="border-violet-200"><CardContent className="p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>

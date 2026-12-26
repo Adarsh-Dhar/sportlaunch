@@ -101,6 +101,13 @@ class ProgrammeScheduler:
                     except BaseException:
                         pass
                     print(f"  programme {pid}: lease lost; pass cancelled")
+                    try:
+                        self.store.add(
+                            "run_log", level="warn", agent="scheduler",
+                            message=f"programme {pid}: lease lost; pass cancelled",
+                            programme_id=pid)
+                    except Exception:
+                        pass
                 else:
                     await run_task            # propagate engine errors
                     ran.append(pid)
@@ -141,6 +148,15 @@ class ProgrammeScheduler:
                 delay = min(300, interval * (2 ** min(self.failures, 4)))
                 print(f"  scheduler cycle failed ({self.failures}x): "
                       f"{type(exc).__name__}: {exc}; backing off {delay:.0f}s")
+                try:
+                    self.store.add(
+                        "run_log", level="error", agent="scheduler",
+                        message=f"scheduler cycle failed ({self.failures}x): "
+                                f"{type(exc).__name__}: {exc}; "
+                                f"backing off {delay:.0f}s",
+                        error=type(exc).__name__)
+                except Exception:
+                    pass
                 self._health("error", f"{type(exc).__name__}: {exc}"[:400])
                 try:
                     await asyncio.sleep(delay)

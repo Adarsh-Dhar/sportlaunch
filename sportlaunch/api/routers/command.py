@@ -370,3 +370,15 @@ def activity(pid: str, user=Depends(current_user), limit: int = 200):
                           "task": e.get("task")})
     items.sort(key=lambda x: x.get("at") or "", reverse=True)
     return items[: max(1, min(limit, 1000))]
+
+
+@router.get("/programmes/{pid}/logs")
+def logs(pid: str, user=Depends(current_user), limit: int = 300):
+    """Live run log: engine/scheduler events persisted as 'run_log' records,
+    newest first. Powers the Live Logs console view."""
+    programme_for_user(pid, user)
+    st = get_store()
+    with scoped(pid):
+        rows = st.find("run_log")
+    rows.sort(key=lambda r: r.get("created") or "", reverse=True)
+    return rows[: max(1, min(limit, 1000))]

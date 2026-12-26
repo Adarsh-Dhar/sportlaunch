@@ -276,6 +276,55 @@ def login(request: Request, body: Login):
     return {"ok": True, "user": user}
 
 
+class Signup(BaseModel):
+    org_name: str
+    display_name: str = ""
+    email: str
+    password: str
+
+
+# Self-serve signups get every capability except restricted safeguarding
+# data; a platform admin can grant that later via /admin.
+_SIGNUP_CAPABILITIES = sorted(
+    c for c in authn.KNOWN_CAPABILITIES if c != "safeguarding")
+
+
+@app.post("/api/signup")
+def signup(request: Request, body: Signup):
+    """Self-service onboarding: creates an organisation (tenant) plus a
+    member account for it, then signs the user in. Disabled with
+    SPORTLAUNCH_SIGNUP_DISABLED=1."""
+    if os.environ.get("SPORTLAUNCH_SIGNUP_DISABLED", "").lower() in ("1", "true", "yes"):
+        raise HTTPException(403, "sign-up is disabled")
+    ip = request.client.host if request.client else "?"
+    key = f"signup|{ip}"
+    wait = _login_lockout(key)
+    if wait:
+        raise HTTPException(429, f"too many attempts — retry in {wait}s")
+    email = (body.email or "").strip().lower()
+    org = (body.org_name or "").strip()
+    if not org:
+        raise HTTPException(400, "organisation name is required")
+    if "@" not in email:
+        raise HTTPException(400, "a valid email is required")
+    if len(body.password or "") < 8:
+        raise HTTPException(400, "password must be at least 8 characters")
+    if authn.get_user_by_email(store(), email) is not None:
+        raise HTTPException(409, "an account with this email already exists")
+    try:
+        tenant = authn.create_tenant(store(), org)
+        user = authn.create_user(
+            store(), email=email, password=body.password,
+            display_name=body.display_name, tenant_id=tenant["id"],
+            role="member", capabilities=_SIGNUP_CAPABILITIES)
+    except ValueError as exc:
+        _login_failed(key)
+        raise HTTPException(400, str(exc))
+    _login_clear(key)
+    request.session["uid"] = user["id"]
+    return {"ok": True, "user": user}
+
+
 def _mfa_user(request):
     """The user who passed the password step but not yet TOTP."""
     uid = request.session.get("mfa_uid")

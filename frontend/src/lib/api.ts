@@ -177,6 +177,18 @@ export interface ActivityItem {
   status?: string | null;
 }
 
+export interface RunLogEntry {
+  id: string;
+  created: string;
+  level?: string;
+  agent?: string;
+  message?: string;
+  task?: string;
+  status?: string;
+  error?: string;
+  [key: string]: unknown;
+}
+
 // ---- auth ------------------------------------------------------------------
 
 export interface LoginResponse {
@@ -190,6 +202,9 @@ export const authApi = {
   me: () => api.get<User>("/api/v1/me"),
   login: (email: string, password: string) =>
     api.post<LoginResponse>("/api/login", { email, password }),
+  signup: (org_name: string, display_name: string, email: string, password: string) =>
+    api.post<{ ok: boolean; user: User }>("/api/signup",
+      { org_name, display_name, email, password }),
   mfaEnroll: () => api.get<{ otpauth_uri: string; secret: string }>("/api/mfa/enroll"),
   mfaVerify: (code: string) =>
     api.post<{ ok: boolean; user: User }>("/api/mfa/verify", { code }),
@@ -236,6 +251,8 @@ export const v1 = {
     api.post<{ ok: boolean }>(`/api/v1/questions/${qid}/answer`, { programme, text }),
   activity: (pid: string, limit = 300) =>
     api.get<ActivityItem[]>(`/api/v1/programmes/${pid}/activity?limit=${limit}`),
+  logs: (pid: string, limit = 500) =>
+    api.get<RunLogEntry[]>(`/api/v1/programmes/${pid}/logs?limit=${limit}`),
   resume: (pid: string) => api.post<{ ok: boolean }>(`/api/v1/programmes/${pid}/resume`, { programme: pid }),
 
   // ---- domains --------------------------------------------------------------

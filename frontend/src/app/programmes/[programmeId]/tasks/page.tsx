@@ -38,9 +38,15 @@ export default function TasksPage() {
     (t) => !status || t.status === status,
   );
 
+  const depBlocked = (tasks.data ?? []).filter((t) => t.dep_blocked || (t.blockers ?? []).length > 0).length;
+  const withDeps = (tasks.data ?? []).filter((t) => (t.depends_on ?? []).length + (t.soft_depends_on ?? []).length > 0).length;
+
   return (
     <div>
       <PageHeader title="Tasks & Dependencies" description="Every unit of agent work, its status and what it waits on." />
+      <p className="mb-4 text-xs text-slate-500">
+        {tasks.data?.length ?? 0} tasks · {withDeps} with dependencies · {depBlocked} currently dep-blocked
+      </p>
       <Tabs tabs={[{ key: "list", label: "List" }, { key: "graph", label: "Dependency graph" }]} active={view} onChange={(k) => setView(k as "list" | "graph")} />
       {view === "list" && (<>
       <div className="mb-4 flex flex-wrap gap-2">

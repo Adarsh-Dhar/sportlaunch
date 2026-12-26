@@ -4,6 +4,7 @@ import { v1, type AgentStatus } from "@/lib/api";
 import {
   Card, CardContent, EmptyState, ErrorState, PageHeader, Skeleton, StatusBadge, fmtDate,
 } from "@/components/ui";
+import AgentOverview from "@/components/ai-workspace/AgentOverview";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import Link from "next/link";
 import { useParams } from "next/navigation";
@@ -30,44 +31,53 @@ export default function AgentsPage() {
   return (
     <div>
       <PageHeader title="AI Agents" description="The Programme Director and eleven specialists working this programme." />
+      <AgentOverview agents={agents} />
       {!agents.length ? (
         <Card><EmptyState title="No agents" hint="Agents appear once a programme has been created." /></Card>
       ) : (
-        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {agents.map((a: AgentStatus) => (
             <Link key={a.name} href={`/programmes/${pid}/agents/${a.name}`}>
               <Card className="h-full transition-shadow hover:shadow-md">
                 <CardContent className="p-4">
-                  <div className="mb-2 flex items-start justify-between gap-2">
-                    <div>
-                      <p className="text-sm font-semibold capitalize text-slate-900">{a.name}</p>
-                      <p className="text-xs text-slate-500">{a.role}</p>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-semibold capitalize text-slate-900">{a.name}</p>
+                      <p className="truncate text-xs text-slate-500">{a.role}</p>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex shrink-0 items-center gap-1.5">
                       {a.paused && <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-800">paused</span>}
                       <StatusBadge status={a.paused ? "paused" : a.status} />
                     </div>
                   </div>
-                  <dl className="space-y-1 text-xs text-slate-600">
-                    <div className="flex justify-between"><dt>Tasks</dt><dd>{a.task_count} ({a.running_tasks} running)</dd></div>
-                    <div className="flex justify-between"><dt>Pending approvals</dt><dd>{a.pending_approvals}</dd></div>
-                    <div className="flex justify-between"><dt>Open questions</dt><dd>{a.open_questions}</dd></div>
-                    <div className="flex justify-between"><dt>Last activity</dt><dd>{fmtDate(a.last_activity)}</dd></div>
-                  </dl>
-                  {a.current_objective && (
-                    <p className="mt-2 line-clamp-2 text-xs text-slate-500">{a.current_objective}</p>
+
+                  {(a.current_task || a.current_objective) && (
+                    <p className="mt-2 line-clamp-2 text-xs text-slate-600">
+                      <span className="font-medium text-slate-500">Now: </span>
+                      {a.current_objective || a.current_task}
+                    </p>
                   )}
+
+                  <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-500">
+                    <span>{a.task_count} task{a.task_count === 1 ? "" : "s"} · {a.running_tasks} running</span>
+                    {a.pending_approvals > 0 && <span className="text-amber-600">{a.pending_approvals} approval{a.pending_approvals === 1 ? "" : "s"}</span>}
+                    {a.open_questions > 0 && <span className="text-amber-600">{a.open_questions} question{a.open_questions === 1 ? "" : "s"}</span>}
+                  </div>
+
+                  <div className="mt-2 flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-400">last activity {fmtDate(a.last_activity)}</span>
+                    <button
+                      className="text-xs font-medium text-slate-500 underline-offset-2 hover:text-slate-800 hover:underline"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        control.mutate({ name: a.name, paused: !a.paused });
+                      }}
+                    >
+                      {control.isPending ? "Working…" : a.paused ? "Resume agent" : "Pause agent"}
+                    </button>
+                  </div>
                   {a.last_error && <p className="mt-1 line-clamp-2 text-xs text-red-600">{a.last_error}</p>}
-                  <button
-                    className="mt-3 text-xs font-medium text-slate-500 underline-offset-2 hover:text-slate-800 hover:underline"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      control.mutate({ name: a.name, paused: !a.paused });
-                    }}
-                  >
-                    {control.isPending ? "Working…" : a.paused ? "Resume agent" : "Pause agent"}
-                  </button>
                   {control.isError && <p className="mt-1 text-xs text-red-600">{(control.error as Error).message}</p>}
                 </CardContent>
               </Card>
