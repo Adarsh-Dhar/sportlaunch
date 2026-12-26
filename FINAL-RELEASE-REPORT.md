@@ -126,25 +126,32 @@ types live in the schemaless `records` table).
 
 ## Demonstration
 
-`demo_driver.py --mode scripted` was run against a fresh SQLite DB
-(`/tmp/sl-demo.db`, log `/tmp/demo-run.log`) with the real Gemini key from
-`.env`. Observed state mid-run (agents still completing under free-tier
-rate limits):
+`demo_driver.py --mode scripted` ran against a fresh SQLite DB
+(`/tmp/sl-demo2.db`, log `/tmp/demo-run2.log`) with the real Gemini key,
+resumed twice via `--programme programme-4b69375f` after the driver's
+stability counter tripped during provider throttling. Final state:
 
-- Programme created; Programme Director decomposed work into all 11
-  specialist tasks.
-- Tournament agent completed: 8 teams, full fixture schedule, **15 matches**.
-- Finance agent done: budget lines for venue/medical/staffing/equipment/
-  contingency. Procurement done: equipment sourced, supplier quote INR 18,000.
-  Impact done: verified metrics report stored.
-- Safeguarding: participant registration/consent largely complete
-  (guardian forms sent, ages verified, consents recorded — approvals
-  auto-decided in scripted mode, labelled SIMULATED).
-- Workforce: staff credentials recorded; qualification verifications raised.
-- Community/venue/sponsorship/operations/safety still cycling: the Gemini
-  free tier (15 requests/min) throttled agent turns (48 RESOURCE_EXHAUSTED
-  retries observed); tasks retry via `retry_wait` rather than failing
-  permanently — itself evidence of the reliability path.
+- **7/11 specialist tasks done**: community (organisations + contacts +
+  outreach), venue (grounds, quotes, all match-date bookings confirmed),
+  sponsorship (proposals, interest tracking), tournament (8 teams, fixtures,
+  15 matches), procurement (equipment sourced, order placed), finance
+  (budget lines), impact (verified metrics report).
+- **In progress at provider-throttle stop**: workforce (staffing matrix,
+  availability replies processed, credentials recorded — assignment loops
+  pending), safeguarding (all 15 participants registered, guardian consents
+  and age checks across all match dates — approval gates pending), safety
+  (risk assessment, 8 weather checks, emergency plan, medical coverage
+  booking approvals raised), operations (pending on safety sign-off).
+- 78 approval records exercised (scripted SIMULATED decisions — labelled as
+  such, never claimed as human-in-the-loop).
+- **New equipment logic verified live**: the procurement agent used
+  `record_equipment_requirement` to declare jerseys×8, footballs×30,
+  cones×8, first-aid kit×1; readiness correctly reported
+  `verified received 0 < required N` for each because orders were not yet
+  delivered + receipt-verified — no false GO.
+- Provider note: Gemini free-tier quota (15 req/min, shared across two
+  configured models) caused 429/503 throttling; the engine's retry_wait +
+  circuit-breaker path absorbed it (tasks recovered, none corrupted).
 
 The deterministic equivalents of every demonstration step (programme
 creation → clearance → venues/workforce → scheduling → safety evidence →
