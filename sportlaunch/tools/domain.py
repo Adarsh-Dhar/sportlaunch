@@ -2365,6 +2365,9 @@ def calculate_impact() -> dict:
     """Confirmed outcomes only, from the database."""
     s = RT.store
     return {"simulated": RT.adapter.simulated,
+            "calculated_at": now(),
+            "budget_lines": [{"label": b.get("label", ""), "amount": b.get("amount", 0)}
+                             for b in s.find("budget")],
             "matches_completed": sum(1 for m in s.find("match")
                                      if m.get("status") == "completed"
                                      and m.get("result_source") != "simulated"

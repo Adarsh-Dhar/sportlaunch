@@ -53,33 +53,32 @@ export default function AppSidebar({
       )
   );
 
-  const [expanded, setExpanded] = useState<string[]>(
-    activeGroup?.kind === "group" ? [activeGroup.id] : []
-  );
+  // Groups default to open while they contain the active page; explicit
+  // user toggles are kept as overrides so route changes never require a
+  // state update during render.
+  const activeGroupId =
+    activeGroup?.kind === "group" ? activeGroup.id : null;
+  const [overrides, setOverrides] = useState<
+    Record<string, boolean>
+  >({});
+  const isOpen = (id: string) =>
+    overrides[id] ?? id === activeGroupId;
 
-  const [lastPath, setLastPath] = useState(pathname);
-  if (lastPath !== pathname) {
-    setLastPath(pathname);
-    if (
-      activeGroup?.kind === "group" &&
-      !expanded.includes(activeGroup.id)
-    ) {
-      setExpanded([...expanded, activeGroup.id]);
-    }
-  }
+  // The mobile drawer always shows full labels, even when the desktop
+  // sidebar is collapsed to icons.
+  const showLabels = !collapsed || mobileOpen;
 
   const toggleGroup = (id: string) => {
-    if (collapsed) {
+    if (collapsed && !mobileOpen) {
       onToggleCollapse();
-      setExpanded((old) => [...old, id]);
+      setOverrides((old) => ({ ...old, [id]: true }));
       return;
     }
 
-    setExpanded((old) =>
-      old.includes(id)
-        ? old.filter((x) => x !== id)
-        : [...old, id]
-    );
+    setOverrides((old) => ({
+      ...old,
+      [id]: !(old[id] ?? id === activeGroupId),
+    }));
   };
 
   const linkClass = (active: boolean) =>
@@ -120,7 +119,7 @@ export default function AppSidebar({
             </span>
           </div>
 
-          {!collapsed && (
+          {showLabels && (
             <div className="min-w-0">
               <p className="text-base font-bold tracking-tight">
                 SportLaunch
@@ -177,7 +176,7 @@ export default function AppSidebar({
               >
                 <Icon size={18} className="shrink-0" />
 
-                {!collapsed && (
+                {showLabels && (
                   <span>{node.label}</span>
                 )}
               </Link>
@@ -185,7 +184,7 @@ export default function AppSidebar({
           }
 
           const Icon = node.icon;
-          const open = expanded.includes(node.id);
+          const open = isOpen(node.id);
 
           const active = node.categories.some(
             (category) =>
@@ -214,7 +213,7 @@ export default function AppSidebar({
                   className="shrink-0"
                 />
 
-                {!collapsed && (
+                {showLabels && (
                   <>
                     <span className="flex-1">
                       {node.label}
@@ -231,7 +230,7 @@ export default function AppSidebar({
                 )}
               </button>
 
-              {open && !collapsed && (
+              {open && showLabels && (
                 <div className="ml-4 mt-1 space-y-3 border-l border-white/10 pl-3">
                   {node.categories.map(
                     (category) => (
@@ -298,7 +297,7 @@ export default function AppSidebar({
 
       {/* Account */}
       <div className="border-t border-white/10 p-3">
-        {!collapsed && (
+        {showLabels && (
           <div className="mb-3 truncate px-2 text-xs text-slate-500">
             {email}
           </div>
@@ -311,7 +310,7 @@ export default function AppSidebar({
           className="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm text-slate-400 hover:bg-white/5 hover:text-white"
         >
           <LogOut size={17} />
-          {!collapsed && "Sign out"}
+          {showLabels && "Sign out"}
         </button>
       </div>
     </aside>

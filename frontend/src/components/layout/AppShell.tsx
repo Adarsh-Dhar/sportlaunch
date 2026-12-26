@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import { usePathname } from "next/navigation";
 
@@ -40,14 +40,30 @@ export default function AppShell({
   children: React.ReactNode;
 }) {
   const pathname = usePathname();
-  const [mobileOpen, setMobileOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  const [mobileNav, setMobileNav] = useState({
+    pathname,
+    open: false,
+  });
 
-  const [lastPath, setLastPath] = useState(pathname);
-  if (lastPath !== pathname) {
-    setLastPath(pathname);
-    setMobileOpen(false);
-  }
+  const mobileOpen =
+    mobileNav.pathname === pathname && mobileNav.open;
+
+  const setMobileOpen = useCallback(
+    (open: boolean) => setMobileNav({ pathname, open }),
+    [pathname]
+  );
+
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => {
+      setMobileNav((nav) =>
+        nav.pathname === pathname && !nav.open
+          ? nav
+          : { pathname, open: false }
+      );
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [pathname]);
 
   useEffect(() => {
     if (!mobileOpen) return;
@@ -60,7 +76,7 @@ export default function AppShell({
 
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [mobileOpen]);
+  }, [mobileOpen, setMobileOpen]);
 
   const currentPage = getCurrentPageLabel(pathname, pid);
 

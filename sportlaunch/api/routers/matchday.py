@@ -87,6 +87,7 @@ class DisruptionIn(BaseModel):
     kind: str
     tournament: str = ""
     on_date: str = ""
+    today: str = ""
     match_id: str = ""
     contact_id: str = ""
     role: str = ""
@@ -227,6 +228,7 @@ class RehearsalDisruptionIn(BaseModel):
     kind: str
     tournament: str = ""
     on_date: str = ""
+    today: str = ""
     match_id: str = ""
     contact_id: str = ""
     role: str = ""

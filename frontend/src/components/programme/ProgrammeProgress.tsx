@@ -47,14 +47,14 @@ export default function ProgrammeProgress({
       label: "Plan",
       icon: ClipboardCheck,
       value: `${total}`,
-      sub: `${blocked} blocked · ${waiting} waiting`,
+      sub: `${blocked} blocked · ${waiting} waiting tasks`,
       href: `/programmes/${pid}/tasks`,
     },
     {
       label: "Prepare",
       icon: Hammer,
       value: `${done}/${total}`,
-      sub: `${pct}% of tasks complete`,
+      sub: `${pct}% of agent tasks complete`,
       href: `/programmes/${pid}/tasks`,
       progress: pct,
     },
@@ -72,59 +72,71 @@ export default function ProgrammeProgress({
     {
       label: "Operate",
       icon: Radio,
-      value: `${running}`,
-      sub: `${overview.matches ?? 0} matches · ${overview.teams ?? 0} teams`,
+      value: `${overview.matches ?? 0}`,
+      sub: `${running} tasks running · ${overview.teams ?? 0} teams`,
       href: `/programmes/${pid}/matchday`,
     },
     {
       label: "Report",
       icon: FileText,
       value: `${activityCount}`,
-      sub: "recent signals recorded",
+      sub: "signals in recent activity",
       href: `/programmes/${pid}/reports`,
     },
   ];
 
   return (
-    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-      {stages.map((s) => {
-        const Icon = s.icon;
-        return (
-          <Link key={s.label} href={s.href} className="block">
-            <Card className="h-full transition-shadow hover:shadow-md">
-              <div className="flex items-start justify-between p-4">
-                <div className="min-w-0">
-                  <p className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-400">
-                    <Icon size={13} />
-                    {s.label}
-                  </p>
-                  <p
-                    className={`mt-1 text-2xl font-semibold ${
-                      s.attention ? "text-amber-600" : "text-slate-900"
-                    }`}
-                  >
-                    {s.value}
-                  </p>
-                  <p className="mt-0.5 truncate text-xs text-slate-500">
-                    {s.sub}
-                  </p>
+    <section aria-label="Programme activity indicators">
+      <p className="mb-2 text-xs text-slate-400">
+        Live record and task signals — not lifecycle completion percentages.
+      </p>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        {stages.map((s) => {
+          const Icon = s.icon;
+          return (
+            <Link key={s.label} href={s.href} className="block">
+              <Card className="h-full transition-shadow hover:shadow-md">
+                <div className="flex items-start justify-between p-4">
+                  <div className="min-w-0">
+                    <p className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-400">
+                      <Icon size={13} />
+                      {s.label}
+                    </p>
+                    <p
+                      className={`mt-1 text-2xl font-semibold ${
+                        s.attention ? "text-amber-600" : "text-slate-900"
+                      }`}
+                    >
+                      {s.value}
+                    </p>
+                    <p className="mt-0.5 truncate text-xs text-slate-500">
+                      {s.sub}
+                    </p>
+                  </div>
+                  {s.attention && (
+                    <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-amber-500" />
+                  )}
                 </div>
-                {s.attention && (
-                  <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-amber-500" />
-                )}
-              </div>
-              {s.progress != null && (
-                <div className="h-1 w-full bg-slate-100">
+                {s.progress != null && (
                   <div
-                    className="h-1 bg-brand-600 transition-all"
-                    style={{ width: `${s.progress}%` }}
-                  />
-                </div>
-              )}
-            </Card>
-          </Link>
-        );
-      })}
-    </div>
+                    className="h-1 w-full bg-slate-100"
+                    role="progressbar"
+                    aria-label={`${s.label} task completion`}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={s.progress}
+                  >
+                    <div
+                      className="h-1 bg-brand-600 transition-all"
+                      style={{ width: `${s.progress}%` }}
+                    />
+                  </div>
+                )}
+              </Card>
+            </Link>
+          );
+        })}
+      </div>
+    </section>
   );
 }

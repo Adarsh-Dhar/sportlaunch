@@ -1,8 +1,10 @@
 "use client";
 
+import Link from "next/link";
+
 import { v1, type Rec } from "@/lib/api";
 import { RecordTable, Tabs } from "@/components/records";
-import { Card, CardContent, ErrorState, PageHeader, Skeleton, fmtDate, fmtMoney } from "@/components/ui";
+import { Badge, Card, CardContent, ErrorState, PageHeader, Skeleton, fmtDate, fmtMoney } from "@/components/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useParams } from "next/navigation";
 import { useState } from "react";
@@ -11,9 +13,13 @@ function isNumeric(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v);
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
 function formatMetricValue(label: string, v: unknown): string {
   if (isNumeric(v)) {
-    if (/cost|amount|budget|revenue|value|inr|price|spent|pledge/i.test(label)) {
+    if (/cost|amount|budget|revenue|value|inr|price|spent|pledge|money|received/i.test(label)) {
       return fmtMoney(v);
     }
     return v.toLocaleString();
@@ -24,37 +30,194 @@ function formatMetricValue(label: string, v: unknown): string {
   return String(v);
 }
 
-function MetricCard({ label, value }: { label: string; value: unknown }) {
+const OUTCOME_METRICS: { key: string; label: string; money?: boolean }[] = [
+  { key: "matches_completed", label: "Matches completed" },
+  { key: "approved_participants", label: "Approved participants" },
+  { key: "confirmed_bookings", label: "Confirmed bookings" },
+  { key: "money_received", label: "Money received", money: true },
+];
+
+const BUDGET_KEYS = ["budget", "committed", "remaining"];
+
+function OutcomeCard({ label, value, money }: { label: string; value: unknown; money?: boolean }) {
   return (
     <Card>
       <CardContent className="p-4">
         <p className="text-xs font-medium uppercase tracking-wide text-slate-400">
-          {label.replace(/_/g, " ")}
+          {label}
         </p>
         <p className="mt-1 text-2xl font-semibold text-slate-900">
-          {formatMetricValue(label, value)}
+          {money && isNumeric(value) ? fmtMoney(value) : formatMetricValue(label, value)}
         </p>
       </CardContent>
     </Card>
   );
 }
 
-function MetricsView({ metrics }: { metrics: Record<string, unknown> }) {
-  const entries = Object.entries(metrics);
-  if (!entries.length) {
+function BudgetBar({ metrics }: { metrics: Record<string, unknown> }) {
+  const budget = isNumeric(metrics.budget) ? metrics.budget : null;
+  const committed = isNumeric(metrics.committed) ? metrics.committed : null;
+  const remaining = isNumeric(metrics.remaining) ? metrics.remaining : null;
+  if (budget == null && committed == null && remaining == null) return null;
+
+  const pct =
+    budget && budget > 0 && committed != null
+      ? Math.min(100, Math.round((committed / budget) * 100))
+      : null;
+
+  return (
+    <Card>
+      <CardContent className="p-4">
+        <div className="flex items-baseline justify-between">
+          <p className="text-sm font-semibold text-slate-800">Budget position</p>
+          {pct != null && (
+            <p className="text-xs text-slate-500">{pct}% committed</p>
+          )}
+        </div>
+        {pct != null && (
+          <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-100">
+            <div
+              className={`h-2 rounded-full transition-all ${pct > 90 ? "bg-red-500" : pct > 70 ? "bg-amber-500" : "bg-emerald-500"}`}
+              style={{ width: `${pct}%` }}
+            />
+          </div>
+        )}
+        <dl className="mt-3 grid gap-x-6 gap-y-1.5 sm:grid-cols-3">
+          {(
+            [
+              ["budget", "Budget"],
+              ["committed", "Committed"],
+              ["remaining", "Remaining"],
+            ] as const
+          ).map(([key, label]) => (
+            <div key={key} className="flex items-baseline justify-between gap-2 text-sm">
+              <dt className="text-slate-500">{label}</dt>
+              <dd className="font-medium text-slate-800">
+                {isNumeric(metrics[key]) ? fmtMoney(metrics[key]) : "—"}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      </CardContent>
+    </Card>
+  );
+}
+
+function BudgetLines({ lines }: { lines: unknown }) {
+  const rows = (Array.isArray(lines) ? lines : [])
+    .map((line, index) => {
+      if (!isPlainObject(line)) return null;
+      const label = String(line.label ?? "Budget line");
+      const amount = isNumeric(line.amount) ? line.amount : 0;
+      return { key: `${label}-${index}`, label, amount };
+    })
+    .filter((row): row is { key: string; label: string; amount: number } => row != null);
+
+  if (!rows.length) return null;
+
+  const max = Math.max(...rows.map((row) => row.amount), 1);
+  const total = rows.reduce((sum, row) => sum + row.amount, 0);
+
+  return (
+    <Card>
+      <CardContent className="p-4">
+        <div className="flex items-baseline justify-between">
+          <p className="text-sm font-semibold text-slate-800">Budget lines</p>
+          <p className="text-xs text-slate-500">{fmtMoney(total)} allocated</p>
+        </div>
+        <div className="mt-3 space-y-2">
+          {rows.map((row) => (
+            <div key={row.key}>
+              <div className="flex items-baseline justify-between gap-3 text-sm">
+                <span className="truncate text-slate-600">{row.label}</span>
+                <span className="font-medium text-slate-800">{fmtMoney(row.amount)}</span>
+              </div>
+              <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+                <div
+                  className="h-1.5 rounded-full bg-brand-600"
+                  style={{ width: `${Math.min(100, (row.amount / max) * 100)}%` }}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function MetricsView({ pid, metrics }: { pid: string; metrics: Record<string, unknown> }) {
+  if (typeof metrics.error === "string") {
+    return (
+      <p className="text-sm text-slate-500">
+        Impact metrics are unavailable: {metrics.error}
+      </p>
+    );
+  }
+
+  const known = new Set([
+    ...OUTCOME_METRICS.map((m) => m.key),
+    ...BUDGET_KEYS,
+    "simulated",
+    "budget_lines",
+    "calculated_at",
+  ]);
+  const scalars = Object.entries(metrics).filter(
+    ([k, v]) => !isPlainObject(v) && !known.has(k)
+  );
+  const nested = Object.entries(metrics).filter(([, v]) => isPlainObject(v));
+  const hasOutcomes = OUTCOME_METRICS.some((m) => metrics[m.key] != null);
+  const hasBudgetSignal =
+    BUDGET_KEYS.some((key) => isNumeric(metrics[key])) ||
+    (Array.isArray(metrics.budget_lines) && metrics.budget_lines.length > 0);
+  const simulated = metrics.simulated === true;
+  const calculatedAt =
+    typeof metrics.calculated_at === "string" ? metrics.calculated_at : null;
+
+  if (!hasOutcomes && !hasBudgetSignal && !scalars.length && !nested.length) {
     return <p className="text-sm text-slate-500">No metrics calculated yet.</p>;
   }
 
-  const scalars = entries.filter(([, v]) => !isPlainObject(v));
-  const nested = entries.filter(([, v]) => isPlainObject(v));
-
   return (
     <div className="space-y-5">
+      {hasOutcomes && (
+        <div>
+          <div className="mb-2 flex items-center gap-2">
+            <h3 className="text-sm font-semibold text-slate-800">
+              Community impact
+            </h3>
+            {simulated && (
+              <Badge className="bg-amber-50 text-amber-700 ring-amber-600/20">
+                simulated data
+              </Badge>
+            )}
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {OUTCOME_METRICS.filter((m) => metrics[m.key] != null).map((m) => (
+              <OutcomeCard
+                key={m.key}
+                label={m.label}
+                value={metrics[m.key]}
+                money={m.money}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
+      <BudgetBar metrics={metrics} />
+      <BudgetLines lines={metrics.budget_lines} />
+
       {scalars.length > 0 && (
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {scalars.map(([k, v]) => (
-            <MetricCard key={k} label={k} value={v} />
-          ))}
+        <div>
+          <h3 className="mb-2 text-sm font-semibold text-slate-800">
+            Additional metrics
+          </h3>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {scalars.map(([k, v]) => (
+              <OutcomeCard key={k} label={k.replace(/_/g, " ")} value={v} />
+            ))}
+          </div>
         </div>
       )}
 
@@ -76,6 +239,19 @@ function MetricsView({ metrics }: { metrics: Record<string, unknown> }) {
         </Card>
       ))}
 
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+        <p className="text-xs text-slate-500">
+          Provenance: calculated{calculatedAt ? ` ${fmtDate(calculatedAt)}` : ""} from verified programme records
+          {simulated ? " (simulated environment)" : ""}.
+        </p>
+        <Link
+          href={`/programmes/${pid}/evidence`}
+          className="text-xs font-medium text-blue-600 hover:text-blue-700"
+        >
+          View evidence pack →
+        </Link>
+      </div>
+
       <details className="rounded-lg border border-slate-200 p-3">
         <summary className="cursor-pointer text-sm font-medium text-slate-600">
           Raw metrics JSON
@@ -88,8 +264,33 @@ function MetricsView({ metrics }: { metrics: Record<string, unknown> }) {
   );
 }
 
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
+function ReportCard({ r }: { r: Rec }) {
+  const hasMetrics = isPlainObject(r.metrics);
+  const simulated = r.simulated === true || (hasMetrics && (r.metrics as Rec).simulated === true);
+  return (
+    <Card>
+      <CardContent className="p-4">
+        <div className="flex items-start justify-between gap-2">
+          <p className="text-sm font-medium text-slate-900">
+            {String(r.title ?? r.id)}
+          </p>
+          {simulated && (
+            <Badge className="shrink-0 bg-amber-50 text-amber-700 ring-amber-600/20">
+              simulated
+            </Badge>
+          )}
+        </div>
+        <p className="mt-1 whitespace-pre-wrap text-xs text-slate-600">
+          {String(r.text ?? r.content ?? "")}
+        </p>
+        <p className="mt-2 text-xs text-slate-400">
+          {fmtDate(r.created as string)}
+          {hasMetrics && " · embeds verified metrics snapshot"}
+          {r.evidence_id ? ` · evidence ${String(r.evidence_id)}` : ""}
+        </p>
+      </CardContent>
+    </Card>
+  );
 }
 
 export default function ReportsPage() {
@@ -100,12 +301,23 @@ export default function ReportsPage() {
   if (q.isLoading) return <Skeleton className="h-72" />;
   if (q.isError) return <ErrorState error={q.error} />;
   const d = q.data!;
-  const metrics = (d.metrics ?? {}) as Record<string, unknown>;
+  const metrics = isPlainObject(d.metrics) ? d.metrics : {};
   const reports = [...d.reports, ...d.impact_reports];
 
   return (
     <div>
-      <PageHeader title="Community Impact" description="Calculated outcomes from verified programme records." />
+      <PageHeader
+        title="Community Impact"
+        description="Calculated outcomes from verified programme records."
+        actions={
+          <Link
+            href={`/programmes/${pid}/evidence`}
+            className="text-sm font-medium text-blue-600 hover:text-blue-700"
+          >
+            Evidence pack →
+          </Link>
+        }
+      />
       <Tabs
         active={tab}
         onChange={setTab}
@@ -117,16 +329,7 @@ export default function ReportsPage() {
       {tab === "reports" && (
         <div className="space-y-3">
           {reports.map((r: Rec, i: number) => (
-            <Card key={String(r.id ?? i)}>
-              <CardContent className="p-4">
-                <p className="text-sm font-medium text-slate-900">{String(r.title ?? r.id)}</p>
-                <p className="mt-1 whitespace-pre-wrap text-xs text-slate-600">{String(r.text ?? r.content ?? "")}</p>
-                <p className="mt-2 text-xs text-slate-400">
-                  {fmtDate(r.created as string)}
-                  {r.evidence_id ? ` · evidence ${String(r.evidence_id)}` : ""}
-                </p>
-              </CardContent>
-            </Card>
+            <ReportCard key={String(r.id ?? i)} r={r} />
           ))}
           {!reports.length && <RecordTable rows={[]} emptyTitle="No reports yet" emptyHint="The Impact agent generates reports from verified outcomes." />}
         </div>
@@ -134,7 +337,7 @@ export default function ReportsPage() {
       {tab === "metrics" && (
         <Card>
           <CardContent className="p-5">
-            <MetricsView metrics={metrics} />
+            <MetricsView pid={pid} metrics={metrics} />
           </CardContent>
         </Card>
       )}
